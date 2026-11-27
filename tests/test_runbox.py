@@ -298,6 +298,10 @@ def hold_driver_lock(test, run_dir):
 
 
 class DriverRecord(RunDir):
+    def test_stop_reasons_are_the_seven_words_a_driver_stops_with(self):
+        self.assertEqual(runbox.STOP_REASONS, ("needs-user", "done", "paused", "unattended", "limit", "error",
+                                               "fatal"))
+
     def test_write_and_read_driver(self):
         self.assertIsNone(runbox.read_driver(self.run_dir))
         runbox.write_driver(str(self.run_dir), pid=12, state="running", v=9)

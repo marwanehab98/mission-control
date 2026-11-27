@@ -34,6 +34,7 @@ RECORD_V = 1
 OUTBOX_KINDS = ("SAY", "NOTIFY", "RELAY", "PROMPT", "SWITCH", "LANDING", "DONE", "FATAL", "ERROR")
 AWAITING_KINDS = ("RELAY", "PROMPT", "LANDING")  # the user must answer these
 INBOX_KINDS = ("reply-file", "reply-word", "landed", "message", "after-limit", "stop", "fallback", "attach")
+STOP_REASONS = ("needs-user", "done", "paused", "unattended", "limit", "error", "fatal")  # driver.json's "reason"
 READ_GRACE, READ_RETRY = 2.0, 0.1  # seconds a record that does not parse is taken to be still on its way
 _RECORD_NAME = re.compile(r"([0-9]{4,})\.json")
 
