@@ -178,6 +178,10 @@ class Adapter:
     def models(self):
         raise NotImplementedError
 
+    def broken_reason(self):
+        """Why this harness cannot be used although its CLI is there, or None (detect then judges by the model list)."""
+        return None
+
     def raw_models(self):
         return self.run(*self.models_cmd)[1]
 

@@ -126,7 +126,13 @@ class ClaudeAdapter(Adapter):
         # Crew need no MCP server (only the flight director's JIRA jobs do): --strict-mcp-config starts none.
         return ["--dangerously-skip-permissions"] + ([] if mcp else ["--strict-mcp-config"])
 
+    _broken = None
+
+    def broken_reason(self):
+        return self._broken
+
     def models(self):
+        self._broken = None
         rc, raw = self.run(*self.models_cmd)
         if rc != 0 or "--model" not in raw:
             return []
@@ -141,7 +147,12 @@ class ClaudeAdapter(Adapter):
                 if cand:
                     parsed = cand
                     break
-            efforts = parsed or ["low", "medium", "high"]
+            if not parsed:
+                # A CLI that has the flag but lists no known levels is one this adapter cannot read: say so, rather
+                # than guess levels the CLI may reject. A CLI with no --effort flag at all is the known case below.
+                self._broken = "could not read the effort levels from claude --help"
+                return []
+            efforts = parsed
         models = [
             {"model": "opus", "label": "Claude Opus", "efforts": list(efforts)},
             {"model": "sonnet", "label": "Claude Sonnet", "efforts": list(efforts)},

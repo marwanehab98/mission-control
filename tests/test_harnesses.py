@@ -407,6 +407,27 @@ class ClaudeAdapterTests(unittest.TestCase):
         self.assertEqual([m["model"] for m in harnesses.ClaudeAdapter(runner_with(effort + plain), FAKE_HOME,
                                                                       env={}).models()], ["opus", "sonnet", "haiku"])
 
+    def _detect_with_claude_help(self, help_text):
+        base = fixture_runner()
+        def runner(cmd):
+            return (0, help_text) if tuple(cmd) == ("claude", "--help") else base(cmd)
+        runner.fixtures = True
+        return detect(runner, FAKE_HOME, env={})["harnesses"]["claude"]
+
+    def test_claude_effort_line_that_cannot_be_parsed_marks_the_harness_broken(self):
+        for effort in ("  --effort <level>      Effort level for the current session\n",
+                       "  --effort <level>      Effort level (fast, slow)\n"):
+            with self.subTest(effort=effort):
+                c = self._detect_with_claude_help(effort + "  --model <model>       Model ('opus')\n")
+                self.assertEqual(c["models"], [])
+                self.assertEqual(c["broken"], "could not read the effort levels from claude --help")
+
+    def test_claude_help_without_an_effort_flag_gives_default_only(self):
+        c = self._detect_with_claude_help("  --model <model>       Model for the session ('opus' or 'sonnet').\n")
+        self.assertTrue(c["models"])
+        self.assertTrue(all(m["efforts"] == ["default"] for m in c["models"]))
+        self.assertIsNone(c["broken"])
+
     def test_claude_launch_args_and_top_effort(self):
         cat = detect_fixture()
         self.assertEqual(launch_args(cat, parse_pair("claude:opus@max"), "flag"), ["--model", "opus", "--effort", "max"])

@@ -169,7 +169,7 @@ def detect(runner, home, env=None):
         cat["harnesses"][name] = {
             "binary": found["binary"], "version": found["version"],
             "styles": list(a.styles), "models": models, "skills": a.skills(), "plugins": a.plugins(),
-            "mcp": a.mcp(), "broken": None if models else (a.raw_models()[:400] or "no output"),
+            "mcp": a.mcp(), "broken": a.broken_reason() or (None if models else (a.raw_models()[:400] or "no output")),
             "read_sandbox": a.read_sandbox(), "auth": auth, "auth_why": auth_why,
             "skill_dirs": [str(d) for d in a.user_skill_dirs()],
             "plugin_cmd": f"{a.binary} plugin list", "mcp_cmd": f"{a.binary} mcp list",
