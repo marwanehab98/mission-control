@@ -241,5 +241,37 @@ class Inbox(RunDir):
         self.assertEqual(caught.exception.path, path)
 
 
+class OpenQuestion(RunDir):
+    def test_open_question_is_the_last_awaiting_item_without_an_answer(self):
+        self.assertIsNone(runbox.open_question(self.run_dir))
+        runbox.emit(self.run_dir, "SAY", "one")
+        self.assertIsNone(runbox.open_question(str(self.run_dir)))
+        relay = runbox.emit(self.run_dir, "RELAY", "relay-001.md")
+        say = runbox.emit(self.run_dir, "SAY", "two")
+        self.assertEqual(runbox.open_question(self.run_dir)["n"], relay)
+        self.assertEqual(runbox.open_question(self.run_dir)["kind"], "RELAY")
+        # A request that answers nothing, or answers an item that asked nothing, leaves the question open.
+        runbox.request(self.run_dir, "message", ["note.md"])
+        runbox.request(self.run_dir, "message", ["note.md"], answers=say)
+        self.assertEqual(runbox.open_question(self.run_dir)["n"], relay)
+        runbox.request(self.run_dir, "reply-file", ["reply.md"], answers=relay)
+        self.assertIsNone(runbox.open_question(self.run_dir))
+        prompt = runbox.emit(self.run_dir, "PROMPT", "go on?")
+        runbox.emit(self.run_dir, "SAY", "three")
+        self.assertEqual(runbox.open_question(self.run_dir)["n"], prompt)
+        landing = runbox.emit(self.run_dir, "LANDING")
+        self.assertEqual(runbox.open_question(self.run_dir)["n"], landing)
+
+    def test_answer_for_returns_the_first_answer(self):
+        relay = runbox.emit(self.run_dir, "RELAY")
+        self.assertIsNone(runbox.answer_for(self.run_dir, relay))
+        runbox.request(self.run_dir, "stop")
+        runbox.request(self.run_dir, "reply-word", ["yes"], session="a", answers=relay)
+        runbox.request(self.run_dir, "reply-word", ["no"], session="b", answers=relay)
+        got = runbox.answer_for(str(self.run_dir), relay)
+        self.assertEqual((got["n"], got["args"], got["session"]), (2, ["yes"], "a"))
+        self.assertIsNone(runbox.answer_for(self.run_dir, relay + 1))
+
+
 if __name__ == "__main__":
     unittest.main()
