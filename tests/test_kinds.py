@@ -1,4 +1,4 @@
-"""Tests for scripts/kinds.py, the table of worker kinds, and for the cost report that is built from it.
+"""Tests for scripts/kinds.py, the table of worker kinds: the cost report built from it, and its templates.
 
 Usage:
   python3 -I -m unittest discover -s tests -p "test_kinds.py"
@@ -18,6 +18,8 @@ sys.path.insert(0, str(ROOT / "scripts"))  # -I drops the script's own folder fr
 import costs  # noqa: E402
 import kinds  # noqa: E402
 import test_golden  # noqa: E402
+
+TEMPLATES = ROOT / "references" / "templates"
 
 
 class CostRoles(unittest.TestCase):
@@ -48,6 +50,26 @@ class CostRoles(unittest.TestCase):
                 self.assertNotEqual(costs.role(tag), "Other")
                 matched = [k.name for k in kinds.KINDS if re.search(k.tag, tag)]
                 self.assertEqual(len(matched), 1, matched)
+
+
+class Templates(unittest.TestCase):
+    def test_every_template_is_a_kinds_template_or_a_fragment(self):
+        unwritten = {"handoff.txt"}  # listed as a fragment before the file exists
+        found = {p.name for p in TEMPLATES.iterdir()} - unwritten
+        listed = {name for k in kinds.KINDS for name in k.templates} | set(kinds.FRAGMENTS)
+        self.assertEqual(found, listed - unwritten)
+
+    def test_every_kinds_template_exists(self):
+        for k in kinds.KINDS:
+            with self.subTest(kind=k.name):
+                # A design review has four templates, none the main one. A resumed worker has no template at all.
+                if k.name in ("design-review", "resumed"):
+                    self.assertIsNone(k.template)
+                else:
+                    self.assertEqual(k.templates[:1], (k.template,))
+                self.assertEqual(not k.templates, k.name == "resumed")
+                for name in k.templates:
+                    self.assertTrue((TEMPLATES / name).is_file(), name)
 
 
 if __name__ == "__main__":
