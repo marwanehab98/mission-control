@@ -171,11 +171,10 @@ def check(catalog, jira, picks, mode="full", session_harness=None):
         bad = bad or bool(missing)
         if not missing:
             lines.append(f"OK {role} {text}")
-    # A sign-in that nothing settled is treated as OAuth, the stricter rule (harnesses.py); say so for each harness a
-    # pick uses, so the user can correct it.
-    used = list(dict.fromkeys(p.harness for p in map(parse_pair_or_none, picks.values()) if p))
-    for name in used:
-        why = str(catalog["harnesses"].get(name, {}).get("auth_why") or "")
+    # A sign-in that nothing settled is treated as OAuth, the stricter rule (harnesses.py), and any usable harness on
+    # OAuth locks every role to the session's harness, picked or not; say so for each, so the user can correct it.
+    for name in oauth_harnesses(catalog):
+        why = str(catalog["harnesses"][name].get("auth_why") or "")
         if why.startswith("assumed:"):
             lines.append(f"NOTE {name} sign-in was assumed to be OAuth: {why}")
     if d and c and (d.harness, d.model) == (c.harness, c.model):

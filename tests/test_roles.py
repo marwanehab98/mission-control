@@ -112,14 +112,22 @@ class RolesTests(unittest.TestCase):
         lines, bad = roles_mod.check(cat, "no", picks, session_harness="claude")
         self.assertEqual(lines.count(line), 1, lines)
         self.assertFalse(bad)
-        # A settled sign-in, or a harness no pick uses, gets no line.
+        # A settled sign-in gets no line.
         cat["harnesses"]["claude"]["auth_why"] = "claude auth status: authMethod claude.ai"
         self.assertFalse([x for x in roles_mod.check(cat, "no", picks, session_harness="claude")[0]
                           if "sign-in" in x])
-        cat["harnesses"]["claude"]["auth_why"] = "assumed: no key"
-        cat["harnesses"]["antigravity"].update(auth="oauth", auth_why="assumed: none")
-        lines = roles_mod.check(cat, "no", picks, session_harness="claude")[0]
-        self.assertEqual([x for x in lines if "sign-in" in x], [line])
+
+    def test_check_notes_an_assumed_sign_in_that_no_pick_uses(self):
+        # The assumed OAuth sign-in of the session's own harness locks every pick to it, so it is shown even when
+        # every pick is on the other harness.
+        cat = json.loads(CATALOG_MULTI.read_text())
+        cat["harnesses"]["claude"].update(auth="oauth", auth_why="assumed: no key")
+        cat["harnesses"]["antigravity"].update(auth="api-key", auth_why="GEMINI_API_KEY is set")
+        picks = dict(director="antigravity:big@max", safety="antigravity:g@high", crew="antigravity:g@high")
+        lines, bad = roles_mod.check(cat, "no", picks, session_harness="claude")
+        self.assertTrue(bad, lines)
+        self.assertEqual([x for x in lines if "sign-in" in x],
+                         ["NOTE claude sign-in was assumed to be OAuth: assumed: no key"])
 
     def test_crew_equal_to_director_is_unknown(self):
         rc, out = self.roles("check", director="antigravity:g@high", crew="antigravity:g@high")
