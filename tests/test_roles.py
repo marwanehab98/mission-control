@@ -104,6 +104,23 @@ class RolesTests(unittest.TestCase):
         self.assertIn("NOTE director and crew share antigravity:g; the ladder skips repeated rungs", out)
         self.assertNotIn("NOTE", self.roles("check")[1])
 
+    def test_check_notes_an_assumed_sign_in(self):
+        cat = json.loads(CATALOG_MULTI.read_text())
+        cat["harnesses"]["claude"].update(auth="oauth", auth_why="assumed: no key")
+        picks = dict(director="claude:opus@max", safety="claude:sonnet@high", crew="claude:sonnet@high")
+        line = "NOTE claude sign-in was assumed to be OAuth: assumed: no key"
+        lines, bad = roles_mod.check(cat, "no", picks, session_harness="claude")
+        self.assertEqual(lines.count(line), 1, lines)
+        self.assertFalse(bad)
+        # A settled sign-in, or a harness no pick uses, gets no line.
+        cat["harnesses"]["claude"]["auth_why"] = "claude auth status: authMethod claude.ai"
+        self.assertFalse([x for x in roles_mod.check(cat, "no", picks, session_harness="claude")[0]
+                          if "sign-in" in x])
+        cat["harnesses"]["claude"]["auth_why"] = "assumed: no key"
+        cat["harnesses"]["antigravity"].update(auth="oauth", auth_why="assumed: none")
+        lines = roles_mod.check(cat, "no", picks, session_harness="claude")[0]
+        self.assertEqual([x for x in lines if "sign-in" in x], [line])
+
     def test_crew_equal_to_director_is_unknown(self):
         rc, out = self.roles("check", director="antigravity:g@high", crew="antigravity:g@high")
         self.assertEqual(rc, 1)
