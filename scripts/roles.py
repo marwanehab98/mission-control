@@ -20,23 +20,27 @@ A crew pick equal to the flight director pick is UNKNOWN: the flight director ne
 So is any pick on another harness than the session's while any harness is signed in with OAuth.
 A NOTE follows when director and crew share harness and model, and another when the director is then
 a lower effort than the crew (the ladder's last rung would be weaker). Exit 1 on UNKNOWN/MISSING.
-The picks file keeps the last 3 selections (a selection is the three picks of one run), most recently used first.
+The picks file (version 2) keeps selections (a selection is the three picks of one run), most recently used first:
+the last 3 of each set of harnesses a selection uses (its three picks on one harness, or on a mix of them), so a run
+continued on another harness finds that harness's last ones. A file without a `version` is read the same way.
 `remembered` prints the ones this session can still use as menu lines, in that order,
 `N<TAB>director=<pair> safety=<pair> crew=<pair><TAB>Selection N<TAB><the picks in words>`, then a last line
 `N<TAB>new<TAB>New<TAB>...`. A selection with a pick the catalog no longer has, or that the OAuth rule above does
 not allow in this session, is left out (and stays in the file). Exit 1 with `NONE` when none is left.
 `save` puts a selection first in the picks file: one already there only moves up, nothing else changes; a new one
-is added, and beyond 3 the least recently used is dropped. `to-state` copies the first selection, CREW_TOP and
-CATALOG into a state file.
+is added, and beyond 3 of its set of harnesses the least recently used of that set is dropped. `to-state` copies the
+first selection, CREW_TOP and CATALOG into a state file.
 Exit 0 ok. Exit 1 findings or bad input. Exit 64 bad usage.
 """
 import argparse
+import collections
 import datetime
 import json
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # -I drops the script dir from sys.path
+from common import state_lock, write_atomic  # noqa: E402
 from harnesses import detect_session_harness, top_effort  # noqa: E402
 from pairs import EFFORTS, parse_pair  # noqa: E402
 import state as state_file  # noqa: E402
@@ -234,7 +238,8 @@ def menu(catalog, harness, model, session_harness=None):
     return ["\t".join([str(i), *(col for col in row if col)]) for i, row in enumerate(rows, 1)] + broken
 
 
-MAX_SELECTIONS = 3
+MAX_SELECTIONS = 3  # per set of harnesses (harness_set)
+PICKS_VERSION = 2
 ROLE_TITLES = {"director": "Flight Director", "safety": "Range Safety", "crew": "Crew"}
 
 
@@ -254,24 +259,38 @@ def read_roles(path):
     return found[0]
 
 
+def harness_set(picks):
+    """The harnesses a selection's picks use, sorted and joined with `+`. A saved pick is not checked to be a pair
+    here, so that one that is not never stops a save: what stands before its first `:` counts as its harness."""
+    return "+".join(sorted({picks[r].partition(":")[0] for r in ROLES}))
+
+
 def save_selection(path, picks):
     """Put picks first in the picks file. A selection already there keeps its entry and only moves up; a new one
-    is added, and the least recently used beyond MAX_SELECTIONS is dropped. The first selection is also written at
-    the file's top level, where a version from before selections were kept reads its one set of picks."""
-    path = Path(path)
-    try:
-        old = read_selections(path) if path.is_file() else []
-    except (OSError, ValueError):
-        old = []  # an unreadable file is replaced
+    is added, and the least recently used beyond MAX_SELECTIONS of its harness_set is dropped. The first selection is
+    also written at the file's top level, where a version from before selections were kept reads its one set of picks.
+    Saves are locked, so two at once both keep their selection, and the file is replaced whole, so one that is
+    killed leaves the old file."""
+    path = Path(path).resolve()  # a picks file that is a link stays one: the file it points to is replaced
 
     def same(s):
         return all(s[r] == picks[r] for r in ROLES)
-    entry = next((s for s in old if same(s)), None) or {
-        **{r: picks[r] for r in ROLES},
-        "saved_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")}
-    kept = [entry] + [s for s in old if not same(s)]
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({**entry, "selections": kept[:MAX_SELECTIONS]}, indent=1) + "\n", encoding="utf-8")
+    with state_lock(path):
+        try:
+            old = read_selections(path) if path.is_file() else []
+        except (OSError, ValueError):
+            old = []  # an unreadable file is replaced
+        entry = next((s for s in old if same(s)), None) or {
+            **{r: picks[r] for r in ROLES},
+            "saved_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")}
+        kept, counts = [], collections.Counter()
+        for s in [entry] + [s for s in old if not same(s)]:
+            counts[harness_set(s)] += 1
+            if counts[harness_set(s)] <= MAX_SELECTIONS:
+                kept.append(s)
+        data = {"version": PICKS_VERSION, **entry, "selections": kept}
+        write_atomic(path, json.dumps(data, indent=1) + "\n")
 
 
 def usable_selections(path, catalog, sess_name):

@@ -1,5 +1,6 @@
 import contextlib
 import copy
+import fcntl
 import io
 import json
 import os
@@ -230,6 +231,110 @@ class RolesTests(unittest.TestCase):
         self.assertEqual(self.roles("remembered"), (1, "NONE"))
         self.save()
         self.assertEqual(self.selections(), [GOOD])
+
+    @staticmethod
+    def on(harness, crew, director=None):
+        """A selection with every pick on harness (or the director on another), told apart by the crew effort."""
+        return dict(director=f"{director or harness}:big@max", safety=f"{harness}:g@high", crew=f"{harness}:g@{crew}")
+
+    def put(self, *selections):
+        for picks in selections:
+            roles_mod.save_selection(self.roles_file, picks)
+
+    def read(self):
+        return [{k: x[k] for k in GOOD} for x in roles_mod.read_selections(self.roles_file)]
+
+    def test_a_harness_set_is_the_sorted_names_of_the_picks_harnesses(self):
+        self.assertEqual(roles_mod.harness_set(self.on("claude", "low")), "claude")
+        self.assertEqual(roles_mod.harness_set(self.on("claude", "low", director="antigravity")), "antigravity+claude")
+        self.assertEqual(roles_mod.harness_set(self.on("antigravity", "low", director="claude")), "antigravity+claude")
+
+    def test_selections_are_kept_per_harness_set(self):
+        claude = [self.on("claude", e) for e in ("low", "medium", "high", "xhigh")]
+        agy = [self.on("antigravity", e) for e in ("low", "medium")]
+        self.put(*claude, *agy)
+        self.assertEqual(self.read(), [agy[1], agy[0], claude[3], claude[2], claude[1]])
+
+    def test_a_mixed_selection_is_its_own_set(self):
+        claude = [self.on("claude", e) for e in ("low", "medium", "high")]
+        mixed = self.on("antigravity", "low", director="claude")
+        self.put(*claude, mixed)
+        self.assertEqual(self.read(), [mixed, claude[2], claude[1], claude[0]])
+
+    def test_reusing_a_selection_only_moves_it_up(self):
+        a, b, c = (self.on("claude", e) for e in ("low", "medium", "high"))
+        x, y = (self.on("antigravity", e) for e in ("low", "medium"))
+        self.put(a, b, c, x, y)
+
+        def entries():
+            return sorted(json.dumps(e, sort_keys=True) for e in roles_mod.read_selections(self.roles_file))
+        before = entries()
+        for again, order in ((a, [a, y, x, c, b]),  # across sets
+                             (c, [c, a, y, x, b]),  # within its set
+                             (c, [c, a, y, x, b])):  # already first
+            self.put(again)
+            self.assertEqual(self.read(), order)
+            self.assertEqual(entries(), before)  # no entry changed, added or lost
+
+    def test_file_gets_version_2_on_save(self):
+        self.save()
+        data = json.loads(self.roles_file.read_text())
+        self.assertEqual(data["version"], 2)
+        self.assertEqual(sorted(data), sorted([*GOOD, "version", "saved_at", "selections"]))
+        self.assertNotIn("version", data["selections"][0])
+
+    def test_a_file_without_version_is_read_as_before(self):
+        entry = lambda picks, day: {**picks, "saved_at": f"2026-11-{day}T10:00:00+00:00"}
+        old = [entry(self.B, 22), entry(self.A, 21), entry(self.C, 20)]
+        for what, data, want in (("one set of picks", entry(self.A, 20), [self.A]),
+                                 ("a list of selections", {**old[0], "selections": old}, [self.B, self.A, self.C])):
+            with self.subTest(what):
+                self.roles_file.parent.mkdir(parents=True, exist_ok=True)
+                self.roles_file.write_text(json.dumps(data))
+                self.assertEqual(self.read(), want)
+                kept = roles_mod.read_selections(self.roles_file)
+                self.put(self.D)
+                self.assertEqual(json.loads(self.roles_file.read_text())["version"], 2)
+                # The old entries are kept as they were, as far as three of one harness set go.
+                self.assertEqual(roles_mod.read_selections(self.roles_file)[1:], kept[:2])
+
+    def test_a_saved_pick_that_is_no_pair_does_not_stop_a_save(self):
+        self.roles_file.parent.mkdir(parents=True)
+        self.roles_file.write_text(json.dumps({**GOOD, "crew": "junk"}))
+        self.put(self.B)
+        self.assertEqual(self.read(), [self.B, {**GOOD, "crew": "junk"}])
+
+    def test_a_save_that_dies_before_the_file_is_replaced_keeps_the_old_file(self):
+        self.save()
+        before = self.roles_file.read_bytes()
+        with unittest.mock.patch("os.replace", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.put(self.B)
+        self.assertEqual(self.roles_file.read_bytes(), before)
+        self.assertFalse([f.name for f in self.roles_file.parent.iterdir() if f.name.startswith(".roles.json-")])
+
+    def test_a_save_waits_for_another_save_and_keeps_its_selection(self):
+        self.save()
+        args = [x for k, v in self.B.items() for x in (f"--{k}", v)]
+        with (self.roles_file.parent / ".roles.json.lock").open("a+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            other = subprocess.Popen([sys.executable, "-I", str(SCRIPT), "save", "--roles", str(self.roles_file), *args])
+            self.addCleanup(other.kill)
+            with self.assertRaises(subprocess.TimeoutExpired):
+                other.wait(timeout=1)
+            # What the lock's holder writes meanwhile is what the waiting save then reads.
+            self.roles_file.write_text(json.dumps({"selections": [self.C, self.A]}))
+        self.assertEqual(other.wait(timeout=30), 0)
+        self.assertEqual(self.read(), [self.B, self.C, self.A])
+
+    def test_a_linked_picks_file_stays_a_link(self):
+        target = self.d / "dot files" / "roles.json"
+        target.parent.mkdir()
+        target.write_text(json.dumps(self.A))
+        self.roles_file.parent.mkdir(parents=True)
+        self.roles_file.symlink_to(target)
+        self.put(self.B)
+        self.assertTrue(self.roles_file.is_symlink())
+        self.assertEqual(json.loads(target.read_text())["crew"], self.B["crew"])
 
     def test_save_writes_json_and_creates_folder(self):
         self.save()
