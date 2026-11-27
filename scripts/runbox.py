@@ -5,9 +5,11 @@ imports it, so the reverse would be a circular import. Every function that takes
 
 Files in a run folder:
   outbox/NNNN.json  one item for the session, written by the driver, numbered upward from 0001, never rewritten
+  inbox/NNNN.json   one request for the driver, written by a session command, numbered the same way
 
-Every record is written whole: to a temporary file first, which is then renamed into place, so a process killed at
-any moment leaves at most a hidden temporary file that no reader takes for a record.
+Every record is written whole: to a temporary file first, which is then renamed (the driver) or hard-linked to a
+free number (a session command, so two never share one) into place. A process killed at any moment leaves at most a
+hidden temporary file that no reader takes for a record.
 
 Status lines (for the script that catches the exception to print):
   ERROR BAD_RECORD <file>                                    BadRecord (its .path): a record stayed unreadable
@@ -26,6 +28,7 @@ from pathlib import Path
 RECORD_V = 1
 OUTBOX_KINDS = ("SAY", "NOTIFY", "RELAY", "PROMPT", "SWITCH", "LANDING", "DONE", "FATAL", "ERROR")
 AWAITING_KINDS = ("RELAY", "PROMPT", "LANDING")  # the user must answer these
+INBOX_KINDS = ("reply-file", "reply-word", "landed", "message", "after-limit", "stop", "fallback", "attach")
 READ_GRACE, READ_RETRY = 2.0, 0.1  # seconds a record that does not parse is taken to be still on its way
 _RECORD_NAME = re.compile(r"([0-9]{4,})\.json")
 
@@ -168,3 +171,29 @@ def emit(run_dir, kind, *args):
 def outbox_after(run_dir, n):
     """Every outbox item numbered above n, in order."""
     return _after(Path(run_dir) / "outbox", n, OUTBOX_KINDS)
+
+
+def request(run_dir, kind, args=(), session="", answers=None):
+    """Write a request for the driver under the next free inbox number and return the number. answers is the number
+    of the outbox item this request answers, and session a label for the record only."""
+    if kind not in INBOX_KINDS:
+        raise ValueError(f"unknown inbox kind {kind!r}")
+    box = _box(run_dir, "inbox")
+    record = {"v": RECORD_V, "n": 0, "kind": kind, "args": [str(a) for a in args], "session": session,
+              "answers": answers, "at": _now_iso()}
+    n = max(_numbers(box), default=0) + 1
+    while True:
+        record["n"] = n
+        tmp = _temp_file(_record_path(box, n), json.dumps(record))
+        try:
+            os.link(tmp, _record_path(box, n))  # unlike a rename, a link fails when the name is already taken
+            return n
+        except FileExistsError:
+            n += 1
+        finally:
+            os.unlink(tmp)
+
+
+def inbox_after(run_dir, n):
+    """Every inbox item numbered above n, in order."""
+    return _after(Path(run_dir) / "inbox", n, INBOX_KINDS)

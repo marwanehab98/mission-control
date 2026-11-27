@@ -1,6 +1,7 @@
 """Tests for runbox.py: the settings and the run folder's records."""
 import datetime
 import json
+import subprocess
 import sys
 import tempfile
 import threading
@@ -156,6 +157,88 @@ class Outbox(RunDir):
                     runbox.outbox_after(self.run_dir, 0)
                 self.assertEqual(caught.exception.path, path)
                 self.assertLess(time.monotonic() - start, 1.5)  # a whole record is not waited for
+
+    def test_a_listing_that_misses_an_earlier_record_does_not_skip_it(self):
+        for i in range(3):
+            runbox.emit(self.run_dir, "SAY", i)
+        # A folder listing taken while records are added may show 0003 and not 0002.
+        with unittest.mock.patch("runbox.os.listdir", return_value=["0001.json", "0003.json"]):
+            self.assertEqual([r["n"] for r in runbox.outbox_after(self.run_dir, 0)], [1, 2, 3])
+
+
+# One session command: it says it is ready, waits for the start file so that all of them write at once, then asks.
+REQUESTER = """
+import sys, time
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import runbox
+run_dir, start, label = sys.argv[2], Path(sys.argv[3]), sys.argv[4]
+Path(f"{start}.ready-{label}").touch()
+deadline = time.monotonic() + 30
+while not start.exists() and time.monotonic() < deadline:
+    time.sleep(0.001)
+print(runbox.request(run_dir, "message", [label], session=label))
+"""
+
+
+class Inbox(RunDir):
+    def test_request_writes_one_whole_record_each_time(self):
+        self.assertEqual(runbox.INBOX_KINDS, ("reply-file", "reply-word", "landed", "message", "after-limit", "stop",
+                                              "fallback", "attach"))
+        self.assertEqual(runbox.inbox_after(str(self.run_dir), 0), [])
+        self.assertEqual(runbox.request(str(self.run_dir), "stop"), 1)
+        self.assertEqual(runbox.request(self.run_dir, "reply-word", [Path("a b"), 7], session="s1", answers=4), 2)
+        first, second = runbox.inbox_after(self.run_dir, 0)
+        for record in (first, second):
+            at = datetime.datetime.fromisoformat(record.pop("at"))
+            self.assertEqual(at.utcoffset(), datetime.timedelta(0))
+        self.assertEqual(first, {"v": 1, "n": 1, "kind": "stop", "args": [], "session": "", "answers": None})
+        self.assertEqual(second, {"v": 1, "n": 2, "kind": "reply-word", "args": ["a b", "7"], "session": "s1",
+                                  "answers": 4})
+        self.assertEqual([r["n"] for r in runbox.inbox_after(self.run_dir, 1)], [2])
+        self.assertEqual(self.names("inbox"), ["0001.json", "0002.json"])
+
+    def test_request_takes_the_next_number_when_another_command_took_its_own(self):
+        runbox.request(self.run_dir, "stop", session="first")
+        # The second command listed the folder before the first one's record was there.
+        with unittest.mock.patch("runbox.os.listdir", return_value=[]):
+            self.assertEqual(runbox.request(self.run_dir, "attach", session="second"), 2)
+        self.assertEqual([(r["n"], r["session"]) for r in runbox.inbox_after(self.run_dir, 0)],
+                         [(1, "first"), (2, "second")])
+        self.assertEqual(self.names("inbox"), ["0001.json", "0002.json"])
+
+    def test_two_processes_get_two_numbers(self):
+        start = self.run_dir.parent / "start"
+        labels = [str(i) for i in range(8)]
+        procs = [subprocess.Popen([sys.executable, "-I", "-c", REQUESTER, str(SCRIPTS), str(self.run_dir),
+                                   str(start), label], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                 for label in labels]
+        deadline = time.monotonic() + 30
+        while len(list(start.parent.glob("start.ready-*"))) < 8 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        start.touch()
+        printed = {}
+        for label, proc in zip(labels, procs):
+            out, err = proc.communicate(timeout=30)
+            self.assertEqual(proc.returncode, 0, err)
+            printed[label] = int(out)
+        self.assertEqual(self.names("inbox"), [f"{n:04d}.json" for n in range(1, 9)])
+        records = runbox.inbox_after(self.run_dir, 0)
+        self.assertEqual([r["n"] for r in records], list(range(1, 9)))
+        # Each command's own record is under the number it was told.
+        self.assertEqual({r["session"]: r["n"] for r in records}, printed)
+        self.assertEqual({r["session"]: r["args"] for r in records}, {label: [label] for label in labels})
+
+    def test_request_rejects_an_unknown_kind(self):
+        with self.assertRaises(ValueError):
+            runbox.request(self.run_dir, "SAY")
+        self.assertEqual(runbox.inbox_after(self.run_dir, 0), [])
+
+    def test_an_outbox_kind_in_the_inbox_is_bad(self):
+        path = self.raw("inbox", "0001.json", json.dumps({"v": 1, "n": 1, "kind": "SAY"}))
+        with self.assertRaises(runbox.BadRecord) as caught:
+            runbox.inbox_after(self.run_dir, 0)
+        self.assertEqual(caught.exception.path, path)
 
 
 if __name__ == "__main__":
