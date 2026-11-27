@@ -8,12 +8,30 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # -I drops the script dir from sys.path
 from pairs import EFFORTS  # noqa: E402,F401
+from harness_base import COMMON_USAGE_PATTERNS  # noqa: E402
 from harness_base import (Adapter, READ_ONLY_GIT, _RULE_UNSAFE, _as_text, _block_text, _git_dir_spellings,  # noqa: E402,F401
                           _on, _one_line, _shell_spellings, _summarize_tool_args, _todo_summary)
 
 
 class AntigravityAdapter(Adapter):
     name, binary = "antigravity", "agy"
+    # The forms of the delay in the message text: "reset(s) after 2h30m5s", "retry in 34.07s" and a
+    # `"retryDelay": "12s"` field, as in Google's published error shapes (not seen from a limit hit live).
+    _SEC = r"\d+(?:\.\d+)?"
+    _AFTER = re.compile(r"resets?\s+after\s+(?:(\d+)\s*h(?![a-z])\s*)?(?:(\d+)\s*m(?![a-z])\s*)?"
+                        rf"(?:({_SEC})\s*s(?![a-z]))?", re.I)
+    _RETRY = re.compile(rf"retry\s+in\s+({_SEC})s\b|\"retryDelay\"\s*:\s*\"({_SEC})s\"", re.I)
+    usage_patterns = COMMON_USAGE_PATTERNS + (r"resets?\s+after\s+\d", rf"retry\s+in\s+{_SEC}s\b",
+                                              r"\"retryDelay\"")
+
+    @classmethod
+    def reset_time(cls, text, now, rate_event, overload_retry):
+        m = cls._AFTER.search(text)
+        if m and any(m.groups()):
+            h, mi, sec = m.groups()
+            return now + int(h or 0) * 3600 + int(mi or 0) * 60 + float(sec or 0)
+        m = cls._RETRY.search(text)
+        return now + float(m.group(1) or m.group(2)) if m else None
     # A command run in an agy session is a descendant of the agy process (live 2026-11-26, 1.5.18, an interactive
     # session; a -p worker's too: common.py stops them through it). No variable is known to be set by agy for its
     # commands: ANTIGRAVITY_* and AGY_* are settings a user exports.

@@ -17,6 +17,8 @@ from pathlib import Path
 # None when unknown.
 UsageLimit = namedtuple("UsageLimit", "line resets_at")
 
+USAGE_RESET_MAX = 8 * 86400  # seconds; a reset time further ahead than this counts as unknown
+
 # A bare 429 or "quota" turns up in ordinary text (token counts, code under review), so both need a word of error
 # context next to them, in either order ("quota reached", "out of quota", "got 429 from the API", "Error: 429").
 _429_CTX = r"(?:rate|limit|too many|resource|api|request|response|status|code|error|http)"
@@ -279,7 +281,18 @@ class Adapter:
             return None
         begin = text.rfind("\n", 0, m.start()) + 1
         end = text.find("\n", m.end())
-        return UsageLimit(_one_line(text[begin:None if end < 0 else end], 800), None)
+        line = _one_line(text[begin:None if end < 0 else end], 800)
+        at = cls.reset_time(text, now, rate_event, overload_retry)
+        # A time not after now is stale, and one over 8 days ahead is more likely a misread than a real reset.
+        if at is not None and not now < at <= now + USAGE_RESET_MAX:
+            at = None
+        return UsageLimit(line, at)
+
+    @classmethod
+    def reset_time(cls, text, now, rate_event, overload_retry):
+        """When the limit text reports resets, as epoch seconds, or None when no form this adapter reads is there.
+        An adapter overrides this; usage_limit checks the result against the allowed range."""
+        return None
 
     @classmethod
     def parse_stderr_line(cls, line, acc):

@@ -4,9 +4,11 @@ A module is not run; harnesses.py registers the class in ADAPTERS.
 import json
 import re
 import sys
+from datetime import datetime, timedelta
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # -I drops the script dir from sys.path
+from harness_base import COMMON_USAGE_PATTERNS  # noqa: E402
 from harness_base import (Adapter, READ_ONLY_GIT, _RULE_UNSAFE, _as_text, _block_text, _git_dir_spellings,  # noqa: E402,F401
                           _on, _one_line, _shell_spellings, _summarize_tool_args, _todo_summary)
 from pairs import EFFORTS  # noqa: E402
@@ -61,6 +63,69 @@ class ClaudeAdapter(Adapter):
     # foreground Bash call gave only heartbeats; thinking gives thinking_tokens events (work); a foreground
     # subagent's messages come with parent_tool_use_id (work), its Bash calls without heartbeats. A foreground
     # command is bounded by Claude Code's own Bash timeout (10 minutes at most by default), below the silence limit.
+    # The forms of the reset time in the message text ("resets 2am (Europe/Berlin)", "resets Nov 30 at 9am"), which
+    # the message shapes in tests/fixtures/harness/claude_usage_messages.txt carry. A zone is a parenthesised name
+    # with a slash: other text in parentheses, such as (overloaded_error), is not one.
+    _TIME = r"(\d{1,2})(?::(\d{2}))?\s*([ap]m)\b"
+    _ZONE = r"(?:\s*\(([A-Za-z_]+(?:/[A-Za-z0-9_+\-]+)+)\))?"
+    _MONTHS = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
+    _RESET_DAY = re.compile(rf"resets\s+({'|'.join(_MONTHS)})\s+(\d{{1,2}}),?\s+(?:at\s+)?{_TIME}{_ZONE}", re.I)
+    _RESET_TIME = re.compile(rf"resets\s+{_TIME}{_ZONE}", re.I)
+    usage_patterns = COMMON_USAGE_PATTERNS + (rf"resets\s+(?:{_TIME}|(?:{'|'.join(_MONTHS)})\s+\d)",)
+
+    @classmethod
+    def reset_time(cls, text, now, rate_event, overload_retry):
+        """The reset time from the latest rate_limit_info, else the message text, else (overloaded service only)
+        the retry delay."""
+        at = cls._event_reset(rate_event)
+        if at is not None:
+            return at
+        for rx, dated in ((cls._RESET_DAY, True), (cls._RESET_TIME, False)):
+            m = rx.search(text)
+            if m:
+                return cls._text_reset(m, dated, now)
+        if "overloaded_error" in text:
+            return now + overload_retry
+        return None
+
+    @staticmethod
+    def _event_reset(info):
+        """The latest resetsAt among the windows (and the top level) whose status is not "allowed", or None."""
+        if not isinstance(info, dict):
+            return None
+        windows = info.get("unifiedWindows")
+        parts = [info] + [w for w in windows.values() if isinstance(w, dict)] if isinstance(windows, dict) else [info]
+        times = [p["resetsAt"] for p in parts if "status" in p and p["status"] != "allowed"
+                 and isinstance(p.get("resetsAt"), (int, float)) and not isinstance(p.get("resetsAt"), bool)]
+        return float(max(times)) if times else None
+
+    @classmethod
+    def _text_reset(cls, m, dated, now):
+        """The epoch seconds a matched "resets ..." form names, or None when the zone or date cannot be read."""
+        *day, hour, minute, ampm, zone = m.groups()
+        hour, minute = int(hour), int(minute or 0)
+        if not 1 <= hour <= 12 or minute > 59:
+            return None
+        hour = hour % 12 + (12 if ampm.lower() == "pm" else 0)
+        try:
+            tz = None
+            if zone:
+                from zoneinfo import ZoneInfo
+                tz = ZoneInfo(zone)
+            here = datetime.fromtimestamp(now, tz)  # no zone: the machine's local time
+            if dated:
+                mon, d = cls._MONTHS.index(day[0].lower()) + 1, int(day[1])
+                at = here.replace(month=mon, day=d, hour=hour, minute=minute, second=0, microsecond=0)
+                if at.timestamp() <= now:
+                    at = at.replace(year=at.year + 1)
+            else:
+                at = here.replace(hour=hour, minute=minute, second=0, microsecond=0)
+                if at.timestamp() <= now:
+                    at += timedelta(days=1)
+            return at.timestamp()
+        except Exception:  # an unknown zone, or a date that does not exist (Feb 30)
+            return None
+
     NOISE_SUBTYPES = ("background_tasks_changed", "post_turn_summary", "api_retry")
     NOISE_PREFIXES = ("task_", "hook_")
 
@@ -302,6 +367,8 @@ class ClaudeAdapter(Adapter):
             acc["turn"] = True
         if ev_type and not cls._is_noise(data):
             acc["active"] = True
+        if ev_type == "rate_limit_event" and isinstance(data.get("rate_limit_info"), dict):
+            acc["rate_event"] = data["rate_limit_info"]  # the latest one, for the reset time of a limit
         if ev_type == "system" and data.get("subtype") == "background_tasks_changed":
             acc["background"] = len(data["tasks"]) if isinstance(data.get("tasks"), list) else 0
         if ev_type == "system" and data.get("subtype") == "init":
