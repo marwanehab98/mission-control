@@ -17,6 +17,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))  # -I drops the script dir from sys.path
+import harnesses  # noqa: E402
 from harnesses import _as_text, _one_line, get_adapter, launch_args, pick_style  # noqa: E402
 from pairs import Pair, parse_pair  # noqa: E402
 
@@ -676,14 +677,6 @@ def bundled_skills_dir(skill_name):
 # (space-separated names) keeps more. Crew and flight director workers run builds and tests, so they keep all.
 _SECRET_ENV = re.compile(r"(?i)(TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|PRIVATE_KEY|API_KEY|ACCESS_KEY|SESSION_KEY)"
                          r"|^(AWS|AZURE|GCP|GOOGLE_APPLICATION|GH|GITHUB|GITLAB|NPM|PYPI|DOCKER|KUBE|VAULT)_")
-_HARNESS_ENV = re.compile(r"^(ANTHROPIC_|CLAUDE_|CLAUDECODE$|GEMINI_|ANTIGRAVITY_|AGY_|GOOGLE_CLOUD_PROJECT$|"
-                          r"GOOGLE_API_KEY$|GOOGLE_GENAI_)")
-# A harness signed in through a cloud provider needs that provider's credentials too.
-_PROVIDER_ENV = [
-    ("CLAUDE_CODE_USE_BEDROCK", re.compile(r"^AWS_")),
-    ("CLAUDE_CODE_USE_VERTEX", re.compile(r"^(GOOGLE_|GCLOUD_|CLOUDSDK_|CLOUD_ML_|VERTEX_)")),
-    ("AGY_ADC_AUTH", re.compile(r"^(GOOGLE_|GCLOUD_|CLOUDSDK_)")),
-]
 
 
 # Harness settings whose names match the secret pattern (TOKEN) but hold no secret.
@@ -695,9 +688,14 @@ def worker_env(access, environ=None):
     if access != "read":
         return env
     keep = set(env.get("WORKER_ENV_KEEP", "").split())
-    providers = [pat for switch, pat in _PROVIDER_ENV if str(env.get(switch, "")).strip().lower() not in ("", "0", "false")]
+    # Each adapter says which variables its CLI needs (env_keep) and which a cloud provider adds when a switch is on
+    # (provider_env); the adapters are read on every call so a new adapter needs no change here.
+    adapters = list(harnesses.ADAPTERS.values())
+    kept = [re.compile(p) for a in adapters for p in a.env_keep]
+    providers = [re.compile(pat) for a in adapters for switch, pat in a.provider_env
+                 if str(env.get(switch, "")).strip().lower() not in ("", "0", "false")]
     return {k: v for k, v in env.items()
-            if k in keep or k in _NOT_SECRET_ENV or _HARNESS_ENV.match(k) or any(p.match(k) for p in providers)
+            if k in keep or k in _NOT_SECRET_ENV or any(p.match(k) for p in kept) or any(p.match(k) for p in providers)
             or not _SECRET_ENV.search(k)}
 
 

@@ -8,6 +8,7 @@ import sys
 import tempfile
 import time
 import unittest
+import unittest.mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -180,6 +181,21 @@ class WorkerPermissions(unittest.TestCase):
         self.assertNotIn("GITHUB_TOKEN", bedrock)
         vertex = common.worker_env("read", {"GOOGLE_APPLICATION_CREDENTIALS": "/k.json", "CLAUDE_CODE_USE_VERTEX": "1"})
         self.assertIn("GOOGLE_APPLICATION_CREDENTIALS", vertex)
+
+    def test_worker_env_patterns_come_from_the_adapters(self):
+        class StubWithEnvKeep(harnesses.Adapter):
+            env_keep = (r"^XHARNESS_",)
+        env = {"PATH": "/bin", "ANTHROPIC_API_KEY": "k", "CLAUDE_CODE_USE_BEDROCK": "1", "GEMINI_API_KEY": "g",
+               "AGY_ADC_AUTH": "1", "AWS_SECRET_ACCESS_KEY": "s", "GITHUB_TOKEN": "x", "XHARNESS_TOKEN": "t"}
+        got = common.worker_env("read", env)
+        for k in ("ANTHROPIC_API_KEY", "CLAUDE_CODE_USE_BEDROCK", "GEMINI_API_KEY", "AGY_ADC_AUTH",
+                  "AWS_SECRET_ACCESS_KEY"):
+            self.assertIn(k, got, k)
+        self.assertNotIn("GITHUB_TOKEN", got)
+        self.assertNotIn("AWS_SECRET_ACCESS_KEY", common.worker_env("read", {**env, "CLAUDE_CODE_USE_BEDROCK": "0"}))
+        self.assertNotIn("XHARNESS_TOKEN", got)
+        with unittest.mock.patch.dict(harnesses.ADAPTERS, {"x": StubWithEnvKeep}):
+            self.assertIn("XHARNESS_TOKEN", common.worker_env("read", env))
 
     def test_claude_read_profile(self):
         repo = str(Path("/tmp/repo").resolve())
