@@ -21,6 +21,27 @@ def missing_pieces(cls):
     return [n for n in Adapter.REQUIRED if not any(n in vars(c) for c in owners)]
 
 
+def detect_commands(cls):
+    """The commands detect runs for an adapter, the way harnesses._prefetch lists them."""
+    cmds = [cls.version_cmd, getattr(cls, "models_cmd", None) or (), ("--help",), ("plugin", "list"), ("mcp", "list"),
+            cls.auth_cmd or ()]
+    return [tuple(c) for c in dict.fromkeys(tuple(c) for c in cmds) if c]
+
+
+def fixture_problems(cls):
+    """Each command detect runs that has no recorded fixture, and a recorded stream that is missing, named."""
+    found = []
+    for cmd in detect_commands(cls):
+        fixture = harnesses.FIXTURE_FILES.get((cls.binary, *cmd))
+        if not fixture or not (FIXTURES / fixture).is_file():
+            found.append(f"no fixture for the command: {cls.binary} {' '.join(cmd)}")
+    if not (FIXTURES / f"{cls.binary}_stream.ndjson").is_file():
+        found.append(f"no recorded stream fixture: {cls.binary}_stream.ndjson")
+    if not (cls.session_procs or cls.session_env):
+        found.append("nothing marks its sessions (session_procs or session_env)")
+    return found
+
+
 class HarnessContract(unittest.TestCase):
     def test_each_adapter_meets_the_contract(self):
         runner = harnesses.fixture_runner(str(FIXTURES))
@@ -28,11 +49,11 @@ class HarnessContract(unittest.TestCase):
             with self.subTest(adapter=name):
                 self.assertEqual(cls.__module__, f"harness_{name}")
                 self.assertEqual(missing_pieces(cls), [], f"{name} lacks pieces of the contract")
-                for cmd, fixture in harnesses.FIXTURE_FILES.items():
-                    if cmd[0] == cls.binary:
-                        self.assertTrue((FIXTURES / fixture).is_file(), f"{cmd} has no fixture {fixture}")
+                self.assertEqual(fixture_problems(cls), [], f"{name} lacks fixtures or session marks")
                 a = cls(runner, HOME, {})
-                for call in (a.find, a.models, a.plugins, a.mcp, a.auth_evidence, a.read_sandbox):
+                self.assertIsNotNone(a.find(), "find() found nothing on the fixtures")
+                self.assertTrue(a.models(), "models() is empty on the fixtures")
+                for call in (a.plugins, a.mcp, a.auth_evidence, a.read_sandbox):
                     call()
                 for args in (("full",),
                              ("read", ["/tmp/out"], ["/tmp/repo"], "/tmp/repo")):
@@ -45,14 +66,28 @@ class HarnessContract(unittest.TestCase):
                         final = cls.parse_stream_event(json.loads(line), acc)[1] or final
                 self.assertIsNotNone(final, "the recorded stream gives no final envelope")
                 self.assertTrue(cls.is_envelope(final))
-                self.assertTrue(cls.session_procs or cls.session_env, "nothing marks its sessions")
 
     def test_a_stub_adapter_is_named(self):
         class Stub(Adapter):
-            pass
+            name = binary = "stub"
+            models_cmd = ("models",)
         missing = missing_pieces(Stub)
         self.assertIn("models", missing)
         self.assertIn("permission_args", missing)
+        problems = fixture_problems(Stub)
+        for expect in ("no fixture for the command: stub --version", "no fixture for the command: stub models",
+                       "no fixture for the command: stub --help", "no fixture for the command: stub plugin list",
+                       "no fixture for the command: stub mcp list", "no recorded stream fixture: stub_stream.ndjson",
+                       "nothing marks its sessions (session_procs or session_env)"):
+            with self.subTest(expect=expect):
+                self.assertIn(expect, problems)
+
+    def test_a_real_adapter_missing_its_session_marks_is_named(self):
+        for cls in harnesses.ADAPTERS.values():
+            with self.subTest(adapter=cls.name):
+                class Bare(cls):
+                    session_procs = session_env = ()
+                self.assertEqual(fixture_problems(Bare), ["nothing marks its sessions (session_procs or session_env)"])
 
 
 if __name__ == "__main__":
