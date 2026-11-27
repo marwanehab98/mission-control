@@ -6,6 +6,10 @@ imports it, so the reverse would be a circular import. Every function that takes
 Files in a run folder:
   outbox/NNNN.json  one item for the session, written by the driver, numbered upward from 0001, never rewritten
   inbox/NNNN.json   one request for the driver, written by a session command, numbered the same way
+  driver.json       what the driver says about itself; whether one is alive is read from the flock on .driver.lock
+  .listener         {"gen", "beat"}: the listening sessions' generation and the epoch time of the last beat;
+                    changed only under a flock on .listener.lock
+  .outbox.pos       the number of the last outbox item delivered to a session
 
 Every record is written whole: to a temporary file first, which is then renamed (the driver) or hard-linked to a
 free number (a session command, so two never share one) into place. A process killed at any moment leaves at most a
@@ -18,6 +22,7 @@ Status lines (for the script that catches the exception to print):
 Exit codes: none of its own.
 """
 import datetime
+import fcntl
 import json
 import os
 import re
@@ -212,3 +217,90 @@ def open_question(run_dir):
 def answer_for(run_dir, n):
     """The first inbox item that answers outbox item n, or None."""
     return next((r for r in inbox_after(run_dir, 0) if r.get("answers") == n), None)
+
+
+def _read_json_object(path):
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def write_driver(run_dir, **fields):
+    """Replace driver.json with these fields."""
+    _write_whole(Path(run_dir) / "driver.json", json.dumps({**fields, "v": RECORD_V}))
+
+
+def read_driver(run_dir):
+    """driver.json, or None when it is missing or unreadable. It does not say whether a driver is alive."""
+    return _read_json_object(Path(run_dir) / "driver.json")
+
+
+def _lock_held(lock):
+    """Whether anyone holds an exclusive flock on the file, probed as switch.lock_free does."""
+    if not lock.exists():
+        return False
+    try:
+        with lock.open("a+", encoding="utf-8") as fh:
+            try:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            fcntl.flock(fh, fcntl.LOCK_UN)
+    except OSError:
+        pass
+    return False
+
+
+def driver_pid(run_dir):
+    """The pid driver.json names while the run's driver lock is held, else None. Only the lock says that a driver is
+    alive: the kernel releases it when the process dies, while the files stay."""
+    if not _lock_held(Path(run_dir) / ".driver.lock"):
+        return None
+    pid = (read_driver(run_dir) or {}).get("pid")
+    return pid if type(pid) is int and pid > 0 else None
+
+
+def read_listener(run_dir):
+    """The listening sessions' generation and the time of the last beat; zeros when .listener is missing or
+    unreadable."""
+    record = _read_json_object(Path(run_dir) / ".listener")
+    try:
+        return {"gen": int(record["gen"]), "beat": float(record["beat"])}
+    except (TypeError, KeyError, ValueError, OverflowError):
+        return {"gen": 0, "beat": 0.0}
+
+
+def _change_listener(run_dir, add, now):
+    run_dir = Path(run_dir)
+    # wait beats while attach raises the generation: without a lock between the read and the write, a beat could put
+    # the old generation back. Readers need no lock, since the file is replaced whole.
+    with (run_dir / ".listener.lock").open("a+", encoding="utf-8") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        gen = read_listener(run_dir)["gen"] + add
+        beat_at = float(time.time() if now is None else now)
+        _write_whole(run_dir / ".listener", json.dumps({"gen": gen, "beat": beat_at}))
+    return gen
+
+
+def beat(run_dir, now=None):
+    """Say that a session is listening now. The generation stays."""
+    _change_listener(run_dir, 0, now)
+
+
+def bump_generation(run_dir, now=None):
+    """Add 1 to the listener's generation, with a beat, and return the new generation."""
+    return _change_listener(run_dir, 1, now)
+
+
+def outbox_pos(run_dir):
+    """The number of the last outbox item delivered to a session; 0 when none was."""
+    try:
+        return int((Path(run_dir) / ".outbox.pos").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return 0
+
+
+def set_outbox_pos(run_dir, n):
+    _write_whole(Path(run_dir) / ".outbox.pos", str(int(n)))

@@ -273,5 +273,126 @@ class OpenQuestion(RunDir):
         self.assertIsNone(runbox.answer_for(self.run_dir, relay + 1))
 
 
+# Stands in for a driver: it takes the run's driver lock, says so, and holds it until its input closes or it dies.
+HOLDER = """
+import fcntl, sys
+fh = open(sys.argv[1], "a+")
+fcntl.flock(fh, fcntl.LOCK_EX)
+print("held", flush=True)
+sys.stdin.read()
+"""
+
+
+def hold_driver_lock(test, run_dir):
+    """A process holding <run_dir>/.driver.lock; it is gone when the test ends."""
+    proc = subprocess.Popen([sys.executable, "-I", "-c", HOLDER, str(Path(run_dir) / ".driver.lock")],
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+
+    def end():
+        proc.kill()
+        proc.communicate()
+
+    test.addCleanup(end)
+    test.assertEqual(proc.stdout.readline(), "held\n")
+    return proc
+
+
+class DriverRecord(RunDir):
+    def test_write_and_read_driver(self):
+        self.assertIsNone(runbox.read_driver(self.run_dir))
+        runbox.write_driver(str(self.run_dir), pid=12, state="running", v=9)
+        self.assertEqual(runbox.read_driver(str(self.run_dir)), {"v": 1, "pid": 12, "state": "running"})
+        runbox.write_driver(self.run_dir, state="stopped", reason="paused")  # the record is replaced, not merged
+        self.assertEqual(runbox.read_driver(self.run_dir), {"v": 1, "state": "stopped", "reason": "paused"})
+        for text in ('{"v": 1, "pi', "[1]", ""):
+            with self.subTest(text=text):
+                (self.run_dir / "driver.json").write_text(text, encoding="utf-8")
+                self.assertIsNone(runbox.read_driver(self.run_dir))
+
+    def test_driver_pid_needs_a_held_lock(self):
+        runbox.write_driver(self.run_dir, pid=4321)
+        lock = self.run_dir / ".driver.lock"
+        self.assertIsNone(runbox.driver_pid(self.run_dir))
+        self.assertFalse(lock.exists())  # looking does not create it
+        lock.touch()
+        self.assertIsNone(runbox.driver_pid(self.run_dir))
+        holder = hold_driver_lock(self, self.run_dir)
+        self.assertEqual(runbox.driver_pid(str(self.run_dir)), 4321)
+        self.assertEqual(runbox.driver_pid(self.run_dir), 4321)  # looking does not take the lock away
+        holder.kill()  # a driver killed at any moment: the kernel releases its lock, and its files stay
+        holder.wait()
+        self.assertIsNone(runbox.driver_pid(self.run_dir))
+        self.assertTrue(lock.exists())
+
+    def test_driver_pid_is_none_when_the_record_names_no_process(self):
+        hold_driver_lock(self, self.run_dir)
+        self.assertIsNone(runbox.driver_pid(self.run_dir))
+        for text in ('{"v": 1, "pi', '{"v": 1}', '{"v": 1, "pid": "12"}', '{"v": 1, "pid": 0}',
+                     '{"v": 1, "pid": true}'):
+            with self.subTest(text=text):
+                (self.run_dir / "driver.json").write_text(text, encoding="utf-8")
+                self.assertIsNone(runbox.driver_pid(self.run_dir))
+
+
+# One session command that changes the listener many times, as wait (beat) and attach (generation) do at once.
+LISTENER = """
+import sys, time
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import runbox
+start = Path(sys.argv[3])
+while not start.exists():
+    time.sleep(0.001)
+for _ in range(50):
+    if sys.argv[4] == "bump":
+        runbox.bump_generation(sys.argv[2])
+    else:
+        runbox.beat(sys.argv[2])
+"""
+
+
+class Listener(RunDir):
+    def test_listener_generation_and_beat(self):
+        self.assertEqual(runbox.read_listener(self.run_dir), {"gen": 0, "beat": 0.0})
+        self.assertEqual(runbox.bump_generation(str(self.run_dir), now=100.0), 1)
+        self.assertEqual(runbox.read_listener(self.run_dir), {"gen": 1, "beat": 100.0})
+        self.assertEqual(runbox.bump_generation(self.run_dir, now=200.0), 2)
+        self.assertEqual(runbox.read_listener(str(self.run_dir)), {"gen": 2, "beat": 200.0})
+        self.assertIsNone(runbox.beat(str(self.run_dir), now=250.5))
+        self.assertEqual(runbox.read_listener(self.run_dir), {"gen": 2, "beat": 250.5})
+
+    def test_beat_and_bump_default_to_the_time_now(self):
+        for change in (runbox.beat, runbox.bump_generation):
+            with self.subTest(change=change.__name__):
+                before = time.time()
+                change(self.run_dir)
+                self.assertTrue(before <= runbox.read_listener(self.run_dir)["beat"] <= time.time())
+
+    def test_an_unreadable_listener_reads_as_zeros(self):
+        for text in ('{"gen": 3, "be', "[3]", '{"gen": 3}', '{"gen": "x", "beat": 1}', '{"gen": 3, "beat": null}'):
+            with self.subTest(text=text):
+                (self.run_dir / ".listener").write_text(text, encoding="utf-8")
+                self.assertEqual(runbox.read_listener(self.run_dir), {"gen": 0, "beat": 0.0})
+
+    def test_a_beat_never_takes_back_a_generation_raised_at_the_same_moment(self):
+        start = self.run_dir.parent / "start"
+        procs = [subprocess.Popen([sys.executable, "-I", "-c", LISTENER, str(SCRIPTS), str(self.run_dir), str(start),
+                                   what], stderr=subprocess.PIPE, text=True) for what in ["bump", "beat"] * 4]
+        start.touch()
+        for proc in procs:
+            err = proc.communicate(timeout=60)[1]
+            self.assertEqual(proc.returncode, 0, err)
+        self.assertEqual(runbox.read_listener(self.run_dir)["gen"], 200)
+
+
+class OutboxPosition(RunDir):
+    def test_outbox_pos_round_trip(self):
+        self.assertEqual(runbox.outbox_pos(self.run_dir), 0)
+        runbox.set_outbox_pos(str(self.run_dir), 7)
+        self.assertEqual(runbox.outbox_pos(str(self.run_dir)), 7)
+        runbox.set_outbox_pos(self.run_dir, 12)
+        self.assertEqual(runbox.outbox_pos(self.run_dir), 12)
+
+
 if __name__ == "__main__":
     unittest.main()
