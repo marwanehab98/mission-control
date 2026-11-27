@@ -7,9 +7,11 @@ Usage:
 The golden files in tests/fixtures/golden/ are generated, never edited by hand. Exit 0 on success, 2 on bad usage.
 """
 import json
+import re
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))  # -I drops the script's own folder from sys.path
@@ -56,6 +58,11 @@ class GoldenTests(unittest.TestCase):
 
     def test_sample_log_costs_match_golden(self):
         self.assertEqual(costs.summarize(SAMPLE), (GOLDEN / "costs.md").read_text(encoding="utf-8"))
+
+    def test_a_changed_pattern_is_caught(self):
+        golden = (GOLDEN / "notes.txt").read_text(encoding="utf-8").splitlines()
+        with mock.patch.object(watch, "ROUTINE", re.compile("never-matches")):
+            self.assertNotEqual(note_rows(sample_lines()), golden)
 
 
 if __name__ == "__main__":
