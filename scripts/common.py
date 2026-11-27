@@ -1091,7 +1091,7 @@ class WorkerRunner:
         if entry in _CHILDREN:
             _CHILDREN.remove(entry)
         if self.r.get("WORKER_PID") == str(entry[0].pid):
-            self.r.set(WORKER_PID=None, WORKER_EXE=None)
+            self.r.set(WORKER_PID=None, WORKER_EXE=None, WORKER_CONV=None, WORKER_TAG=None)
 
     def _abandon_worker(self, entry, kids, log_fh, line):
         """Clean up after exec_prompt is unwound by an exception: stop the worker and what it started (kids: listed
@@ -1275,7 +1275,8 @@ class WorkerRunner:
         seen_kids = []
         try:
             if self.r.get("RUN_DIR"):
-                self.r.set(WORKER_PID=proc.pid, WORKER_EXE=exe)
+                # A call killed before it could forget its worker may have left that worker's conversation.
+                self.r.set(WORKER_PID=proc.pid, WORKER_EXE=exe, WORKER_CONV=None, WORKER_TAG=None)
 
             log_hint = f" log={log_path}" if log_path else ""
             self._emit_progress(log_fh, f"[worker] start {tag} ({harness} pid={proc.pid}){log_hint}",
@@ -1292,6 +1293,7 @@ class WorkerRunner:
             # event belongs to a turn ("turn": the worker is at work) and how many background commands it reports
             # ("background").
             stream_acc = {}
+            recorded_conv = None  # the WORKER_CONV written for this worker
             stdout_lines = collections.deque(maxlen=2000)  # bounded: a long stream's events are not all needed
             # (without stream-json, pieces as they arrived)
             stderr_lines = collections.deque(maxlen=2000)  # bounded the same way; error checks read its tail
@@ -1421,6 +1423,11 @@ class WorkerRunner:
                     if isinstance(obj, dict):
                         background_before = stream_acc.get("background")
                         summary, env_obj = adapter.parse_stream_event(obj, stream_acc)
+                        # Compared first: one adapter sets the conversation on every init event, the other only once.
+                        conv = stream_acc.get("conversation_id")
+                        if conv and conv != recorded_conv and self.r.get("RUN_DIR"):
+                            self.r.set(WORKER_CONV=conv, WORKER_TAG=tag)
+                            recorded_conv = conv
                         if stream_acc.pop("active", False) or env_obj is not None:
                             last_turn = time.monotonic()
                         if env_obj is not None:

@@ -5,6 +5,7 @@ import re
 import signal
 import subprocess
 import sys
+import threading
 import time
 import unittest
 import unittest.mock
@@ -1030,6 +1031,76 @@ class RunnerUnitTests(MultiHarnessBase):
         self.assertIsNone(common.launch_hook)
         res = self._runner().run("p", pair="claude:opus@high", worktree=self.impl)
         self.assertEqual(res[:2], ("done", "succeeded"))
+
+    def _run_watched(self, pair, label):
+        """Run a worker on a thread and return (the state seen once it names a conversation, or the last one read,
+        the thread's result list, the thread)."""
+        out = []
+        runner = self._runner()
+        t = threading.Thread(target=lambda: out.append(runner.run("p", pair=pair, worktree=self.impl, access="read",
+                                                                 label=label)))
+        t.start()
+        self.addCleanup(t.join, 30)
+        deadline = time.monotonic() + 5
+        while True:
+            seen = self.st()  # the state is replaced atomically, so a read never finds it half written
+            if "WORKER_CONV" in seen or time.monotonic() > deadline or not t.is_alive():
+                return seen, out, t
+            time.sleep(0.05)
+
+    def test_worker_conv_is_recorded_while_the_worker_runs(self):
+        cases = (("claude:opus@high", self.claude_behave, "s_live",
+                  {"type": "system", "subtype": "init", "session_id": "s_live"}),
+                 ("antigravity:gemini-4-hydrogen@high", self.behave, "conv_live",
+                  {"event": "init", "conversation_id": "conv_live", "init": {}}))
+        for pair, behave, conv, init in cases:
+            with self.subTest(pair=pair):
+                behave({"do": "script", "session_id": conv, "steps": [
+                    {"event": init}, {"sleep": 2}, {"result": "DONE\n"}]})
+                seen, out, t = self._run_watched(pair, "01-implement")
+                self.assertEqual((seen.get("WORKER_CONV"), seen.get("WORKER_TAG")), (conv, "01-implement"))
+                self.assertIn("WORKER_PID", seen)
+                t.join(30)
+                self.assertEqual(out[0], ("done", "succeeded", "DONE\n", conv))
+                for key in ("WORKER_CONV", "WORKER_TAG", "WORKER_PID"):
+                    self.assertIsNone(self.st(key), key)
+
+    def test_worker_conv_is_written_only_when_the_stream_names_another_conversation(self):
+        def init(sid):
+            return {"event": {"type": "system", "subtype": "init", "session_id": sid}}
+
+        self.claude_behave({"do": "script", "session_id": "s_b", "steps": [
+            init("s_a"), init("s_a"), init("s_b"), init("s_b"), {"result": "DONE\n"}]})
+        # What a driver killed mid-call leaves behind: the same conversation, for another call.
+        self._set_state(WORKER_CONV="s_a", WORKER_TAG="gone")
+        written = []
+        real = Run.set
+
+        def spy(run, **kv):
+            if kv.get("WORKER_CONV"):
+                written.append((kv["WORKER_CONV"], kv.get("WORKER_TAG")))
+            real(run, **kv)
+
+        with unittest.mock.patch.object(Run, "set", spy):
+            res = self._runner().run("p", pair="claude:opus@high", worktree=self.impl, label="bg")
+        self.assertEqual(res[:2], ("done", "succeeded"))
+        self.assertEqual(written, [("s_a", "bg"), ("s_b", "bg")])
+        self.assertIsNone(self.st("WORKER_CONV"))
+        self.assertIsNone(self.st("WORKER_TAG"))
+
+    def test_a_new_worker_call_drops_the_conversation_a_killed_one_left(self):
+        self._set_state(WORKER_CONV="s_old", WORKER_TAG="gone")
+        seen = []
+        real = Run.set
+
+        def spy(run, **kv):
+            real(run, **kv)
+            if kv.get("WORKER_PID"):
+                seen.append((run.get("WORKER_CONV"), run.get("WORKER_TAG")))
+
+        with unittest.mock.patch.object(Run, "set", spy):
+            self._runner().run("p", pair="claude:opus@high", worktree=self.impl)
+        self.assertEqual(seen, [(None, None)])  # never another worker's conversation beside this one's pid
 
     def test_a_worker_needs_a_harness(self):
         # No CLI is assumed: a call without a pair or a harness is a mistake, not an Antigravity worker.
