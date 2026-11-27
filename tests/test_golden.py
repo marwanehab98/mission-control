@@ -16,6 +16,7 @@ sys.path.insert(0, str(ROOT / "scripts"))  # -I drops the script's own folder fr
 sys.path.insert(0, str(ROOT / "animation"))
 
 import cues  # noqa: E402
+import watch  # noqa: E402
 
 SAMPLE = ROOT / "animation" / "sample-progress.log"
 GOLDEN = ROOT / "tests" / "fixtures" / "golden"
@@ -30,15 +31,26 @@ def cue_rows(lines):
     return [None if (c := cues.parse_line(line)) is None else list(c) for line in lines]
 
 
+def note_rows(lines):
+    """For each line `wait` shows: '1' or '0' for whether it wakes the Capsule Communicator, a tab, the note."""
+    return [f"{1 if watch.wakes(line) else 0}\t" + watch.format_line(line, Path("/run"))
+            for line in lines if watch.shows(line)]
+
+
 def write_golden():
     GOLDEN.mkdir(parents=True, exist_ok=True)
     (GOLDEN / "cues.json").write_text(json.dumps(cue_rows(sample_lines()), indent=1) + "\n", encoding="utf-8")
+    (GOLDEN / "notes.txt").write_text("\n".join(note_rows(sample_lines())) + "\n", encoding="utf-8")
 
 
 class GoldenTests(unittest.TestCase):
     def test_sample_log_cues_match_golden(self):
         golden = json.loads((GOLDEN / "cues.json").read_text(encoding="utf-8"))
         self.assertEqual(cue_rows(sample_lines()), golden)
+
+    def test_sample_log_notes_match_golden(self):
+        golden = (GOLDEN / "notes.txt").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(note_rows(sample_lines()), golden)
 
 
 if __name__ == "__main__":
