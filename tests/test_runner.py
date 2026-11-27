@@ -268,6 +268,15 @@ class RunnerUnitTests(MultiHarnessBase):
         self.assertEqual(res[0], "usage")
         self.assertEqual(self.st("USAGE_STEP"), "w")
 
+    def test_the_reset_time_comes_from_the_streams_rate_limit_event(self):
+        resets = int(time.time()) + 900
+        event = {"type": "rate_limit_event", "rate_limit_info": {"status": "rejected", "resetsAt": resets}}
+        self.claude_behave({"do": "response", "raw_stdout": json.dumps(event),
+                            "raw_stderr": "You've hit your limit", "rc": 1})
+        res = self._runner().run("p", pair="claude:opus@high", worktree=self.impl, label="w")
+        self.assertEqual(res[0], "usage")
+        self.assertEqual(self.st("USAGE_RESET"), str(resets))
+
     # Stream events a crashed worker printed before it died: they quote token counts and tool output.
     INNOCUOUS = "\n".join(json.dumps(e) for e in (
         {"type": "assistant", "message": {"content": [{"type": "text", "text": "Checking the quota code."}],

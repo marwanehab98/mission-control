@@ -1,7 +1,7 @@
 """Tests for Adapter.usage_limit: which messages are a usage limit, and when the limit resets."""
 import sys
 import unittest
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 SKILL = Path(__file__).resolve().parent.parent
@@ -32,7 +32,9 @@ class Detection(unittest.TestCase):
                         self.assertEqual(got.line, line)
 
     def test_ordinary_text_is_not_a_limit(self):
-        for text in ("read 429 lines of quota.py", "the rate of change", ""):
+        for text in ("read 429 lines of quota.py", "the rate of change", "",
+                     "connection reset after 30s idle", "request failed, retry in 2s", "resets 3:30pm",
+                     '"retryDelay": "12s"', "resets Nov 30 at 9am", "reset after 45s"):
             for name, cls in harnesses.ADAPTERS.items():
                 with self.subTest(adapter=name, text=text):
                     self.assertIsNone(cls.usage_limit(text, 1000.0))
@@ -52,12 +54,13 @@ def berlin_next_2am():
 
 CLAUDE_TABLE = [
     ("You've hit your limit · resets 2am", None, 46800),
-    ("resets 3:30pm", None, 9000),
-    ("resets 1pm", None, 86400),
-    ("resets 2am (Not/AZone)", None, None),
-    ("resets Nov 30, 9am", None, 2 * 86400 + 20 * 3600),
-    ("resets Nov 30 at 9am", None, 2 * 86400 + 20 * 3600),
-    ("resets Dec 9 at 9am", None, None),
+    ("You've hit your limit · resets 3:30pm", None, 9000),
+    ("You've hit your limit · resets 1pm", None, 86400),
+    ("hit your limit · resets 2am (Not/AZone)", None, None),
+    ("hit your limit · resets 2am (Nowhere)", None, None),
+    ("hit your limit · resets Nov 30, 9am", None, 2 * 86400 + 20 * 3600),
+    ("hit your limit · resets Nov 30 at 9am", None, 2 * 86400 + 20 * 3600),
+    ("hit your limit · resets Dec 9 at 9am", None, None),
     ("You've hit your limit", {"status": "rejected", "resetsAt": NOW + 600}, 600),
     ("You've hit your limit · resets 2am", {"status": "rejected", "resetsAt": NOW + 600}, 600),
     ("You've hit your limit · resets 2am", {"status": "allowed", "resetsAt": NOW + 600,
@@ -69,18 +72,29 @@ CLAUDE_TABLE = [
     ("You've hit your limit", {"status": "rejected", "resetsAt": NOW - 5}, None),
     ("You've hit your limit", {"status": "rejected", "resetsAt": NOW + 700000}, None),
     ("API Error: 529 overloaded_error", None, 300),
+    # A warning is not a limit: the overload keeps its own delay, and a five-hour rejection beats a weekly warning.
+    ("API Error: 529 overloaded_error", {"status": "allowed", "unifiedWindows": {
+        "seven_day": {"status": "allowed_warning", "resetsAt": NOW + 400000}}}, 300),
+    ("You've hit your limit", {"status": "allowed", "unifiedWindows": {
+        "five_hour": {"status": "rejected", "resetsAt": NOW + 100},
+        "seven_day": {"status": "allowed_warning", "resetsAt": NOW + 400000}}}, 100),
+    # The edges of the allowed range.
+    ("You've hit your limit", {"status": "rejected", "resetsAt": NOW}, None),
+    ("You've hit your limit", {"status": "rejected", "resetsAt": NOW + 691200}, 691200),
+    ("You've hit your limit", {"status": "rejected", "resetsAt": NOW + 691201}, None),
     ("You've hit your limit · resets 2am (overloaded_error)", None, 46800),
     ("You've hit your limit · resets tomorrow", None, None),
+    ("You've hit your limit · resets 13pm", None, None),
 ]
 
 AGY_TABLE = [
-    ("quota will reset after 2h30m5s", None, 9005),
-    ("resets after 45s", None, 45),
-    ("Please retry in 34.07s", None, 34.07),
-    ('"retryDelay": "12s"', None, 12),
+    ("RESOURCE_EXHAUSTED: quota will reset after 2h30m5s", None, 9005),
+    ("usage limit: resets after 45s", None, 45),
+    ("RESOURCE_EXHAUSTED: Please retry in 34.07s", None, 34.07),
+    ('RESOURCE_EXHAUSTED {"retryDelay": "12s"}', None, 12),
     ("usageLimitReached: You've hit your 5-hour limit", None, None),
-    ("reset after 300h", None, None),
-    ("quota will reset after 1h 30m", None, 5400),
+    ("usage limit: reset after 300h", None, None),
+    ("usage limit: quota will reset after 1h 30m", None, 5400),
 ]
 
 
@@ -105,8 +119,24 @@ class ResetTimes(unittest.TestCase):
 
     @unittest.skipIf(BERLIN is None, "Europe/Berlin cannot be loaded here")
     def test_claude_reset_time_in_a_named_zone(self):
-        got = harnesses.ADAPTERS["claude"].usage_limit("resets 2am (Europe/Berlin)", NOW)
+        got = harnesses.ADAPTERS["claude"].usage_limit("hit your limit · resets 2am (Europe/Berlin)", NOW)
         self.assertAlmostEqual(got.resets_at, berlin_next_2am(), places=3)
+
+    @unittest.skipIf(BERLIN is None, "zone database cannot be loaded here")
+    def test_claude_reset_time_in_a_zone_without_a_slash(self):
+        got = harnesses.ADAPTERS["claude"].usage_limit("hit your limit · resets 2am (UTC)", NOW)
+        utc = datetime.fromtimestamp(NOW, timezone.utc)
+        want = utc.replace(hour=2, minute=0, second=0, microsecond=0)
+        if want.timestamp() <= NOW:
+            want += timedelta(days=1)
+        self.assertAlmostEqual(got.resets_at, want.timestamp(), places=3)
+
+    def test_claude_stream_keeps_the_latest_rate_limit_event(self):
+        cls, acc = harnesses.ADAPTERS["claude"], {}
+        for info in ({"status": "allowed"}, {"status": "rejected", "resetsAt": 5}):
+            cls.parse_stream_event({"type": "rate_limit_event", "rate_limit_info": info}, acc)
+        self.assertEqual(acc["rate_event"], {"status": "rejected", "resetsAt": 5})
+        self.assertNotIn("active", acc)
 
     def test_antigravity_reset_times(self):
         self.check("antigravity", AGY_TABLE)

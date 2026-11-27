@@ -67,11 +67,14 @@ class ClaudeAdapter(Adapter):
     # the message shapes in tests/fixtures/harness/claude_usage_messages.txt carry. A zone is a parenthesised name
     # with a slash: other text in parentheses, such as (overloaded_error), is not one.
     _TIME = r"(\d{1,2})(?::(\d{2}))?\s*([ap]m)\b"
-    _ZONE = r"(?:\s*\(([A-Za-z_]+(?:/[A-Za-z0-9_+\-]+)+)\))?"
+    # A zone is Area/Location, or a one-word name that starts with a capital (UTC, GMT, EST); lower case with an
+    # underscore, as in (overloaded_error), is not one.
+    _ZONE = r"(?:\s*\(([A-Za-z_]+(?:/[A-Za-z0-9_+\-]+)+|(?-i:[A-Z][A-Za-z0-9+\-]*))\))?"
     _MONTHS = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
     _RESET_DAY = re.compile(rf"resets\s+({'|'.join(_MONTHS)})\s+(\d{{1,2}}),?\s+(?:at\s+)?{_TIME}{_ZONE}", re.I)
     _RESET_TIME = re.compile(rf"resets\s+{_TIME}{_ZONE}", re.I)
-    usage_patterns = COMMON_USAGE_PATTERNS + (rf"resets\s+(?:{_TIME}|(?:{'|'.join(_MONTHS)})\s+\d)",)
+    # The reset forms only read a time from a message that is already a limit; they never make one.
+    usage_patterns = COMMON_USAGE_PATTERNS
 
     @classmethod
     def reset_time(cls, text, now, rate_event, overload_retry):
@@ -95,8 +98,12 @@ class ClaudeAdapter(Adapter):
             return None
         windows = info.get("unifiedWindows")
         parts = [info] + [w for w in windows.values() if isinstance(w, dict)] if isinstance(windows, dict) else [info]
-        times = [p["resetsAt"] for p in parts if "status" in p and p["status"] != "allowed"
-                 and isinstance(p.get("resetsAt"), (int, float)) and not isinstance(p.get("resetsAt"), bool)]
+        # A rejected window is the one that stops the run; allowed_warning only says a window is nearly used, so it
+        # is no limit (its far-off reset would replace the delay of an overload or of a five-hour rejection).
+        stopped = [p for p in parts if p.get("status") == "rejected"] or \
+            [p for p in parts if "status" in p and p["status"] not in ("allowed", "allowed_warning")]
+        times = [p["resetsAt"] for p in stopped
+                 if isinstance(p.get("resetsAt"), (int, float)) and not isinstance(p.get("resetsAt"), bool)]
         return float(max(times)) if times else None
 
     @classmethod

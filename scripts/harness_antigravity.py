@@ -21,8 +21,7 @@ class AntigravityAdapter(Adapter):
     _AFTER = re.compile(r"resets?\s+after\s+(?:(\d+)\s*h(?![a-z])\s*)?(?:(\d+)\s*m(?![a-z])\s*)?"
                         rf"(?:({_SEC})\s*s(?![a-z]))?", re.I)
     _RETRY = re.compile(rf"retry\s+in\s+({_SEC})s\b|\"retryDelay\"\s*:\s*\"({_SEC})s\"", re.I)
-    usage_patterns = COMMON_USAGE_PATTERNS + (r"resets?\s+after\s+\d", rf"retry\s+in\s+{_SEC}s\b",
-                                              r"\"retryDelay\"")
+    usage_patterns = COMMON_USAGE_PATTERNS  # the delay forms only read a time from a message that is a limit
 
     @classmethod
     def reset_time(cls, text, now, rate_event, overload_retry):
