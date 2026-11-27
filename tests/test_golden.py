@@ -1,0 +1,50 @@
+"""Golden tests: today's output for the recorded run animation/sample-progress.log, pinned so a change shows.
+
+Usage:
+  python3 -I -m unittest discover -s tests -p "test_golden.py"
+  python3 -I tests/test_golden.py --write      regenerate the golden files from the code as it is
+
+The golden files in tests/fixtures/golden/ are generated, never edited by hand. Exit 0 on success, 2 on bad usage.
+"""
+import json
+import sys
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "scripts"))  # -I drops the script's own folder from sys.path
+sys.path.insert(0, str(ROOT / "animation"))
+
+import cues  # noqa: E402
+
+SAMPLE = ROOT / "animation" / "sample-progress.log"
+GOLDEN = ROOT / "tests" / "fixtures" / "golden"
+
+
+def sample_lines():
+    return SAMPLE.read_text(encoding="utf-8").splitlines()
+
+
+def cue_rows(lines):
+    """One entry per line: None when the line gives no cue, else [kind, task, arg, ok, stamp]."""
+    return [None if (c := cues.parse_line(line)) is None else list(c) for line in lines]
+
+
+def write_golden():
+    GOLDEN.mkdir(parents=True, exist_ok=True)
+    (GOLDEN / "cues.json").write_text(json.dumps(cue_rows(sample_lines()), indent=1) + "\n", encoding="utf-8")
+
+
+class GoldenTests(unittest.TestCase):
+    def test_sample_log_cues_match_golden(self):
+        golden = json.loads((GOLDEN / "cues.json").read_text(encoding="utf-8"))
+        self.assertEqual(cue_rows(sample_lines()), golden)
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--write"]:
+        write_golden()
+    elif len(sys.argv) > 1:
+        sys.exit(2)
+    else:
+        unittest.main()
