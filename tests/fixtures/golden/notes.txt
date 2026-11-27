@@ -1,49 +1,49 @@
 0	- `09:11` Design (preflight-check) started (`claude:sonnet@medium`)
-0	- `09:13` Design (preflight-check) finished (`/home/dev/.local/state/mission-control/runs/PAY-142-20261124-0902/preflight-check-1.md`)
+0	- `09:13` Design (preflight-check) finished (`preflight-check-1.md`)
 0	- `09:15` Design (safety) started (`claude:opus@high`)
 1	- `09:21` `safety-1` (+400s): stopped rc=1
-1	- `09:21` Design (safety) **FAILED** (`/home/dev/.local/state/mission-control/runs/PAY-142-20261124-0902/results/safety-1.md`)
+1	- `09:21` Design (safety) **FAILED** (`results/safety-1.md`)
 0	- `09:21` Design (safety) started (`claude:opus@high`)
 1	- `09:26` `safety-2` (+300s): stopped rc=1
-1	- `09:26` Design (safety) **FAILED** (`/home/dev/.local/state/mission-control/runs/PAY-142-20261124-0902/results/safety-2.md`)
+1	- `09:26` Design (safety) **FAILED** (`results/safety-2.md`)
 0	- `09:27` Design (safety) started (`claude:opus@high`)
-0	- `09:38` Design (safety) finished (`/home/dev/.local/state/mission-control/runs/PAY-142-20261124-0902/safety-3.md`)
+0	- `09:38` Design (safety) finished (`safety-3.md`)
 0	- `09:43` Design (plan-review) started (`claude:sonnet@high`)
-0	- `09:47` Design (plan-review) finished (`/home/dev/.local/state/mission-control/runs/PAY-142-20261124-0902/plan-review-1.md`)
+0	- `09:47` Design (plan-review) finished (`plan-review-1.md`)
 0	- `09:50` probe claude:opus@high: launch style slug works
 0	- `09:50` probe antigravity:gemini-3-pro@high: launch style flag works
 0	- `09:50` probe claude:sonnet@high: launch style slug works
 0	- `09:50` Task 01: implementation started (`claude:opus@high`)
 0	- `10:07` Task 01: implementation finished
-0	- `10:07` Task 01: gate **PASS** (`/home/dev/.local/state/mission-control/runs/PAY-142-20261124-0902/gates/01-1.log`)
+0	- `10:07` Task 01: gate **PASS** (`gates/01-1.log`)
 0	- `10:07` Task 01: stage 1 review started (`claude:sonnet@high`)
-0	- `10:11` Task 01: stage 1 review **PASS** (`/home/dev/.local/state/mission-control/runs/PAY-142-20261124-0902/verdicts/01-s1-1.md`)
+0	- `10:11` Task 01: stage 1 review **PASS** (`verdicts/01-s1-1.md`)
 0	- `10:11` Task 01: stage 2 review started (`antigravity:gemini-3-pro@high`)
-0	- `10:15` Task 01: stage 2 review **PASS** (`/home/dev/.local/state/mission-control/runs/PAY-142-20261124-0902/verdicts/01-s2-1.md`)
+0	- `10:15` Task 01: stage 2 review **PASS** (`verdicts/01-s2-1.md`)
 1	- `10:15` Task 01: merged at `ac398b0`
 0	- `10:15` Task 02: implementation started (`claude:opus@high`)
 0	- `10:31` Task 02: implementation finished
-1	- `10:31` Task 02: gate **FAIL** (exit 1) (`/home/dev/.local/state/mission-control/runs/PAY-142-20261124-0902/gates/02-1.log`)
+1	- `10:31` Task 02: gate **FAIL** (exit 1) (`gates/02-1.log`)
 0	- `10:31` Task 02: fix round started (`claude:opus@high`)
 0	- `10:34` Task 02: fix round finished
-0	- `10:35` Task 02: gate **PASS** (`/home/dev/.local/state/mission-control/runs/PAY-142-20261124-0902/gates/02-2.log`)
+0	- `10:35` Task 02: gate **PASS** (`gates/02-2.log`)
 0	- `10:35` Task 02: stage 1 review started (`claude:sonnet@high`)
-0	- `10:38` Task 02: stage 1 review **PASS** (`/home/dev/.local/state/mission-control/runs/PAY-142-20261124-0902/verdicts/02-s1-1.md`)
+0	- `10:38` Task 02: stage 1 review **PASS** (`verdicts/02-s1-1.md`)
 0	- `10:38` Task 02: stage 2 review started (`antigravity:gemini-3-pro@high`)
-0	- `10:42` Task 02: stage 2 review **PASS** (`/home/dev/.local/state/mission-control/runs/PAY-142-20261124-0902/verdicts/02-s2-1.md`)
+0	- `10:42` Task 02: stage 2 review **PASS** (`verdicts/02-s2-1.md`)
 1	- `10:42` Task 02: merged at `312e64a`
 0	- `10:42` Task 03: implementation started (`antigravity:gemini-3-pro@high`)
 0	- `10:56` Task 03: implementation finished
-0	- `10:57` Task 03: gate **PASS** (`/home/dev/.local/state/mission-control/runs/PAY-142-20261124-0902/gates/03-1.log`)
+0	- `10:57` Task 03: gate **PASS** (`gates/03-1.log`)
 0	- `10:57` Task 03: stage 1 review started (`claude:sonnet@high`)
-0	- `11:00` Task 03: stage 1 review **PASS** (`/home/dev/.local/state/mission-control/runs/PAY-142-20261124-0902/verdicts/03-s1-1.md`)
+0	- `11:00` Task 03: stage 1 review **PASS** (`verdicts/03-s1-1.md`)
 0	- `11:00` Task 03: stage 2 review started (`antigravity:gemini-3-pro@high`)
-1	- `11:04` Task 03: stage 2 review **FIX** (`/home/dev/.local/state/mission-control/runs/PAY-142-20261124-0902/verdicts/03-s2-1.md`)
+1	- `11:04` Task 03: stage 2 review **FIX** (`verdicts/03-s2-1.md`)
 0	- `11:04` Task 03: fix round started (`antigravity:gemini-3-pro@high`)
 0	- `11:08` Task 03: fix round finished
-0	- `11:09` Task 03: gate **PASS** (`/home/dev/.local/state/mission-control/runs/PAY-142-20261124-0902/gates/03-2.log`)
+0	- `11:09` Task 03: gate **PASS** (`gates/03-2.log`)
 0	- `11:09` Task 03: stage 2 review started (`antigravity:gemini-3-pro@high`)
-0	- `11:12` Task 03: stage 2 review **PASS** (`/home/dev/.local/state/mission-control/runs/PAY-142-20261124-0902/verdicts/03-s2-2.md`)
+0	- `11:12` Task 03: stage 2 review **PASS** (`verdicts/03-s2-2.md`)
 1	- `11:12` Task 03: merged at `e552bdf`
 0	- `11:13` Task 04: implementation started (`claude:opus@high`)
 1	- `11:38` Task 04: implementation **FAILED**
@@ -52,22 +52,22 @@
 1	- `11:40` Task 04: **escalation attempt 1** started on `claude:opus@max` from `f7cd242`
 0	- `11:40` Task 04: implementation started (`claude:opus@max`)
 0	- `12:02` Task 04: implementation finished
-0	- `12:02` Task 04: gate **PASS** (`/home/dev/.local/state/mission-control/runs/PAY-142-20261124-0902/gates/04-1.log`)
+0	- `12:02` Task 04: gate **PASS** (`gates/04-1.log`)
 0	- `12:02` Task 04: stage 1 review started (`claude:sonnet@high`)
-0	- `12:06` Task 04: stage 1 review **PASS** (`/home/dev/.local/state/mission-control/runs/PAY-142-20261124-0902/verdicts/04-s1-1.md`)
+0	- `12:06` Task 04: stage 1 review **PASS** (`verdicts/04-s1-1.md`)
 0	- `12:06` Task 04: stage 2 review started (`antigravity:gemini-3-pro@high`)
-0	- `12:10` Task 04: stage 2 review **PASS** (`/home/dev/.local/state/mission-control/runs/PAY-142-20261124-0902/verdicts/04-s2-1.md`)
+0	- `12:10` Task 04: stage 2 review **PASS** (`verdicts/04-s2-1.md`)
 1	- `12:10` Task 04: merged at `4386e2e`
 0	- `12:10` Task 05: implementation started (`claude:opus@high`)
 0	- `12:20` Task 05: implementation finished
-0	- `12:21` Task 05: gate **PASS** (`/home/dev/.local/state/mission-control/runs/PAY-142-20261124-0902/gates/05-1.log`)
+0	- `12:21` Task 05: gate **PASS** (`gates/05-1.log`)
 0	- `12:21` Task 05: stage 1 review started (`claude:sonnet@high`)
-0	- `12:24` Task 05: stage 1 review **PASS** (`/home/dev/.local/state/mission-control/runs/PAY-142-20261124-0902/verdicts/05-s1-1.md`)
+0	- `12:24` Task 05: stage 1 review **PASS** (`verdicts/05-s1-1.md`)
 0	- `12:24` Task 05: stage 2 review started (`antigravity:gemini-3-pro@high`)
-0	- `12:28` Task 05: stage 2 review **PASS** (`/home/dev/.local/state/mission-control/runs/PAY-142-20261124-0902/verdicts/05-s2-1.md`)
+0	- `12:28` Task 05: stage 2 review **PASS** (`verdicts/05-s2-1.md`)
 1	- `12:28` Task 05: merged at `c218cd6`
 0	- `12:29` Final review 1 started (`claude:opus@high`)
-0	- `12:36` Final review 1: **PASS** (`/home/dev/.local/state/mission-control/runs/PAY-142-20261124-0902/verdicts/final-1.md`)
-0	- `12:38` Verify 1: **PASS** (`/home/dev/.local/state/mission-control/runs/PAY-142-20261124-0902/verify-1.log`)
+0	- `12:36` Final review 1: **PASS** (`verdicts/final-1.md`)
+0	- `12:38` Verify 1: **PASS** (`verify-1.log`)
 0	- `12:38` Drift check started (`claude:sonnet@high`)
-0	- `12:42` Drift check finished (`/home/dev/.local/state/mission-control/runs/PAY-142-20261124-0902/drift-1.md`)
+0	- `12:42` Drift check finished (`drift-1.md`)

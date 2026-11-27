@@ -22,6 +22,9 @@ import cues  # noqa: E402
 import watch  # noqa: E402
 
 SAMPLE = ROOT / "animation" / "sample-progress.log"
+# The folder the sample run was recorded in (its first line names it). `wait` is given the real run folder, so the
+# notes are formatted with it and the path shortening is pinned too.
+RUN_DIR = Path("/home/dev/.local/state/mission-control/runs/PAY-142-20261124-0902")
 GOLDEN = ROOT / "tests" / "fixtures" / "golden"
 
 
@@ -36,7 +39,7 @@ def cue_rows(lines):
 
 def note_rows(lines):
     """For each line `wait` shows: '1' or '0' for whether it wakes the Capsule Communicator, a tab, the note."""
-    return [f"{1 if watch.wakes(line) else 0}\t" + watch.format_line(line, Path("/run"))
+    return [f"{1 if watch.wakes(line) else 0}\t" + watch.format_line(line, RUN_DIR)
             for line in lines if watch.shows(line)]
 
 
@@ -58,6 +61,11 @@ class GoldenTests(unittest.TestCase):
 
     def test_sample_log_costs_match_golden(self):
         self.assertEqual(costs.summarize(SAMPLE), (GOLDEN / "costs.md").read_text(encoding="utf-8"))
+
+    def test_notes_show_paths_relative_to_the_run_folder(self):
+        notes = "\n".join(note_rows(sample_lines()))
+        self.assertIn(str(RUN_DIR), "\n".join(sample_lines()))
+        self.assertNotIn(f"{RUN_DIR}/", notes)
 
     def test_a_changed_pattern_is_caught(self):
         golden = (GOLDEN / "notes.txt").read_text(encoding="utf-8").splitlines()
