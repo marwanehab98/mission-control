@@ -20,7 +20,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))  # -I drops the script dir from sys.path
 import harnesses  # noqa: E402
 from harnesses import _as_text, _one_line, get_adapter, launch_args, pick_style  # noqa: E402
-from pairs import Pair, parse_pair  # noqa: E402
+from pairs import Pair, pair_key, parse_pair  # noqa: E402
 
 QUEUE_EMPTY, WAIT, ESCALATE, FIX_META, CONSULT, PROMPT, STOP, PAUSED, ERROR = 0, 10, 20, 21, 22, 30, 40, 41, 2
 SWITCH = 42  # the user asked, at a usage-limit prompt, to change the picks (switch.py apply) before going on
@@ -706,6 +706,14 @@ def bundled_skills_dir(skill_name):
 
 # ---------------------------------------------------------------- headless worker runner
 
+# Switches only the driver of a whole run (and tests) set; a loop script run from a shell leaves them off.
+# A callable: launch_hook(label) is called once before each worker call starts its worker, and what it raises goes
+# on to the caller (Halt, to stop the driver there).
+launch_hook = None
+# True: a pair runs only with a launch style recorded for that pair itself (ERROR NOT_PROBED otherwise), never with
+# one pick_style borrows.
+strict_launch = False
+
 # Read-only workers do not need the orchestrator's credentials; a prompt injection in repo or ticket text
 # should find nothing to exfiltrate. The harness's own sign-in variables are kept, and WORKER_ENV_KEEP
 # (space-separated names) keeps more. Crew and flight director workers run builds and tests, so they keep all.
@@ -1122,9 +1130,11 @@ class WorkerRunner:
         return f"Read and follow all instructions in {target} exactly."
 
     def launch(self, pair):
-        """Model/effort CLI arguments for a pair, in its recorded launch style (or fallback)."""
+        """Model/effort CLI arguments for a pair, in its recorded launch style (or fallback; see strict_launch)."""
         catalog = json.loads(Path(self.r.need("CATALOG")).read_text(encoding="utf-8"))
         parsed = _as_pair(pair)
+        if strict_launch and not self.r.get(f"LAUNCH_STYLE_{pair_key(parsed)}"):
+            raise Done(ERROR, f"ERROR NOT_PROBED {parsed}")
         return launch_args(catalog, parsed, pick_style(catalog, self.r.s, parsed))
 
     def _usage_result(self, limit, raw, harness, pair_text, step, conv_id):
@@ -1161,10 +1171,13 @@ class WorkerRunner:
         """
         if harness is None:
             raise ValueError("exec_prompt needs a harness")
+        label = label or (spec_path.stem if spec_path else None)
+        if callable(launch_hook):
+            # Before the run limit starts, and not again for a resume after silence: that is the same worker call.
+            launch_hook(label or harness)
         total = self._timeout(access, self._stream_enabled())
         deadline = None if total is None else time.monotonic() + total
-        launch = dict(args=args, worktree=worktree, harness=harness,
-                      label=label or (spec_path.stem if spec_path else None), access=access, write_extra=write_extra,
+        launch = dict(args=args, worktree=worktree, harness=harness, label=label, access=access, write_extra=write_extra,
                       pair_text=pair_text, mcp=mcp, total=total, deadline=deadline)
         res = self._exec_once(prompt_text, conversation_id=conversation_id, spec_path=spec_path,
                               may_pause=resume_on_silence, **launch)

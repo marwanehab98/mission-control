@@ -10,11 +10,12 @@ import unittest
 import unittest.mock
 from pathlib import Path
 
-from helpers import Base, SKILL, sh
+from helpers import Base, CATALOG, SKILL, sh
 
 sys.path.insert(0, str(SKILL / "scripts"))
 import common  # noqa: E402
-from common import WorkerRunner, Run  # noqa: E402
+from common import Done, WorkerRunner, Run  # noqa: E402
+from run_task import Loop  # noqa: E402
 
 FAKE_CLAUDE = SKILL / "tests" / "fake_claude.py"
 CATALOG_MULTI = SKILL / "tests" / "fixtures" / "catalog_multi.json"
@@ -947,6 +948,88 @@ class RunnerUnitTests(MultiHarnessBase):
             s["AGY_TIMEOUT"] = "600"
             self.state.write_text(json.dumps(s))
             self.assertEqual(self._runner()._timeout("full"), 600)
+
+    def _set_module(self, name, value):
+        """Set one of common's driver switches for this test only."""
+        self.addCleanup(setattr, common, name, getattr(common, name))
+        setattr(common, name, value)
+
+    def _halting_hook(self):
+        seen = []
+
+        def hook(label):
+            seen.append(label)
+            raise common.Halt("unattended")
+
+        self._set_module("launch_hook", hook)
+        return seen
+
+    def test_launch_hook_runs_before_the_worker_and_can_stop_it(self):
+        seen = self._halting_hook()
+        spec = self.tmp / "review-1.txt"
+        spec.write_text("Review the design.\n")
+        for given, label in ((dict(spec="p", label="01-review"), "01-review"), (dict(spec=spec), "review-1"),
+                             (dict(spec="p"), "claude")):
+            with self.subTest(label=label):
+                seen.clear()
+                with self.assertRaises(common.Halt) as got:
+                    self._runner().run(pair="claude:opus@high", worktree=self.impl, **given)
+                self.assertEqual(got.exception.reason, "unattended")
+                self.assertEqual(seen, [label])
+        with self.assertRaises(common.Halt):
+            self._runner().try_resume("p", "claude:opus@high", self.impl, "s_old", label="again")
+        self.assertEqual(self.claude_calls(), [])
+        self.assertIsNone(self.st("WORKER_PID"))
+
+    def test_a_launch_hook_stops_a_whole_loop_as_a_crash_there_would(self):
+        self._set_state(CATALOG=str(CATALOG))
+        seen = self._halting_hook()
+
+        def body(events):
+            Loop(self.state).advance()
+
+        with common.hold_run(self.state):
+            with self.assertRaises(common.Halt):
+                common.call(body)
+        self.assertEqual(seen, ["01-implement"])
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(self.st("LOOP_01"), "impl")
+
+    def test_launch_hook_is_called_once_per_worker_call(self):
+        self._set_state(WORKER_IDLE_TIMEOUT=1)
+        self.claude_behave(self._hang(), {"do": "response", "text": "finished\n"})
+        seen = []
+        self._set_module("launch_hook", lambda label: seen.append((label, len(self.claude_calls()))))
+        res, _ = self._timed_run(ENVELOPE_GRACE=0.3)
+        self.assertEqual(res, ("done", "succeeded", "finished\n", "s_t"))
+        self.assertEqual(len(self.claude_calls()), 2)
+        self.assertEqual(seen, [("bg", 0)])  # once, before the first launch, and not for the resume
+
+    def test_strict_launch_refuses_an_unprobed_pair(self):
+        # Another pair of the same harness has a style, which a launch outside a driver would borrow.
+        self._set_state(LAUNCH_STYLE_claude_haiku_default="slug")
+        hooked = []
+        self._set_module("launch_hook", hooked.append)
+        self._set_module("strict_launch", True)
+        with self.assertRaises(Done) as got:
+            self._runner().run("p", pair="claude:opus@high", worktree=self.impl)
+        self.assertEqual((got.exception.code, got.exception.line), (common.ERROR, "ERROR NOT_PROBED claude:opus@high"))
+        with self.assertRaises(Done):
+            self._runner().try_resume("p", "claude:opus@high", self.impl, "s_old")
+        self.assertEqual((self.claude_calls(), hooked), ([], []))
+        # A test launch brings its own arguments, so it can still run the pair it is about to record.
+        res = self._runner().run("p", pair="claude:opus@high", worktree=self.impl, args=["--model", "opus"])
+        self.assertEqual(res[:2], ("done", "succeeded"))
+        self._set_state(LAUNCH_STYLE_claude_opus_high="slug")
+        res = self._runner().run("p", pair="claude:opus@high", worktree=self.impl)
+        self.assertEqual(res[:2], ("done", "succeeded"))
+        self.assertEqual(len(self.claude_calls()), 2)
+
+    def test_without_strict_launch_an_unprobed_pair_runs(self):
+        self.assertIs(common.strict_launch, False)
+        self.assertIsNone(common.launch_hook)
+        res = self._runner().run("p", pair="claude:opus@high", worktree=self.impl)
+        self.assertEqual(res[:2], ("done", "succeeded"))
 
     def test_a_worker_needs_a_harness(self):
         # No CLI is assumed: a call without a pair or a harness is a mistake, not an Antigravity worker.
