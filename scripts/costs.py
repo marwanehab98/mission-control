@@ -18,19 +18,13 @@ import sys
 from collections import defaultdict
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # -I drops the script dir from sys.path
+import kinds  # noqa: E402
+
 LINE = re.compile(r"\[worker \+\d+s\] (?P<tag>\S+): "
                   r"(?P<what>done|stopped|timed out|paused|launch failed|usage limit|resume failed)(?P<rest>.*)$")
-# First match wins: the fixed prefixes before the task patterns, which accept any task id (01, F1, 01a).
-ROLES = [
-    (r"^director-", "Flight Director"),
-    (r"^(preflight-check|safety|lens|plan-review)-\d+$", "Range Safety and design reviews"),
-    (r"^final-review-\d+$", "Final review"),
-    (r"^drift-\d+$", "Drift check"),
-    (r"^probe-", "Test launches"),
-    (r"^[A-Za-z0-9][A-Za-z0-9_-]*-(implement|fix-\d+|commit-\d+|attempt\d+)$", "Crew"),
-    (r"^[A-Za-z0-9][A-Za-z0-9_-]*-s[12]-\d+$", "Task reviewers"),
-    (r"-resume(-\d+)?$", "Resumed workers"),
-]
+# First match wins, so the order of kinds.KINDS matters.
+ROLES = [(k.tag, k.cost_role) for k in kinds.KINDS]
 
 
 def role(tag):
