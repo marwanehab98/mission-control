@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))  # -I drops the script's own folder from sys.path
 sys.path.insert(0, str(ROOT / "animation"))
 
+import costs  # noqa: E402
 import cues  # noqa: E402
 import watch  # noqa: E402
 
@@ -41,6 +42,7 @@ def write_golden():
     GOLDEN.mkdir(parents=True, exist_ok=True)
     (GOLDEN / "cues.json").write_text(json.dumps(cue_rows(sample_lines()), indent=1) + "\n", encoding="utf-8")
     (GOLDEN / "notes.txt").write_text("\n".join(note_rows(sample_lines())) + "\n", encoding="utf-8")
+    (GOLDEN / "costs.md").write_text(costs.summarize(SAMPLE), encoding="utf-8")
 
 
 class GoldenTests(unittest.TestCase):
@@ -51,6 +53,9 @@ class GoldenTests(unittest.TestCase):
     def test_sample_log_notes_match_golden(self):
         golden = (GOLDEN / "notes.txt").read_text(encoding="utf-8").splitlines()
         self.assertEqual(note_rows(sample_lines()), golden)
+
+    def test_sample_log_costs_match_golden(self):
+        self.assertEqual(costs.summarize(SAMPLE), (GOLDEN / "costs.md").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":
