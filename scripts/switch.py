@@ -17,6 +17,9 @@ Exit 2  ERROR <what>
 Exit 64 bad usage
 
 What `apply` changes besides ROLE_DIRECTOR, ROLE_SAFETY, ROLE_CREW and CREW_TOP:
+- SWITCH_PROBE=yes: the new picks are to be test-launched before any other worker.
+- A usage wait ends, since the limit waited for was met on the picks before the switch: USAGE_WAIT_UNTIL,
+  USAGE_AUTO_RETRIES and LIMIT_RETRY are unset.
 - The picks file (ROLES_FILE): the new picks become its first selection (roles.py save_selection), so the next run
   offers them.
 - A changed Flight Director pick drops its conversation and everything that needs it (DIRECTOR_CONVERSATION_ID,
@@ -79,6 +82,7 @@ def apply(r, new, events, session_harness=None):
     crew = parse_pair(new["crew"])
     kv = {f"ROLE_{x.upper()}": new[x] for x in changed}
     kv["CREW_TOP"] = top_effort(catalog, crew.harness, crew.model)
+    kv.update(SWITCH_PROBE="yes", USAGE_WAIT_UNTIL=None, USAGE_AUTO_RETRIES=None, LIMIT_RETRY=None)
     if "director" in changed:
         kv.update(DIRECTOR_CONVERSATION_ID=None, OPEN_RELAY=None, OPEN_USAGE_PROMPT=None, LAST_DIRECTOR_OP=None,
                   LAST_DIRECTOR_ARG=None, JOB_RETRIES=0, STEP3_PROBED=None)

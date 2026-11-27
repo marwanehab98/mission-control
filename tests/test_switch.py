@@ -145,6 +145,33 @@ class Apply(SwitchBase):
                          ("claude:opus@high", "claude:sonnet@high", "claude:sonnet@medium", "max"))
         self.assertNotIn("DIRECTOR_CONVERSATION_ID", s)
 
+    USAGE_WAIT = dict(USAGE_WAIT_UNTIL="2026-11-28T18:00:00+00:00", USAGE_AUTO_RETRIES="2", LIMIT_RETRY="yes")
+
+    def test_apply_sets_switch_probe(self):
+        self.assertEqual(self.switch(crew="antigravity:small@medium")[0], 0)
+        self.assertEqual(self.st("SWITCH_PROBE"), "yes")
+
+    def test_apply_clears_a_usage_wait(self):
+        for role, pair in (("director", "antigravity:big@max"), ("safety", "antigravity:small@high"),
+                           ("crew", "antigravity:small@medium")):
+            with self.subTest(role):
+                before = self.st()
+                self.set_state(**self.USAGE_WAIT)
+                self.assertEqual(self.switch(**{role: pair})[0], 0)
+                s = self.st()
+                self.assertEqual([k for k in self.USAGE_WAIT if k in s], [])
+                self.assertEqual(s["SWITCH_PROBE"], "yes")
+                self.state.write_text(json.dumps(before))
+
+    def test_unchanged_and_rejected_set_nothing(self):
+        self.set_state(**self.USAGE_WAIT)
+        for want, picks in (("UNCHANGED", {}), ("REJECTED", {"crew": "antigravity:nope@high"})):
+            with self.subTest(want):
+                self.assertEqual(self.switch(**picks)[1].split()[0], want)
+                s = self.st()
+                self.assertNotIn("SWITCH_PROBE", s)
+                self.assertEqual({k: s.get(k) for k in self.USAGE_WAIT}, self.USAGE_WAIT)
+
     def test_refused_while_a_script_runs_on_the_run(self):
         import fcntl
         with (self.run_dir / ".driver.lock").open("a+") as fh:
@@ -294,7 +321,8 @@ class FinishLoop(SwitchBase):
         self.switch(crew="antigravity:small@medium")
         s = self.st()
         self.assertEqual((s["ROLE_CREW"], s["FIN_PHASE"]), ("antigravity:small@medium", "verified"))
-        self.assertFalse([k for k in s if k.startswith("SWITCH_")])
+        # No loop's flag; SWITCH_PROBE belongs to no loop, and every change of picks sets it.
+        self.assertEqual([k for k in s if k.startswith("SWITCH_")], ["SWITCH_PROBE"])
         self.expect(0, "VERIFIED")
 
 
