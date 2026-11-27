@@ -1,0 +1,18 @@
+You've hit your limit · resets 2am (overloaded_error)
+API Error: 429 overloaded_error
+Quota reached for model X
+You have reached your daily quota
+out of quota
+quota limit
+over quota
+got 429 from the API
+429: rate limited
+Error: 429
+{"error": {"code": 429}}
+quota exceeded
+exceeded your current quota
+429 Too Many Requests
+usageLimitReached
+Error: quota exceeded for this project
+You're out of extra usage · resets 3:30pm
+Credit balance is too low

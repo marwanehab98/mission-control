@@ -1,0 +1,16 @@
+usageLimitReached: You've hit your 5-hour limit
+Quota reached for model X
+You have reached your daily quota
+out of quota
+quota limit
+over quota
+got 429 from the API
+429: rate limited
+Error: 429
+{"error": {"code": 429}}
+quota exceeded
+exceeded your current quota
+429 Too Many Requests
+usageLimitReached
+RESOURCE_EXHAUSTED: quota will reset after 2h30m5s
+RESOURCE_EXHAUSTED: Please retry in 34.07s

@@ -9,7 +9,25 @@ import os
 import re
 import shlex
 import shutil
+from collections import namedtuple
 from pathlib import Path
+
+
+# The one line that reports a usage limit (at most 800 characters) and when it resets: epoch seconds as a float, or
+# None when unknown.
+UsageLimit = namedtuple("UsageLimit", "line resets_at")
+
+# A bare 429 or "quota" turns up in ordinary text (token counts, code under review), so both need a word of error
+# context next to them, in either order ("quota reached", "out of quota", "got 429 from the API", "Error: 429").
+_429_CTX = r"(?:rate|limit|too many|resource|api|request|response|status|code|error|http)"
+# Every alternative the plugin has matched as a usage limit; each adapter starts from these so none is lost.
+COMMON_USAGE_PATTERNS = (
+    r"usageLimitReached|usage\s*limit|rate[_\s]*limit|resource_exhausted",
+    r"quota\s+(?:exceeded|exhausted|reached|limit)",
+    r"(?:exceeded|exhausted|insufficient|reached|out\s+of|over)\s+(?:\w+\s+){0,2}quota",
+    rf"\b{_429_CTX}[^\n]{{0,12}}?\b429\b|\b429\b[^\n]{{0,12}}?\b{_429_CTX}",
+    r"5-hour limit|overloaded_error|hit your limit|out of extra usage|credit balance is too low",
+)
 
 
 def _as_text(val):
@@ -145,6 +163,8 @@ class Adapter:
     resume_flag = ""
     json_output_args = ["--output-format", "json"]
     stream_output_args = ["--output-format", "stream-json"]
+    # Regular-expression strings (matched case-insensitively) that mark a message as a usage limit.
+    usage_patterns = COMMON_USAGE_PATTERNS
 
     def __init__(self, runner, home, env=None):
         self.runner, self.home = runner, Path(home)
@@ -246,6 +266,20 @@ class Adapter:
         if cls.is_envelope(data):
             return None, data
         return None, None
+
+    @classmethod
+    def usage_limit(cls, text, now, rate_event=None, overload_retry=300):
+        """A UsageLimit when text reports a usage limit, else None. line is the one line of text that reports it
+        (at most 800 characters). now is epoch seconds; rate_event is the latest rate_limit_info the worker's
+        stream carried; overload_retry is the seconds after which an overloaded service is retried. The caller
+        passes these in because this module cannot import common.py (common.py imports the adapters)."""
+        text = _as_text(text)
+        m = re.search("|".join(f"(?:{p})" for p in cls.usage_patterns), text, re.I)
+        if not m:
+            return None
+        begin = text.rfind("\n", 0, m.start()) + 1
+        end = text.find("\n", m.end())
+        return UsageLimit(_one_line(text[begin:None if end < 0 else end], 800), None)
 
     @classmethod
     def parse_stderr_line(cls, line, acc):
