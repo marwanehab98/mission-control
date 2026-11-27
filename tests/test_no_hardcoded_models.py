@@ -1,6 +1,6 @@
 """No model names outside the adapter (Global Constraints).
 
-Only scripts/harnesses.py may name a model; everything else gets them from the picks
+Only the adapter modules (scripts/harnesses.py, harness_base.py, harness_antigravity.py, harness_claude.py) may name a model; everything else gets them from the picks
 and the detected catalog. SKILL.md's frontmatter description is exempt for trigger words.
 """
 import re
@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parent.parent
 NAMES = re.compile(r"(?i)\b(opus|sonnet|haiku|fable|flash|hydrogen|argon|gemini|claude)\b")
 EXEMPT = re.compile(r"\bCLAUDE\.md\b")  # the project instructions file, exactly as spelled; not a model/harness name
 CHECKED = ["skills", "agents", "resources", "references/capsule-communicator.md", "references/capcom", "references/flight-director.md", "references/flight-director", "references/templates", "scripts"]
-ALLOWED = {"scripts/harnesses.py"}
+ALLOWED = {"scripts/harnesses.py", "scripts/harness_base.py", "scripts/harness_antigravity.py", "scripts/harness_claude.py"}
 TRIGGER_SKILLS = {"skills/mission/SKILL.md", "skills/launch-plan/SKILL.md"}
 
 
