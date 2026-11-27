@@ -57,19 +57,28 @@ class ResultWords(unittest.TestCase):
 
 
 class UsageLimitText(unittest.TestCase):
+    HARNESSES = ("claude", "antigravity")
+
     def test_provider_usage_messages_match(self):
         for text in ("Quota reached for model X", "You have reached your daily quota", "out of quota",
                      "quota limit", "over quota", "got 429 from the API", "429: rate limited",
                      "Error: 429", '{"error": {"code": 429}}', "quota exceeded", "exceeded your current quota",
                      "429 Too Many Requests", "usageLimitReached"):
-            with self.subTest(text=text):
-                self.assertTrue(common.USAGE_RE.search(text))
+            for harness in self.HARNESSES:
+                with self.subTest(text=text, harness=harness):
+                    self.assertIsNotNone(common.usage_limit(harness, text))
 
     def test_ordinary_mentions_do_not_match(self):
         for text in ('"input_tokens": 429', "the function returns 429 items", "Checking the quota code.",
                      "the quota field in config"):
-            with self.subTest(text=text):
-                self.assertIsNone(common.USAGE_RE.search(text))
+            for harness in self.HARNESSES:
+                with self.subTest(text=text, harness=harness):
+                    self.assertIsNone(common.usage_limit(harness, text))
+
+    def test_the_overload_retry_is_300_seconds(self):
+        self.assertEqual(common.overload_retry_seconds(), 300)
+        got = common.usage_limit("claude", "API Error: 529 overloaded_error", now=1000.0)
+        self.assertEqual(got.resets_at, 1300.0)
 
 
 class StateAndLock(unittest.TestCase):

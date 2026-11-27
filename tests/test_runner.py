@@ -241,6 +241,33 @@ class RunnerUnitTests(MultiHarnessBase):
         self.assertEqual(runner.run("p1", pair="claude:opus@high", worktree=self.impl)[0], "usage")
         self.assertEqual(runner.run("p2", pair="claude:opus@high", worktree=self.impl)[0], "usage")
 
+    def test_a_usage_result_records_the_limit_in_the_state(self):
+        cases = [("claude", "claude:opus@high", self.claude_behave, lambda v: self.assertRegex(v, r"^\d+$")),
+                 ("antigravity", "antigravity:gemini-4-hydrogen@high", self.behave,
+                  lambda v: self.assertEqual(v, ""))]
+        for n, (harness, pair, behave, check_reset) in enumerate(cases, 1):
+            with self.subTest(harness=harness):
+                behave("usage")
+                runner = self._runner()
+                self.assertEqual(runner.run("p", pair=pair, worktree=self.impl, label=f"w{n}")[0], "usage")
+                s = self.st()
+                self.assertEqual(s["USAGE_PAIR"], pair)
+                self.assertIn("limit", s["USAGE_DETAIL"])
+                check_reset(str(s["USAGE_RESET"]))
+                self.assertEqual(s["USAGE_STEP"], f"w{n}")
+                saved = (self.run_dir / "results" / "usage-1.txt").read_text() if n == 1 else \
+                    (self.run_dir / "results" / "usage-2.txt").read_text()
+                self.assertIn("limit", saved)
+
+    def test_a_limit_is_recorded_even_when_the_raw_text_cannot_be_saved(self):
+        (self.run_dir / "results").mkdir(exist_ok=True)
+        (self.run_dir / "results").chmod(0o500)  # read-only: the saved copy is a help, not part of the result
+        self.addCleanup((self.run_dir / "results").chmod, 0o700)
+        self.claude_behave("usage")
+        res = self._runner().run("p", pair="claude:opus@high", worktree=self.impl, label="w")
+        self.assertEqual(res[0], "usage")
+        self.assertEqual(self.st("USAGE_STEP"), "w")
+
     # Stream events a crashed worker printed before it died: they quote token counts and tool output.
     INNOCUOUS = "\n".join(json.dumps(e) for e in (
         {"type": "assistant", "message": {"content": [{"type": "text", "text": "Checking the quota code."}],

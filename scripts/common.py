@@ -26,16 +26,6 @@ SWITCH = 42  # the user asked, at a usage-limit prompt, to change the picks (swi
 
 VERDICTS = ("VERDICT: PASS", "VERDICT: FIX")
 
-# A bare 429 or "quota" turns up in ordinary text (token counts, code under review), so both need a word of error
-# context next to them, in either order ("quota reached", "out of quota", "got 429 from the API", "Error: 429").
-_429_CTX = r"(?:rate|limit|too many|resource|api|request|response|status|code|error|http)"
-USAGE_RE = re.compile(
-    r"(?i)(usageLimitReached|usage\s*limit|rate[_\s]*limit|resource_exhausted|"
-    r"quota\s+(?:exceeded|exhausted|reached|limit)|"
-    r"(?:exceeded|exhausted|insufficient|reached|out\s+of|over)\s+(?:\w+\s+){0,2}quota|"
-    rf"\b{_429_CTX}[^\n]{{0,12}}?\b429\b|\b429\b[^\n]{{0,12}}?\b{_429_CTX}|"
-    r"5-hour limit|overloaded_error|hit your limit|out of extra usage|credit balance is too low)"
-)
 RESUME_ERR_RE = re.compile(
     r"(?i)((conversation|session).*(not found|invalid|expired|does not exist|unknown|missing)|"
     r"no conversation found with session id|cannot resume|unknown (conversation|session))"
@@ -870,14 +860,18 @@ class ConversationLost(tuple):
     kept open). Equal to the plain tuple."""
 
 
-def _usage_line(errors):
-    """The line of errors (error_text output) that reports a usage limit, or ""."""
-    m = USAGE_RE.search(errors)
-    if not m:
-        return ""
-    begin = errors.rfind("\n", 0, m.start()) + 1
-    end = errors.find("\n", m.end())
-    return _one_line(errors[begin:None if end < 0 else end], 800)
+OVERLOAD_RETRY_SECONDS = 300  # Task 07 makes this a setting
+
+
+def overload_retry_seconds():
+    """The seconds after which a worker held up by an overloaded service is retried."""
+    return OVERLOAD_RETRY_SECONDS
+
+
+def usage_limit(harness, text, now=None, rate_event=None):
+    """The UsageLimit (line, resets_at) the harness's adapter finds in text, or None when text is no usage limit."""
+    return get_adapter(harness).usage_limit(text, time.time() if now is None else now, rate_event,
+                                            overload_retry=overload_retry_seconds())
 
 
 def _drain_chunks(stream, tag, out_q):
@@ -1088,6 +1082,19 @@ class WorkerRunner:
         catalog = json.loads(Path(self.r.need("CATALOG")).read_text(encoding="utf-8"))
         parsed = _as_pair(pair)
         return launch_args(catalog, parsed, pick_style(catalog, self.r.s, parsed))
+
+    def _usage_result(self, limit, raw, harness, pair_text, step, conv_id):
+        """Record a usage limit in the state (USAGE_PAIR, USAGE_DETAIL, USAGE_RESET, USAGE_STEP), save the raw text
+        examined as results/usage-<n>.txt so a form not read yet becomes the next fixture, and return the result."""
+        run_dir = self.r.get("RUN_DIR")
+        if run_dir:
+            try:
+                next_free(Path(run_dir) / "results", "usage-{n}.txt").write_text(raw + "\n", encoding="utf-8")
+            except OSError:
+                pass  # the record is a help for the next fixture; the limit is handled without it
+        self.r.set(USAGE_PAIR=pair_text or harness, USAGE_DETAIL=limit.line,
+                   USAGE_RESET="" if limit.resets_at is None else str(int(limit.resets_at)), USAGE_STEP=step or "")
+        return ("usage", limit.line, "", conv_id)
 
     def exec_prompt(self, prompt_text, args, worktree, conversation_id=None, spec_path=None, harness=None,
                     label=None, access="full", write_extra=(), pair_text="", mcp=False, resume_on_silence=True):
@@ -1424,12 +1431,14 @@ class WorkerRunner:
                     self._turn_stats(adapter, seen or conversation_id, bool(conversation_id) and
                                      seen in ("", conversation_id), stats, cost=envelope_cost(results))
                 since = [(kind, text) for t, kind, text in recent if t >= last_turn - RECENT_MARGIN]
-                usage = _usage_line(error_text("".join(x for k, x in since if k == "out").splitlines(),
-                                               "".join(x for k, x in since if k == "err")))
-                if usage:
+                recent_errors = error_text("".join(x for k, x in since if k == "out").splitlines(),
+                                           "".join(x for k, x in since if k == "err"))
+                limit = usage_limit(harness, recent_errors, rate_event=stream_acc.get("rate_event"))
+                if limit:
                     # Held up by a usage limit since its latest activity, not stuck: the caller's usage handling.
                     finish_log("usage limit")
-                    return ("usage", usage, "", seen or conversation_id or "")
+                    return self._usage_result(limit, recent_errors, harness, pair_text, label or tag,
+                                              seen or conversation_id or "")
                 if timed_out == "deadline":
                     finish_log(f"timed out after {total}s")
                     return ("stopped", f"{exe} timed out after {total}s", "", seen or conversation_id or "")
@@ -1494,9 +1503,10 @@ class WorkerRunner:
                         pair_text=pair_text,
                         mcp=mcp,
                     )
-                if USAGE_RE.search(errors):
+                limit = usage_limit(harness, errors, rate_event=stream_acc.get("rate_event"))
+                if limit:
                     finish_log("usage limit")
-                    return ("usage", errors[:800], "", "")
+                    return self._usage_result(limit, errors, harness, pair_text, label or tag, "")
                 if conversation_id and RESUME_ERR_RE.search(errors):
                     finish_log("resume failed")
                     return ("resume_failed", errors[:800], "", "")
@@ -1512,9 +1522,10 @@ class WorkerRunner:
 
             if not env["ok"]:
                 detail = env["detail"]
-                if USAGE_RE.search(detail):
+                limit = usage_limit(harness, detail, rate_event=stream_acc.get("rate_event"))
+                if limit:
                     finish_log("usage limit")
-                    return ("usage", detail, "", conv_id)
+                    return self._usage_result(limit, detail, harness, pair_text, label or tag, conv_id)
                 if conversation_id and RESUME_ERR_RE.search(detail):
                     finish_log("resume failed")
                     return ("resume_failed", detail, "", "")

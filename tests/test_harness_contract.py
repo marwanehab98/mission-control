@@ -43,6 +43,16 @@ def fixture_problems(cls):
 
 
 class HarnessContract(unittest.TestCase):
+    def test_each_adapter_detects_the_limit_messages_of_its_own_fixture(self):
+        for name, cls in harnesses.ADAPTERS.items():
+            with self.subTest(adapter=name):
+                lines = (FIXTURES / f"{cls.binary}_usage_messages.txt").read_text().splitlines()
+                self.assertTrue(lines, f"no usage messages recorded for {name}")
+                for line in lines:
+                    got = cls.usage_limit(line, 1000.0)
+                    self.assertIsNotNone(got, f"{name} does not detect: {line}")
+                    self.assertEqual(got.line, line)
+
     def test_each_adapter_meets_the_contract(self):
         runner = harnesses.fixture_runner(str(FIXTURES))
         for name, cls in harnesses.ADAPTERS.items():
