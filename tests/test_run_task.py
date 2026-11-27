@@ -1,13 +1,16 @@
 """Tests for scripts/run_task.py against fake_agy.py. Run: bash tests/run_all.sh"""
 import json
+import os
 import subprocess
 import sys
 import unittest
+import unittest.mock
 from pathlib import Path
 
 from helpers import SKILL, Base, sh
 
 sys.path.insert(0, str(SKILL / "scripts"))
+import common  # noqa: E402
 import run_task  # noqa: E402
 
 
@@ -1061,6 +1064,53 @@ class Replan(Base):
         self.assertIn("replan not allowed", last)
         self.expect(20, "ESCALATE", "--director-result", self.result_file(f"RESULT: REPLAN {self.base} 01b"))
         self.assertIn("Replan is not allowed", (self.run_dir / "verdicts" / "01-history.md").read_text())
+
+
+class Yield(Base):
+    def advance_in_process(self, hook):
+        """Loop.advance as a driver runs it, with hook as common.yield_hook; returns call()'s result."""
+        self.addCleanup(setattr, common, "yield_hook", common.yield_hook)
+        common.yield_hook = hook
+
+        def body(events):
+            loop = run_task.Loop(self.state)
+            loop.events = events
+            loop.advance()
+
+        with unittest.mock.patch.dict(os.environ, {"FAKE_AGY_WORLD": str(self.world)}):
+            with common.hold_run(self.state):
+                return common.call(body)
+
+    def test_yield_before_a_task_that_has_not_started(self):
+        code, line, events = self.advance_in_process(lambda: True)
+        self.assertEqual((code, line, events), (23, "YIELD", []))
+        self.assertEqual(common.YIELD, 23)
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(self.st("LOOP_01") or "start", "start")
+        self.assertIsNone(self.st("BASE_SHA_01"))
+        self.assertEqual((self.run_dir / "queue.txt").read_text().split(), ["01"])
+
+    def test_no_yield_in_the_middle_of_a_task(self):
+        (self.run_dir / "queue.txt").write_text("01 02\n")
+        self.behave("commit", "pass", "pass", "commit", "pass", "pass")
+        asked = []
+
+        def from_the_second_call_on():
+            asked.append(self.st("CURRENT_TASK"))
+            return len(asked) > 1
+
+        code, line, events = self.advance_in_process(from_the_second_call_on)
+        self.assertEqual((code, line), (common.YIELD, "YIELD"))
+        self.assertEqual(asked, ["01", "02"])  # asked once for each task, only before it starts
+        self.assertEqual([e.split()[:2] for e in events], [["MERGED", "01"]])
+        self.assertEqual(len(self.calls()), 3)  # task 01's crew and both reviewers; nothing for task 02
+        self.assertEqual((self.st("LOOP_01"), self.st("LOOP_02") or "start"), ("merged", "start"))
+        self.assertEqual(self.feature(), self.impl_head())
+
+    def test_script_from_a_shell_never_yields(self):
+        self.assertIsNone(common.yield_hook)
+        self.behave("commit", "pass", "pass")
+        self.expect(common.QUEUE_EMPTY, "QUEUE_EMPTY")
 
 
 class FinalFix(Base):

@@ -18,6 +18,8 @@ Exit 20  ESCALATE <input>                  send flight director job escalate wit
 Exit 21  FIX_META <validate output file>   send flight director job fix-meta with INPUT=<file>
 Exit 22  CONSULT <ask_file>                a worker exited with ASK:; run flight director job `consult` with
                                            INPUT=<ask_file>, then call advance --answer <answer_file>
+Exit 23  YIELD                             stopped before starting the next task; only a caller that sets
+                                           common.yield_hook sees it, never a call from a shell
 Exit 30  PROMPT <file> <reply> [<reply>]   show <file> to the user exactly; pass the reply back
 Exit 40  STOP <reason>                     dispatch nothing more; capsule communicator Step 5 item 7
 Exit 41  PAUSED <prompt file>              the user paused at a usage-limit prompt; nothing changed, and the next
@@ -69,7 +71,8 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # -I drops the script dir from sys.path
-from common import (QUEUE_EMPTY, ESCALATE, FIX_META, CONSULT, PROMPT, STOP, ERROR, USAGE_REPLIES,  # noqa: E402
+import common  # noqa: E402  (yield_hook is read where it is used: a driver sets it after this import)
+from common import (QUEUE_EMPTY, ESCALATE, FIX_META, CONSULT, PROMPT, STOP, ERROR, USAGE_REPLIES, YIELD,  # noqa: E402
                     WorkerRunner, Done, Run, paused, prompt_replies, switch_requested,
                     answer_worker, build, drive, first_words, git, next_free, pick_verdict, read_answer, read_meta,
                     repo_key, rest_path, run, save_ask, save_body, tool, usage_prompt, verdict_line, void_prompt,
@@ -993,6 +996,8 @@ class Loop:
                 raise Done(QUEUE_EMPTY, "QUEUE_EMPTY")
             phase = self.phase(t)
             if phase == "start":
+                if common.yield_hook is not None and common.yield_hook():
+                    raise Done(YIELD, "YIELD")
                 self.do_start(t)
             elif phase in ("impl", "fixing"):
                 wt = self.task_impl(t)

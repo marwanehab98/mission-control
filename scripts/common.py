@@ -24,6 +24,7 @@ from pairs import Pair, pair_key, parse_pair  # noqa: E402
 
 QUEUE_EMPTY, WAIT, ESCALATE, FIX_META, CONSULT, PROMPT, STOP, PAUSED, ERROR = 0, 10, 20, 21, 22, 30, 40, 41, 2
 SWITCH = 42  # the user asked, at a usage-limit prompt, to change the picks (switch.py apply) before going on
+YIELD = 23  # the task loop stopped before starting a task because its caller asked it to (yield_hook)
 
 VERDICTS = ("VERDICT: PASS", "VERDICT: FIX")
 
@@ -713,6 +714,8 @@ launch_hook = None
 # True: a pair runs only with a launch style recorded for that pair itself (ERROR NOT_PROBED otherwise), never with
 # one pick_style borrows.
 strict_launch = False
+# A callable: the task loop calls yield_hook() before it starts a task and, when it returns true, ends with YIELD.
+yield_hook = None
 
 # Read-only workers do not need the orchestrator's credentials; a prompt injection in repo or ticket text
 # should find nothing to exfiltrate. The harness's own sign-in variables are kept, and WORKER_ENV_KEEP
@@ -1177,8 +1180,8 @@ class WorkerRunner:
             launch_hook(label or harness)
         total = self._timeout(access, self._stream_enabled())
         deadline = None if total is None else time.monotonic() + total
-        launch = dict(args=args, worktree=worktree, harness=harness, label=label, access=access, write_extra=write_extra,
-                      pair_text=pair_text, mcp=mcp, total=total, deadline=deadline)
+        launch = dict(args=args, worktree=worktree, harness=harness, label=label, access=access,
+                      write_extra=write_extra, pair_text=pair_text, mcp=mcp, total=total, deadline=deadline)
         res = self._exec_once(prompt_text, conversation_id=conversation_id, spec_path=spec_path,
                               may_pause=resume_on_silence, **launch)
         if not isinstance(res, _Paused):
