@@ -239,7 +239,7 @@ class Loop:
         if result is None:
             if not conv:
                 self.r.log(f"{t} {kind} dispatched {pair}")
-            result = self.runner.run(spec, pair=pair, worktree=wt)
+            result = self.runner.run(spec, pair=pair, worktree=wt, after_failed_resume=bool(conv))
         if result[3]:
             self.r.set(**{f"IMPL_CONVERSATION_ID_{t}": result[3]})
         self.after_impl(t, kind, result)

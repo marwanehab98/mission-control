@@ -709,7 +709,7 @@ def bundled_skills_dir(skill_name):
 
 # Switches only the driver of a whole run (and tests) set; a loop script run from a shell leaves them off.
 # A callable: launch_hook(label) is called once before each worker call starts its worker, and what it raises goes
-# on to the caller (Halt, to stop the driver there).
+# on to the caller (Halt, to stop the driver there). The fresh worker that replaces a failed resume is the same call.
 launch_hook = None
 # True: a pair runs only with a launch style recorded for that pair itself (ERROR NOT_PROBED otherwise), never with
 # one pick_style borrows.
@@ -1154,7 +1154,8 @@ class WorkerRunner:
         return ("usage", limit.line, "", conv_id)
 
     def exec_prompt(self, prompt_text, args, worktree, conversation_id=None, spec_path=None, harness=None,
-                    label=None, access="full", write_extra=(), pair_text="", mcp=False, resume_on_silence=True):
+                    label=None, access="full", write_extra=(), pair_text="", mcp=False, resume_on_silence=True,
+                    after_failed_resume=False):
         """Invoke a headless worker and return (kind, detail_or_outcome, body, conversation_id).
 
         kind is one of:
@@ -1171,11 +1172,13 @@ class WorkerRunner:
         cannot be resumed.
 
         harness (a key of harnesses.ADAPTERS) is required: there is no default CLI.
+
+        after_failed_resume: see run.
         """
         if harness is None:
             raise ValueError("exec_prompt needs a harness")
         label = label or (spec_path.stem if spec_path else None)
-        if callable(launch_hook):
+        if callable(launch_hook) and not after_failed_resume:
             # Before the run limit starts, and not again for a resume after silence: that is the same worker call.
             launch_hook(label or harness)
         total = self._timeout(access, self._stream_enabled())
@@ -1635,10 +1638,12 @@ class WorkerRunner:
                                      f"[worker +{time.monotonic() - start:.0f}s] {tag}: interrupted")
 
     def run(self, spec, pair=None, args=None, worktree=None, harness=None, label=None, access="full", write_extra=(),
-            mcp=False, resume_on_silence=True):
+            mcp=False, resume_on_silence=True, after_failed_resume=False):
         """access: "full" for workers that edit and commit (crew, flight director), "read" for the rest, which
         may write only under RUN_DIR and write_extra. mcp: keep the user's MCP servers (the flight director only).
-        resume_on_silence: see exec_prompt (off for test launches, where a resume is no use)."""
+        resume_on_silence: see exec_prompt (off for test launches, where a resume is no use).
+        after_failed_resume: this fresh worker replaces one try_resume could not resume. launch_hook has run for that
+        step, and stopping here would leave the step it let through unfinished, so it is not called again."""
         prompt_text, spec_path = _read_spec_or_text(spec)
         target_harness = harness or (_as_pair(pair).harness if pair else None)
         if target_harness is None:
@@ -1646,7 +1651,7 @@ class WorkerRunner:
         launch = list(args) if args is not None else self.launch(pair)
         return self.exec_prompt(prompt_text, launch, worktree, spec_path=spec_path, harness=target_harness, label=label,
                                 access=access, write_extra=write_extra, pair_text=str(_as_pair(pair)) if pair else "",
-                                mcp=mcp, resume_on_silence=resume_on_silence)
+                                mcp=mcp, resume_on_silence=resume_on_silence, after_failed_resume=after_failed_resume)
 
     def try_resume(self, spec_or_text, pair, worktree, conversation_id, label=None, access="full", write_extra=(),
                    mcp=False):
@@ -1737,7 +1742,7 @@ def answer_worker(runner, answer, pair, worktree, conversation_id, spec, before_
             before_fresh()
         spec_text = Path(spec).read_text(encoding="utf-8")
         result = runner.run(f"{spec_text}\n\nFlight Director answer to your question:\n{answer}",
-                            pair=pair, worktree=worktree, **launch)
+                            pair=pair, worktree=worktree, after_failed_resume=bool(conversation_id), **launch)
     return result
 
 

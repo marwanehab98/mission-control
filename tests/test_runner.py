@@ -1006,6 +1006,70 @@ class RunnerUnitTests(MultiHarnessBase):
         self.assertEqual(len(self.claude_calls()), 2)
         self.assertEqual(seen, [("bg", 0)])  # once, before the first launch, and not for the resume
 
+    def _one_launch_hook(self):
+        """A hook that lets one worker call through and stops the next, as it does for the retry of the step a usage
+        limit interrupted when the run is to stop after that step; returns the labels it saw."""
+        seen = []
+
+        def hook(label):
+            seen.append(label)
+            if len(seen) > 1:
+                raise common.Halt("limit")
+
+        self._set_module("launch_hook", hook)
+        return seen
+
+    def _answer(self, conv_id):
+        spec = self.tmp / "review-1.txt"
+        spec.write_text("Review the design.\n")
+        with unittest.mock.patch("common.ENVELOPE_GRACE", 0.3):
+            return common.answer_worker(self._runner(), "yes", "claude:opus@high", self.impl, conv_id, spec)
+
+    def test_the_fresh_worker_after_a_failed_resume_does_not_run_the_launch_hook_again(self):
+        gone = {"do": "response", "raw_stderr": "No conversation found with session ID: s_old", "rc": 1}
+        done = {"do": "response", "text": "finished\n"}
+        for name, behaviors, state in (
+                ("resume refused", [gone, done], {}),
+                ("silent, then lost", [self._hang(sid="s_old"), gone, done], {"WORKER_IDLE_TIMEOUT": 1})):
+            with self.subTest(name):
+                self._set_state(**state)
+                self.claude_world.write_text(json.dumps({"seq": 0, "behaviors": behaviors, "calls": []}))
+                seen = self._one_launch_hook()
+                res = self._answer("s_old")
+                self.assertEqual(res[:3], ("done", "succeeded", "finished\n"))
+                self.assertEqual(seen, ["review-1"])
+                calls = self.claude_calls()
+                self.assertEqual((len(calls), calls[-1]["resume"]), (len(behaviors), ""))
+
+    def test_a_fresh_worker_with_no_conversation_to_resume_runs_the_launch_hook(self):
+        # Nothing was resumed, so the hook has not run for this step: the fresh worker must not slip past it.
+        for conv_id in (None, ""):
+            with self.subTest(conv_id=conv_id):
+                seen = self._halting_hook()
+                with self.assertRaises(common.Halt):
+                    self._answer(conv_id)
+                self.assertEqual((seen, self.claude_calls()), (["review-1"], []))
+
+    def test_a_task_round_whose_resume_fails_runs_the_launch_hook_once(self):
+        self._set_state(CATALOG=str(CATALOG))
+        self.behave({"do": "commit", "conv_id": "conv_impl_1"}, "fix", "commit", "pass", "pass")
+        w = json.loads(self.world.read_text())
+        w["expired_conversations"] = ["conv_impl_1"]
+        self.world.write_text(json.dumps(w))
+        seen = []
+        self._set_module("launch_hook", seen.append)
+
+        def body(events):
+            Loop(self.state).advance()
+
+        with common.hold_run(self.state):
+            code, line, _ = common.call(body)
+        self.assertEqual((code, line), (common.QUEUE_EMPTY, "QUEUE_EMPTY"))
+        calls = self.calls()
+        self.assertEqual([c["conversation"] for c in calls[2:4]], ["conv_impl_1", ""])  # resume, then fresh
+        # Six launches for five steps: the implement, three reviews and the fix round, which took two.
+        self.assertEqual((len(calls), len(seen)), (6, 5), seen)
+
     def test_strict_launch_refuses_an_unprobed_pair(self):
         # Another pair of the same harness has a style, which a launch outside a driver would borrow.
         self._set_state(LAUNCH_STYLE_claude_haiku_default="slug")
