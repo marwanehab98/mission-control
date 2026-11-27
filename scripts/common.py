@@ -915,12 +915,10 @@ class ConversationLost(tuple):
     kept open). Equal to the plain tuple."""
 
 
-OVERLOAD_RETRY_SECONDS = 300  # Task 07 makes this a setting
-
-
 def overload_retry_seconds():
     """The seconds after which a worker held up by an overloaded service is retried."""
-    return OVERLOAD_RETRY_SECONDS
+    import runbox
+    return runbox.setting("OVERLOAD_RETRY_SECONDS", {}, os.environ)
 
 
 def usage_limit(harness, text, now=None, rate_event=None):
