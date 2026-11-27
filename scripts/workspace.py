@@ -31,6 +31,11 @@ under the worktrees folder, for one checkout, one workspace, or every one (--all
 finished run as remove-impl + remove-docs do, an orphaned one by deleting its folder. Runs in progress (KEEP) and
 runs whose state.json is missing or unreadable (UNREADABLE) are never touched.
 
+list-runs prints `<topic> <state file>` for each run. A run whose driver is running (it holds the run's driver lock)
+has ` driver=<pid>` at the end of that line, and of its line in prune. prune --apply leaves such a run in place, even
+a finished or orphaned one, and prints:
+  RUNNING <topic> <docs folder> (its driver is running; stop it with autopilot.py pause)
+
 A topic (check-topic, init-docs) is a JIRA key or a slug: letters, digits, ".", "_" and "-", starting with a letter
 or digit, with no ".."; anything else is bad usage. init-docs leaves nothing behind when it fails: it removes the
 worktrees, branches and folder it created. list-runs and prune fall back to the run folder's name when a state file
@@ -49,6 +54,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # -I drops the script dir from sys.path
 from common import Run, _FileLock, git, read_meta, repo_key, run, tool, write_atomic  # noqa: E402
+import runbox  # noqa: E402
 
 EXCLUDES = [
     ".mission/",
@@ -698,8 +704,12 @@ def cmd_remove_docs(args):
     return 1 if failed else 0
 
 
+def _driver_mark(pid):
+    return f" driver={pid}" if pid else ""
+
+
 def cmd_list_runs(args):
-    """`<topic> <state.json>` for every run with a state file."""
+    """`<topic> <state.json>` for every run with a state file, marked when its driver is running."""
     if bool(args.main_checkout) == bool(args.workspace):
         print("ERROR pass exactly one of --main-checkout, --workspace", file=sys.stderr)
         return 64
@@ -720,7 +730,7 @@ def cmd_list_runs(args):
             except (OSError, ValueError):
                 s = None
             topic = s.get("TOPIC") if isinstance(s, dict) else None
-            print(f"{topic if topic_ok(topic) else d.name[:-5]} {st}")
+            print(f"{topic if topic_ok(topic) else d.name[:-5]} {st}{_driver_mark(runbox.driver_pid(st.parent))}")
     return 0
 
 
@@ -752,23 +762,28 @@ def cmd_prune(args):
     failed = False
     for root in roots:
         for docs, s in _runs_under(root):
+            pid = runbox.driver_pid(docs / ".mission")
+            mark = _driver_mark(pid)
             if s is None:
-                print(f"UNREADABLE {docs.name[:-5]} {docs} (state.json missing or unreadable; not removed)")
+                print(f"UNREADABLE {docs.name[:-5]} {docs} (state.json missing or unreadable; not removed){mark}")
                 continue
             anchor = s.get("WORKSPACE_DIR") if s.get("REPOS", "none") not in ("", "none") else s.get("MAIN_CHECKOUT")
             topic = s.get("TOPIC", docs.name[:-5])
             if not topic_ok(topic):
-                print(f"UNREADABLE {docs.name[:-5]} {docs} (TOPIC in state.json is malformed; not removed)")
+                print(f"UNREADABLE {docs.name[:-5]} {docs} (TOPIC in state.json is malformed; not removed){mark}")
                 continue
             if not anchor or not Path(anchor).exists():
                 kind = "ORPHANED"
             elif s.get("PHASE") == "done":
                 kind = "DONE"
             else:
-                print(f"KEEP {topic} {docs} (phase {s.get('PHASE', '?')}, step {s.get('STEP', '?')})")
+                print(f"KEEP {topic} {docs} (phase {s.get('PHASE', '?')}, step {s.get('STEP', '?')}){mark}")
                 continue
-            print(f"{kind} {topic} {docs}")
+            print(f"{kind} {topic} {docs}{mark}")
             if not args.apply:
+                continue
+            if pid:  # removing the worktrees under a running driver would pull the run out from under its workers
+                print(f"RUNNING {topic} {docs} (its driver is running; stop it with autopilot.py pause)")
                 continue
             if kind == "ORPHANED":
                 for sib in (docs, docs.with_name(f"{topic}-impl")):

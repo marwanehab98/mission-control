@@ -10,6 +10,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from helpers import CATALOG, FAKE, META, SKILL, sh  # noqa: E402
+from test_runbox import hold_driver_lock  # noqa: E402
 
 WORKSPACE = SKILL / "scripts" / "workspace.py"
 GATE = SKILL / "scripts" / "gate.py"
@@ -312,6 +313,68 @@ class TestWorkspace(unittest.TestCase):
         self.assertTrue(states["live"].exists())
         self.assertNotEqual(subprocess.run(["git", "-C", str(repos["done"]), "show-ref", "--verify", "-q",
                                             "refs/heads/mission/done-docs"]).returncode, 0)
+
+    def run_in_spaced_root(self, name, phase):
+        """A run of its own repo, under a worktrees folder whose path has a space; (repo, docs folder, state file)."""
+        os.environ["MISSION_CONTROL_WORKTREES"] = str(self.tmp / "wt root")
+        repo = self.tmp / name
+        sha = make_repo(repo)
+        r = py(WORKSPACE, "init-docs", "--main-checkout", str(repo), "--topic", name, "--start-sha", sha)
+        kv = dict(l.split(" ", 1) for l in r.stdout.strip().splitlines())
+        state = Path(kv["RUN_DIR"]) / "state.json"
+        state.write_text(json.dumps({"TOPIC": name, "REPOS": "none", "MAIN_CHECKOUT": str(repo), "START_SHA": sha,
+                                     "RUN_DIR": kv["RUN_DIR"], "DOCS_WORKTREE": kv["DOCS_WORKTREE"],
+                                     "PHASE": phase}))
+        return repo, Path(kv["DOCS_WORKTREE"]), state
+
+    def running_driver(self, state):
+        proc = hold_driver_lock(self, state.parent)
+        (state.parent / "driver.json").write_text(json.dumps({"v": 1, "pid": proc.pid}))
+        return proc
+
+    def test_list_runs_marks_a_run_whose_driver_holds_its_lock(self):
+        repo, _, state = self.run_in_spaced_root("app", "execution")
+        listed = lambda: py(WORKSPACE, "list-runs", "--main-checkout", str(repo)).stdout
+        self.assertEqual(listed(), f"app {state}\n")
+        driver = self.running_driver(state)
+        self.assertEqual(listed(), f"app {state} driver={driver.pid}\n")
+        driver.kill()  # driver.json and the lock file stay behind; neither means a driver is running
+        driver.wait()
+        self.assertEqual(listed(), f"app {state}\n")
+
+    def test_prune_apply_leaves_a_run_with_a_running_driver(self):
+        _, done, done_state = self.run_in_spaced_root("done", "done")
+        gone_repo, gone, gone_state = self.run_in_spaced_root("gone", "execution")
+        _, live, live_state = self.run_in_spaced_root("live", "execution")
+        shutil.rmtree(gone_repo)
+        drivers = [self.running_driver(st) for st in (done_state, gone_state, live_state)]
+        marks = [f"driver={d.pid}" for d in drivers]
+        lines = [f"DONE done {done} {marks[0]}", f"ORPHANED gone {gone} {marks[1]}",
+                 f"KEEP live {live} (phase execution, step ?) {marks[2]}"]
+        running = [f"RUNNING {topic} {docs} (its driver is running; stop it with autopilot.py pause)"
+                   for topic, docs in (("done", done), ("gone", gone))]
+        dry = py(WORKSPACE, "prune", "--all")
+        self.assertEqual(dry.returncode, 0, dry.stderr)
+        for line in lines:
+            self.assertIn(line, dry.stdout.splitlines())
+        self.assertNotIn("RUNNING", dry.stdout)
+        r = py(WORKSPACE, "prune", "--all", "--apply")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        for line in lines + running:
+            self.assertIn(line, r.stdout.splitlines())
+        self.assertEqual(r.stdout.count("RUNNING"), 2)  # a run in progress is only kept, as before
+        self.assertNotIn("REMOVED", r.stdout)
+        self.assertTrue(done_state.exists() and gone_state.exists() and live_state.exists())
+        for driver in drivers:
+            driver.kill()
+            driver.wait()
+        r = py(WORKSPACE, "prune", "--all", "--apply")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("driver=", r.stdout)
+        self.assertIn(f"REMOVED {done}", r.stdout)
+        self.assertIn(f"REMOVED {gone}", r.stdout)
+        self.assertFalse(done.exists() or gone.exists())
+        self.assertTrue(live.exists())
 
     def test_init_impl_keeps_a_pr_target_from_the_manifest(self):
         repo = self.tmp / "app"
