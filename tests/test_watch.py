@@ -383,7 +383,7 @@ class Formatting(unittest.TestCase):
             self.assertEqual(watch.format_line(raw, rd), expected, raw)
 
     def test_format_header_variants(self):
-        self.assertEqual(watch.format_header([], False, None, 600), "**Still running (10m check-in)**")
+        self.assertEqual(watch.format_header([], False, None, 300), "**Still running (5m check-in)**")
         self.assertEqual(watch.format_header(["10:00:00 [progress] 01 impl dispatched x"], True, None, 600),
                          "**Call finished**")
         header_cases = [

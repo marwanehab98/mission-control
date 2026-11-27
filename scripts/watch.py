@@ -1,7 +1,7 @@
 """Wait for news worth a turn from the long call running on a run, for the Capsule Communicator to show the user.
 
 Usage:
-  python3 -I watch.py --state <RUN_DIR>/state.json [--wait 600] [--batch 20]
+  python3 -I watch.py --state <RUN_DIR>/state.json [--wait 300] [--batch 20]
 
 The Capsule Communicator starts this in the background next to the call, and its harness wakes it when this script
 exits. Every wake-up is a model turn, so the script exits only when:
@@ -355,7 +355,7 @@ def _format_worker(rest, run_dir):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--state", required=True)
-    ap.add_argument("--wait", type=float, default=600)
+    ap.add_argument("--wait", type=float, default=300)
     ap.add_argument("--batch", type=float, default=20)
     try:
         a = ap.parse_args()
