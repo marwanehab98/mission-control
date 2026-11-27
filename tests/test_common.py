@@ -1,8 +1,11 @@
 """Unit tests for scripts/common.py and the harness permission profiles: RESULT-line parsing, state merging,
 the driver lock, worker environments, envelope parsing and stream progress summaries."""
+import contextlib
+import io
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -166,6 +169,130 @@ class StateAndLock(unittest.TestCase):
         finally:
             proc.kill()
             proc.wait()
+
+
+class HoldRunAndCall(unittest.TestCase):
+    def setUp(self):
+        # A space in the run folder's path, as a user's home may have.
+        self.d = Path(removed_after(self, tempfile.mkdtemp(prefix="mc run ")))
+        self.state = self.d / "state.json"
+        self.state.write_text(json.dumps({"RUN_DIR": str(self.d)}))
+
+    def record(self):
+        return json.loads((self.d / ".call").read_text(encoding="utf-8"))
+
+    def test_call_turns_each_outcome_into_a_status(self):
+        def raising(exc):
+            def body(events):
+                events.append("MERGED 01")
+                raise exc
+            return body
+
+        cases = [
+            ("Done", raising(Done(40, "STOP why")), (40, "STOP why")),
+            ("returned", lambda events: events.append("MERGED 01") or (0, "QUEUE_EMPTY"), (0, "QUEUE_EMPTY")),
+            ("None", lambda events: events.append("MERGED 01"), (ERROR, "ERROR NO_STATUS")),
+            ("exception", raising(KeyError("TITLE")), (ERROR, "ERROR KeyError: 'TITLE'")),
+            ("long message", raising(ValueError("a \n\t b " + "x" * 600)),
+             (ERROR, "ERROR ValueError: " + ("a b " + "x" * 600)[:500])),
+        ]
+        for name, body, want in cases:
+            with self.subTest(name):
+                code, line, events = common.call(body)
+                self.assertEqual((code, line), want)
+                self.assertEqual(events, ["MERGED 01"])
+        for exc in (common.Halt("unattended"), common.Interrupted("SIGTERM")):
+            with self.subTest(type(exc).__name__):
+                with self.assertRaises(type(exc)) as got:
+                    common.call(raising(exc))
+                self.assertIs(got.exception, exc)
+        self.assertEqual(common.Halt("limit").reason, "limit")
+        self.assertNotIsInstance(common.Halt("limit"), Done)
+
+    def test_hold_run_is_exclusive(self):
+        with common.hold_run(self.state):
+            first = self.record()
+            with self.assertRaises(Done) as got:
+                with common.hold_run(self.state):
+                    self.fail("a second hold was given")
+            self.assertEqual(got.exception.code, ERROR)
+            self.assertTrue(got.exception.line.startswith("ERROR RUN_BUSY "), got.exception.line)
+            self.assertIn(f"(pid={os.getpid()})", got.exception.line)
+            self.assertEqual(self.record(), first)  # the refused one changed nothing
+        with common.hold_run(self.state):
+            self.assertNotEqual(self.record()["id"], first["id"])
+
+    def test_several_calls_under_one_hold(self):
+        def stop(events):
+            raise Done(40, "STOP why")
+
+        def crash(events):
+            raise KeyError("TITLE")
+
+        with common.hold_run(self.state):
+            got = []
+            for body in (lambda events: (0, "QUEUE_EMPTY"), stop, crash):
+                got.append(common.call(body)[:2])
+                self.assertFalse(self.record()["ended"])
+        self.assertEqual(got, [(0, "QUEUE_EMPTY"), (40, "STOP why"), (ERROR, "ERROR KeyError: 'TITLE'")])
+        self.assertTrue(self.record()["ended"])
+
+    def test_hold_run_installs_the_signal_handler_and_lets_go_of_everything_on_an_exception(self):
+        signals = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+        before = [signal.getsignal(s) for s in signals]
+        with self.assertRaises(common.Halt):
+            with common.hold_run(self.state):
+                self.assertEqual([signal.getsignal(s) for s in signals], [common._on_signal] * 3)
+                raise common.Halt("unattended")
+        self.assertEqual([signal.getsignal(s) for s in signals], before)
+        self.assertTrue(self.record()["ended"])
+        with common.hold_run(self.state):
+            pass
+
+    def test_a_missing_state_file_is_refused_and_the_handlers_are_restored(self):
+        before = signal.getsignal(signal.SIGTERM)
+        gone = self.d / "no.json"
+        with self.assertRaises(Done) as got:
+            with common.hold_run(gone):
+                self.fail("a missing state file was held")
+        self.assertEqual((got.exception.code, got.exception.line), (ERROR, f"ERROR MISSING_FILE {gone}"))
+        self.assertEqual(signal.getsignal(signal.SIGTERM), before)
+        self.assertFalse((self.d / ".driver.lock").exists())
+
+    def test_a_killed_holder_leaves_the_run_free_and_its_worker_is_stopped(self):
+        exe = self.d / "fake-worker"
+        exe.write_text("#!/bin/sh\nsleep 60\n")
+        exe.chmod(0o755)
+        worker = subprocess.Popen([str(exe)], start_new_session=True)
+        self.addCleanup(worker.wait)
+        self.addCleanup(lambda: worker.poll() is None and worker.kill())
+        Run(self.state).set(WORKER_PID=worker.pid, WORKER_EXE=str(exe))
+        (self.d / ".call").write_text('{"id": "half writ')  # a record nothing can read does not stop the next one
+        holder = subprocess.Popen([sys.executable, "-I", "-c",
+                                   "import sys,time;sys.path.insert(0,sys.argv[1]);import common\n"
+                                   "common.reap_orphan_worker=lambda p:None\n"
+                                   "with common.hold_run(sys.argv[2]):\n    print('held',flush=True);time.sleep(30)",
+                                   str(ROOT / "scripts"), str(self.state)], stdout=subprocess.PIPE, text=True)
+        self.addCleanup(holder.stdout.close)
+        self.assertEqual(holder.stdout.readline(), "held\n")
+        holder.kill()
+        holder.wait()
+        self.assertFalse(self.record()["ended"])
+        with common.hold_run(self.state):
+            self.assertEqual(worker.wait(timeout=5), -signal.SIGKILL)
+            self.assertNotIn("WORKER_PID", json.loads(self.state.read_text()))
+
+    def test_drive_prints_the_events_then_the_status_line_when_interrupted(self):
+        def body(events):
+            events.append("MERGED 01")
+            raise common.Interrupted("SIGTERM")
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = common.drive(self.state, body)
+        self.assertEqual(code, ERROR)
+        self.assertEqual(out.getvalue(), "MERGED 01\nERROR INTERRUPTED by SIGTERM; workers stopped. "
+                                         "Run the same command again to resume\n")
 
 
 class WorkerPermissions(unittest.TestCase):

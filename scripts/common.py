@@ -1,6 +1,7 @@
 """Plumbing shared by the run_*.py scripts: status codes, state file, headless CLI worker runner, helpers."""
 import codecs
 import collections
+import contextlib
 import datetime
 import fcntl
 import json
@@ -590,11 +591,11 @@ def _record_call(run_dir, call=None):
     return call
 
 
-def drive(state_path, body):
-    """Run one `advance` (or director command): hold the run's driver lock so two calls never overlap, stop
-    every child on SIGINT/SIGTERM/SIGHUP, stop an orphaned worker first, and turn any exception into a status
-    line. body(events) raises Done (or returns (code, line)); events are printed before the status line."""
-    events = []
+@contextlib.contextmanager
+def hold_run(state_path):
+    """Hold the run for the length of the block: stop every child on SIGINT/SIGTERM/SIGHUP, hold the run's driver
+    lock so two scripts never work on it at once (Done(ERROR, RUN_BUSY) when it is held), record the call for
+    watch.py, and stop an orphaned worker first. Any number of call(body) may run inside the block."""
     old = {}
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         try:
@@ -608,22 +609,65 @@ def drive(state_path, body):
         with _FileLock(lock, blocking=False,
                        busy_line="ERROR RUN_BUSY another mission-control script is running on this run ({holder}); "
                                  "wait for it to finish"):
-            call = _record_call(lock.parent)
+            record = _record_call(lock.parent)
             try:
                 reap_orphan_worker(state_path)
-                res = body(events)
+                yield
             finally:
-                _record_call(lock.parent, call)
+                _record_call(lock.parent, record)
+    finally:
+        for sig, h in old.items():
+            signal.signal(sig, h)
+
+
+class Halt(Exception):
+    """A launch hook stops the driver from deep inside a loop. Not a Done: several loops catch Done around a worker
+    call and would take the stop for a failed worker."""
+
+    def __init__(self, reason):
+        super().__init__(reason)
+        self.reason = reason
+
+
+def _error_line(e):
+    return f"ERROR {type(e).__name__}: {' '.join(str(e).split())[:500]}"
+
+
+def call(body):
+    """Run body(events) once and return (code, line, events). body raises Done or returns (code, line); any other
+    exception becomes an ERROR line. Interrupted and Halt end more than this call, so they are not caught."""
+    events = []
+    try:
+        res = body(events)
         code, line = res if res else (ERROR, "ERROR NO_STATUS")
+    except Done as d:
+        code, line = d.code, d.line
+    except (Interrupted, Halt):
+        raise
+    except Exception as e:  # noqa: BLE001 - every failure must still end in one status line
+        code, line = ERROR, _error_line(e)
+    return code, line, events
+
+
+def drive(state_path, body):
+    """Run one `advance` (or director command): one call(body) under hold_run. The events are printed before the
+    status line."""
+    events = []
+
+    def keep_events(own):
+        nonlocal events
+        events = own  # kept here too: an Interrupted leaves call() without returning them
+        return body(own)
+
+    try:
+        with hold_run(state_path):
+            code, line, _ = call(keep_events)
     except Done as d:
         code, line = d.code, d.line
     except Interrupted as e:
         code, line = ERROR, f"ERROR INTERRUPTED by {e}; workers stopped. Run the same command again to resume"
-    except Exception as e:  # noqa: BLE001 - every failure must still end in one status line
-        code, line = ERROR, f"ERROR {type(e).__name__}: {' '.join(str(e).split())[:500]}"
-    finally:
-        for sig, h in old.items():
-            signal.signal(sig, h)
+    except Exception as e:  # noqa: BLE001 - the hold itself failed (the lock, the orphaned worker)
+        code, line = ERROR, _error_line(e)
     for e in events:
         print(e)
     print(line)
