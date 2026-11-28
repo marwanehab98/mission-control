@@ -1,8 +1,10 @@
 """Shared fixtures for the driver tests: helpers.Base plus what a driver needs, and ways to run one.
 
-DriverBase.setUp gives the run an execution-phase state at STEP "t" (a station of tests/stations_for_tests.py, which
+DriverBase.setUp gives the run an execution-phase state that a driver of this version started (STATE_VERSION) at
+STEP "t" (a station of tests/stations_for_tests.py, which
 MISSION_CONTROL_TEST_STATIONS loads into every driver), a relay folder and a logs folder, a recorded launch style for
-every pair (a driver launches only probed pairs), the fake CLI's world in the environment and a fresh listener beat.
+every pair (a driver launches only probed pairs) and the harness versions they were probed under, the fake CLI's
+world in the environment and a fresh listener beat.
 Whatever a test leaves running on the run (drivers and decks started in the background, a killed driver's worker) is
 stopped when the test ends.
 """
@@ -24,6 +26,7 @@ SCRIPTS = SKILL / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 import common  # noqa: E402
 import driver  # noqa: E402
+import probe  # noqa: E402
 import runbox  # noqa: E402
 from pairs import Pair, pair_key, parse_pair  # noqa: E402
 
@@ -72,7 +75,11 @@ class DriverBase(helpers.Base):
             values = common.read_meta(meta)
             pairs += [values[k] for k in ("CREW", "REVIEW_1", "REVIEW_2") if values.get(k)]
         styles = {f"LAUNCH_STYLE_{pair_key(parse_pair(p))}": "slug" for p in pairs}
-        self.set_state(PHASE="execution", STEP="t", RELAY_DIR=str(relay), **styles)
+        # The harness versions those launches were made under, as probe.py records them: a driver that starts on a
+        # run it adopts or that a session attached to test-launches again only when they changed.
+        versions = probe.harness_versions(json.loads(open(s["CATALOG"], encoding="utf-8").read()))
+        self.set_state(STATE_VERSION=driver.STATE_VERSION, PHASE="execution", STEP="t", RELAY_DIR=str(relay),
+                       PROBE_HARNESS_VERSIONS=versions, **styles)
         env = unittest.mock.patch.dict(os.environ, {"FAKE_AGY_WORLD": str(self.world),
                                                     "MISSION_CONTROL_TEST_STATIONS": str(STATIONS)})
         env.start()

@@ -56,8 +56,9 @@ def _after(line, word):
 
 # -- routing
 
-def route(driver_, source, code, line, again=None):
-    """Hand a status line to its route. again() repeats the call that printed it, for ERROR NOT_PROBED."""
+def route(driver_, source, code, line, again=None, settle=True):
+    """Hand a status line to its route. again() repeats the call that printed it, for ERROR NOT_PROBED. A status other
+    than ERROR settles the step (Driver.settled), unless settle is false."""
     if line.startswith("bad usage"):  # every loop's exit 64: the driver built a wrong call, a fault to show
         driver_.emit("ERROR", f"BAD_USAGE {source}: {line}")
         raise driver.Stop("error")
@@ -70,7 +71,7 @@ def route(driver_, source, code, line, again=None):
     handler = ROUTES.get((source, word))
     if handler is None:
         driver_._unrouted(f"{source} {line}")
-    if word != "ERROR":
+    if word != "ERROR" and settle:
         driver_.settled()
     handler(driver_, line)
 
@@ -297,14 +298,14 @@ def _repeat_director(driver_, rest):
 INTAKE_FAILED = "The test launch of {pair} failed, so the run stops here."
 
 
-def probe(driver_, set_name, one=None, if_changed=False, failed=INTAKE_FAILED):
+def probe(driver_, set_name, one=None, if_changed=False, failed=INTAKE_FAILED, settle=True):
     """One probe.py call (probe.run_advance) and the routing of its status, whose first word it returns: PROBED once
     every pair of the set is probed, FIX_META when the set-up went back to the Flight Director. A failed launch is
     FATAL with the line failed (its {pair} filled in)."""
     driver_.probe_call = {"set": set_name, "one": one, "failed": failed}
     code, line, _ = common.call(
         lambda events: probe_loop.run_advance(common.Run(driver_.state_path), set_name, one, False, if_changed))
-    route(driver_, "probe", code, line)
+    route(driver_, "probe", code, line, settle=settle)
     return _first_word(line)
 
 
@@ -346,7 +347,50 @@ def _probe_fix_meta(driver_, line):
 
 def _repeat_probe(driver_, rest):
     set_name, _, one = rest.partition(" ")
-    probe(driver_, set_name, one or None)
+    after_switch = set_name == "step1" and driver_.state().get("SWITCH_PROBE") == "yes"
+    probe(driver_, set_name, one or None, failed=SWITCH_FAILED if after_switch else INTAKE_FAILED)
+
+
+SWITCH_FAILED = ('The test launch of {pair} failed. Say "capcom: switch" to pick again, or "capcom: stop" to end the '
+                 'run.')
+
+
+def rule_test_launch(driver_):
+    """Rule 2: after switch.py apply (SWITCH_PROBE), test-launch the new picks before any other worker; and at a start
+    that read an attach item or adopted a 1.6.0 run, test-launch the resume set when the harness versions changed. An
+    attach read while the driver runs does not: its pairs launch under the versions it started with."""
+    if driver_.state().get("SWITCH_PROBE") == "yes":
+        probe(driver_, "step1", failed=SWITCH_FAILED)  # a failed launch leaves the key set
+        driver_.state().set(SWITCH_PROBE=None)
+        return True
+    if driver_.launches_checked:
+        return False
+    driver_.launches_checked = True
+    if driver_.attached or driver_.adopted:
+        # Part of starting up, so it does not settle a step: a driver killed soon after every start must still be
+        # caught by its second crash. Then the run carries on from where it is.
+        probe(driver_, "resume", if_changed=True, settle=False)
+    return False
+
+
+def rule_fallback(driver_):
+    """A fallback item was read: in the design phase a fallback Flight Director starts; otherwise it is skipped."""
+    if not driver_.fallback_requested:
+        return False
+    if not _design(driver_.state()):
+        driver_.fallback_requested = False
+        driver_.state().log("fallback asked for after plan approval: skipped (there is no conversation to replace)")
+        return False
+    # As a stop request (Driver._report): done with once the fallback ends the run or asks the user something; a
+    # driver that stops for anything else, or is killed, leaves it to the next one.
+    try:
+        director_failed(driver_)
+    except driver.Stop as stop:
+        if stop.reason in ("done", "needs-user"):
+            driver_.fallback_requested = False
+        raise
+    driver_.fallback_requested = False
+    return True
 
 
 def station_intake(driver_):
@@ -553,7 +597,7 @@ RETRY_CALLS.update({"director": _repeat_director, "probe": _repeat_probe,
 driver.STATIONS.update({"1": station_intake, "2": station_design, "run_design": station_design_loop,
                         "3": station_setup})
 driver.PROMPTS.update({"director-failed": _failed_twice_answered})
-driver.RULES.update({"saved-result": rule_saved_result})
+driver.RULES.update({"test-launch": rule_test_launch, "saved-result": rule_saved_result, "fallback": rule_fallback})
 
 
 def _deliver_relay(driver_, question, answer):

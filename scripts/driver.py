@@ -175,6 +175,7 @@ class Driver:
         self.adopted = False  # this start adopted a run that no driver had run before
         self.attached = False  # an attach request was read: another session may be continuing the run
         self.reporting = False  # the report station is running because a stop was asked for
+        self.launches_checked = False  # the test launch a start owes an attach or an adoption has run, or was not due
         self.answers = {}  # an outbox number -> the inbox item that answers it, as read_inbox met them
 
     # -- the driver's life
@@ -358,6 +359,8 @@ class Driver:
         if self.stop_requested:
             self._report()
             return
+        if self._rule("test-launch"):
+            return
         question = self._waiting_question()
         if question is not None:
             answer = self._answer_to(question)
@@ -365,7 +368,7 @@ class Driver:
                 raise Stop("needs-user")  # nothing is emitted again: attach shows it to a session that continues
             self._hand_on(question, answer)
             return
-        if self._rule("saved-result"):
+        if self._rule("saved-result") or self._rule("fallback"):
             return
         step = str(self.state().get("STEP", ""))
         words = step.split()

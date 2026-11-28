@@ -560,5 +560,129 @@ class SetUp(DesignBase):
         self.assertEqual(self.stopped(), ("stopped", "error"))
 
 
+
+class SwitchAndAttach(DesignBase):
+    SWITCH_TEXT = ('The test launch of antigravity:small@medium failed. Say "capcom: switch" to pick again, or '
+                   '"capcom: stop" to end the run.')
+
+    def setUp(self):
+        super().setUp()
+        self.set_state(PHASE="execution", STEP="t")
+
+    def launches(self):
+        """(model, effort) of each test launch, in order."""
+        return [c["model"] for c in self.calls() if c["prompt"].startswith("This is a launch test.")]
+
+    def work(self):
+        return [c["prompt"] for c in self.calls() if c["prompt"].startswith("Test work:")]
+
+    def test_switch_probe_runs_before_anything_else(self):
+        # switch.py apply changed the Crew pick and set SWITCH_PROBE: the new pair and its top have no launch style.
+        self.set_state(SWITCH_PROBE="yes", ROLE_CREW="antigravity:small@medium", CREW_TOP="max")
+        self.behave("ok", "ok")
+        self.drive()
+        self.assertEqual(self.stopped(), ("stopped", "done"), self.output)
+        self.assertEqual(self.launches(), ["small-medium", "small-max"])
+        self.assertEqual([c["prompt"].startswith("This is a launch test.") for c in self.calls()],
+                         [True, True, False, False])
+        self.assertEqual(self.trace(), ["t", "t2"])
+        self.assertIsNone(self.st("SWITCH_PROBE"))
+        self.assertEqual(self.st("LAUNCH_STYLE_antigravity_small_medium"), "slug")
+
+    def test_a_failed_launch_after_a_switch_is_fatal_and_keeps_the_key(self):
+        self.set_state(SWITCH_PROBE="yes", ROLE_CREW="antigravity:small@medium", CREW_TOP="max")
+        self.behave("fail", "fail")
+        self.drive()
+        self.assertEqual(self.stopped(), ("stopped", "fatal"), self.output)
+        (kind, (path,)), = self.items()
+        self.assertEqual(kind, "FATAL")
+        self.assertTrue(Path(path).read_text(encoding="utf-8").rstrip().endswith(self.SWITCH_TEXT))
+        self.assertEqual(self.st("SWITCH_PROBE"), "yes")
+        self.assertEqual(self.trace(), [])
+
+    def test_attach_at_start_probes_the_resume_set_if_changed(self):
+        # The resume set: the three picks' pairs and the Crew's top, and the reviewers of the queued task and
+        # GROUND_CREW_PAIR (one pair here).
+        resume = ["big-high", "g-high", "g-xhigh", "small-high"]
+        now = "antigravity:1.5.9"  # the fixture catalog's harness versions
+        for how, versions, launched in (("attach", "antigravity:0.1", resume), ("attach", now, []),
+                                        ("adopted", "antigravity:0.1", resume), ("neither", "antigravity:0.1", [])):
+            with self.subTest(how=how, versions=versions):
+                world = json.loads(self.world.read_text())
+                self.world.write_text(json.dumps({**world, "calls": []}))
+                self.set_state(STEP="t", STATE_VERSION=None if how == "adopted" else "2",
+                               PROBE_HARNESS_VERSIONS=versions)
+                if how == "attach":
+                    runbox.request(self.run_dir, "attach", session=f"other-{versions}")
+                self.drive()
+                self.assertEqual(self.stopped(), ("stopped", "done"), self.output)
+                self.assertEqual(self.launches(), launched)
+                self.assertEqual(len(self.work()), 2)
+                self.assertEqual(self.st("PROBE_HARNESS_VERSIONS"), now if how != "neither" else versions)
+                self.assertEqual(self.st("STATE_VERSION"), "2")
+
+    def test_the_test_launch_at_a_start_does_not_settle_a_step(self):
+        # A driver killed soon after every start must still be caught by its second crash.
+        self.set_state(STEP="done", DRIVER_CRASHES=1)
+        runbox.request(self.run_dir, "attach", session="other")
+        self.drive()
+        self.assertEqual(self.trace(), ["done"], self.output)
+        self.assertEqual(self.st("DRIVER_CRASHES"), "1")
+
+    def test_a_failed_launch_at_an_attach_is_fatal_with_the_intake_text(self):
+        self.set_state(PROBE_HARNESS_VERSIONS="antigravity:0.1")
+        runbox.request(self.run_dir, "attach", session="other")
+        self.behave("fail", "fail")
+        self.drive()
+        self.assertEqual(self.stopped(), ("stopped", "fatal"), self.output)
+        path = self.items()[-1][1][0]
+        self.assertTrue(Path(path).read_text(encoding="utf-8").rstrip().endswith(
+            f"The test launch of {DIRECTOR} failed, so the run stops here."))
+        self.assertEqual(self.work(), [])
+
+    def test_an_attach_read_while_running_does_not_test_launch(self):
+        # Its pairs already launch under the harness versions it started with; the next start checks them.
+        self.set_state(STEP="attach-now", PROBE_HARNESS_VERSIONS="antigravity:0.1")
+        seen = {}
+
+        def attach_now(d):
+            runbox.request(d.run_dir, "attach", session="other")
+            d.read_inbox()
+            seen["attached"] = d.attached
+            d.state().set(STEP="t")
+
+        driver.STATIONS["attach-now"] = attach_now
+        self.drive()
+        self.assertEqual(self.stopped(), ("stopped", "done"), self.output)
+        self.assertEqual((seen, self.launches(), len(self.work())), ({"attached": True}, [], 2))
+
+    def test_fallback_item_starts_a_fallback_in_the_design_phase(self):
+        self.set_state(PHASE="design", STEP="run_design job", LAST_JOB="lens-done", LAST_JOB_INPUT="/r/lens-1.md")
+        runbox.request(self.run_dir, "fallback", session="test")
+        self.behave({"do": "response", "text": "RESULT: RESUMED\n", "conv_id": "dir_2"},
+                    {"do": "response", "text": f"RESULT: RELAY {self.relay_file()}\n", "conv_id": "dir_2"})
+        self.drive()
+        self.assertEqual(self.stopped(), ("stopped", "needs-user"), self.output)
+        resume, again = self.calls()
+        self.assertIn("JOB: resume", resume["prompt"])
+        self.assertIn("mission-control Flight Director job: lens-done", again["prompt"])
+        self.assertIsNone(self.st("FALLBACK_REQUESTED"))
+
+    def test_a_fallback_that_ends_in_an_error_is_left_to_the_next_driver(self):
+        self.set_state(PHASE="design", STEP="run_design job", TOPIC=None)  # the fallback's spec cannot be filled
+        runbox.request(self.run_dir, "fallback", session="test")
+        self.drive()
+        self.assertEqual(self.items(), [("ERROR", ["MISSING_STATE TOPIC"])], self.output)
+        self.assertEqual(self.st("FALLBACK_REQUESTED"), "yes")
+
+    def test_a_fallback_item_after_plan_approval_is_skipped(self):
+        runbox.request(self.run_dir, "fallback", session="test")
+        self.drive()
+        self.assertEqual(self.stopped(), ("stopped", "done"), self.output)
+        self.assertEqual(self.trace(), ["t", "t2"])
+        self.assertIsNone(self.st("FALLBACK_REQUESTED"))
+        self.assertIn("fallback", self.progress())
+
+
 if __name__ == "__main__":
     unittest.main()
