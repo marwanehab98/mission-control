@@ -122,6 +122,16 @@ class UsageBase(test_driver_run.RunBase):
     def waits(self):
         return [s for s in self.says() if s.startswith("Usage limit on ")]
 
+    def stop_at_route(self, source, word):
+        """The driver stops as done at this status."""
+
+        def stop(d, line):
+            raise driver.Stop("done")
+
+        patcher = unittest.mock.patch.dict(stations.ROUTES, {(source, word): stop})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def retries(self):
         """The retries the driver made by itself, each of which ends a wait, said or not."""
         return self.progress().count(f"[progress] usage limit on {PAIR}: retrying\n")
@@ -928,6 +938,143 @@ class AfterTheRetry(UsageBase):
                 self.assertEqual([label for label in started if label.startswith("probe-")], [], started)
 
 
+class HandedOverBase(UsageBase):
+    """A worker asks, the Flight Director's consult meets a limit, and another session continues the run while it
+    waits."""
+
+    attach_after_an_update = AttachedDuringALimit.attach_after_an_update
+    started = AfterTheRetry.started
+    assert_the_launch_comes_next = AfterTheRetry.assert_the_launch_comes_next
+    drive_bounded = test_driver_run.Messages.drive_bounded
+
+    def setUp(self):
+        super().setUp()
+        self.one_pair()
+        self.one_task()
+        self.set_state(AFTER_LIMIT="continue")
+        self.answer_file = self.relay / "answer.md"
+        self.answer_file.write_text("Use the strict reading.\n", encoding="utf-8")
+        self.answered = {"do": "response", "text": f"RESULT: ANSWER {self.answer_file}\n"}
+
+    def continued_while_the_consult_waits(self, *behaviors):
+        """The worker the script names asks, the Flight Director's consult is limited, and while the run waits, another
+        session continues it after the harnesses changed. Then the driver runs on these behaviors."""
+        self.claude("ask", OVERLOADED)
+        self.paused_as_it_waits()
+        self.attach_after_an_update()
+        self.claude(*behaviors)
+        return self.started()
+
+    def assert_the_answer_arrived(self, call):
+        """call resumed the asking worker's conversation, sess_1, with the Flight Director's answer."""
+        self.assertEqual(call["resume"], "sess_1", f"{call}\n{self.output}")
+        self.assertIn("Use the strict reading.", call["prompt"], self.output)
+
+
+class AnswersAndNotices(HandedOverBase):
+    """A call that hands a worker something it would lose if the worker were held back for the owed test launch: the
+    answer to a worker's question, which a loop takes before it launches the worker, and the acknowledgement of a
+    Flight Director's notice. The launch comes before such a call, after the retry as everywhere."""
+
+    def test_a_consult_answer_reaches_the_crew_that_asked(self):
+        started = self.continued_while_the_consult_waits(self.answered, "ok", "commit", "pass", "pass")
+        self.drive_bounded()
+        self.assert_stopped("done")
+        self.assert_the_launch_comes_next(started, "director-consult-1", "01-implement")
+        self.assert_the_answer_arrived(self.claude_calls()[4])
+        self.assertEqual(self.merged(), ["01"], self.output)
+
+    def test_a_consult_answer_reaches_the_design_worker_that_asked(self):
+        concepts = self.tmp / "concepts.md"
+        concepts.write_text("concepts\n", encoding="utf-8")
+        self.set_state(PHASE="design", STEP="run_design start", DESIGN_PHASE="start", DESIGN_NEED=f"lens\t{concepts}",
+                       DIRECTOR_CONVERSATION_ID="dir_1", DIRECTOR_KEEP_OPEN="yes", LAST_JOB="start")
+        self.stop_at_route("design", "DIRECTOR_JOB")
+        lens = {"do": "response", "text": "done\n", "edit": str(self.run_dir / "lens-1.md"), "edit_text": "Lens.\n"}
+        started = self.continued_while_the_consult_waits({**self.answered, "session_id": "dir_1"}, "ok", lens)
+        self.drive_bounded()
+        self.assert_stopped("done")
+        self.assert_the_launch_comes_next(started, "director-consult-1", "lens-1")
+        self.assert_the_answer_arrived(self.claude_calls()[4])
+
+    def test_a_notice_is_acknowledged_in_its_own_conversation(self):
+        # Held back, the acknowledgement would be lost, and a design-phase job would go to a fallback instead.
+        self.set_state(PHASE="design", STEP="2 design", DIRECTOR_CONVERSATION_ID="dir_1", DIRECTOR_KEEP_OPEN="yes",
+                       LAST_JOB="start")
+        reply, note = self.relay / "001-from-user.md", self.relay / "002-notice.md"
+        reply.write_text("Approach A\n", encoding="utf-8")
+        note.write_text("A notice.\n", encoding="utf-8")
+        runbox.emit(self.run_dir, "RELAY", str(self.relay / "001-to-user.md"))
+        self.answer("reply-file", str(reply))
+        self.claude(OVERLOADED)
+        self.paused_as_it_waits()
+        self.attach_after_an_update()
+        routed = []
+
+        def result(d, saved):
+            routed.append(Path(saved).read_text(encoding="utf-8").splitlines()[0])
+            raise driver.Stop("done")
+
+        self.claude({"do": "response", "text": f"RESULT: NOTIFY {note}\n", "session_id": "dir_1"}, "ok",
+                    {"do": "response", "text": "RESULT: COMMITTED\n", "session_id": "dir_1"})
+        started = self.started()
+        with unittest.mock.patch.object(stations, "director_result", result):
+            self.drive_bounded()
+        self.assert_stopped("done")
+        self.assert_the_launch_comes_next(started, "director-reply", "director-notify-ack")
+        acknowledged = self.claude_calls()[3]
+        self.assertEqual((acknowledged["resume"], acknowledged["prompt"].split()[0], routed),
+                         ("dir_1", "SHOWN.", ["RESULT: COMMITTED"]), self.output)
+
+    def test_the_answer_goes_on_after_a_limit_at_the_launch_is_waited_out(self):
+        started = self.continued_while_the_consult_waits(self.answered, OVERLOADED, "ok", "commit", "pass", "pass")
+        self.drive_bounded()
+        self.assert_stopped("done")
+        probe_label = "probe-claude_opus_high-0"
+        self.assertEqual(started[:4], ["director-consult-1", probe_label, probe_label, "01-implement"], self.output)
+        self.assert_the_answer_arrived(self.claude_calls()[5])
+        self.assertEqual((self.merged(), self.st("RESUME_PROBE_OWED")), (["01"], None), self.output)
+
+    def test_the_answer_is_kept_when_the_launch_is_followed_by_a_limits_stop(self):
+        # The switch is turned off while the launch waits for its own limit: the retried launch is the last worker, and
+        # the answer is not given to a Crew that is not to start.
+        started = self.continued_while_the_consult_waits(self.answered, OVERLOADED, "ok")
+        real = driver.Driver.wait_out
+
+        def wait_out(d):
+            if d.state().get("USAGE_RETRY_CALL") == "probe resume":
+                runbox.request(d.run_dir, "after-limit", ["stop"], session="test")
+            real(d)
+
+        with unittest.mock.patch.object(driver.Driver, "wait_out", wait_out):
+            self.drive_bounded()
+        self.assert_stopped("limit")
+        self.assertEqual((len(started), self.st("LOOP_01"), self.st("TASK_ASK_CONV_01"), self.st("RESUME_PROBE_OWED")),
+                         (3, "consult", "sess_1", None), self.output)
+        runbox.beat(self.run_dir)
+        self.claude(self.answered, "commit", "pass", "pass")
+        self.drive_bounded()  # continued: the Flight Director is asked again, and the Crew gets its answer
+        self.assert_stopped("done")
+        self.assert_the_answer_arrived(self.claude_calls()[-3])
+
+
+class AnswersInTheFinalChecks(HandedOverBase):
+    """The same for the final reviewer."""
+
+    def stand_in_for_the_final_checks(self):
+        pass  # the real ones
+
+    def test_a_consult_answer_reaches_the_final_reviewer_that_asked(self):
+        self.at_final_checks()
+        self.stop_at_route("finish", "VERIFIED")
+        started = self.continued_while_the_consult_waits(
+            self.answered, "ok", {"do": "response", "text": "VERDICT: PASS\n"})
+        self.drive_bounded()
+        self.assert_stopped("done")
+        self.assert_the_launch_comes_next(started, "director-consult-1", "final-review-1")
+        self.assert_the_answer_arrived(self.claude_calls()[4])
+
+
 class AfterTheRetryInTheFinalChecks(UsageBase):
     """The same in the final checks, whose one call goes on from the retried final review to the drift check."""
 
@@ -948,12 +1095,8 @@ class AfterTheRetryInTheFinalChecks(UsageBase):
         self.attach_after_an_update()
         self.claude("pass", "ok", "pass")
         started = self.started()
-
-        def drift_done(d, line):
-            raise driver.Stop("done")
-
-        with unittest.mock.patch.dict(stations.ROUTES, {("finish", "DIRECTOR_JOB"): drift_done}):
-            self.drive_bounded()
+        self.stop_at_route("finish", "DIRECTOR_JOB")  # drift-done
+        self.drive_bounded()
         self.assert_stopped("done")
         self.assert_the_launch_comes_next(started, "final-review-2", "drift-2")  # drift-1 was held back
 

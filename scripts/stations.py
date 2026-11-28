@@ -116,7 +116,10 @@ def job_pair(r, job):
 
 
 def director(driver_, op, job=None, input=None, file=None, keep_open=None, spec=None):
-    """One Flight Director call (run_director.run_cmd) and the routing of its result."""
+    """One Flight Director call (run_director.run_cmd) and the routing of its result. A test launch the run owes comes
+    first when it is due (_owed_launch_first)."""
+    if not _owed_launch_first(driver_):
+        return
     r = driver_.state()
     named = job if op in ("start", "send") and job else r.get("LAST_JOB")
     pair = job_pair(r, named)
@@ -277,6 +280,8 @@ def _failed_twice_answered(driver_, word):
 
 def design_advance(driver_, result_path=None, answer_path=None):
     """One run_design.py call (Design.advance) and the routing of its status."""
+    if answer_path is not None and not _owed_launch_first(driver_):
+        return
     moved = driver_.state().get("DOCS_MOVED") == "yes"
     code, line, _ = common.call(
         lambda events: run_design.Design(driver_.state_path).advance(result_path, answer_path, moved))
@@ -434,7 +439,7 @@ def rule_test_launch(driver_):
     limited call is still to be made: it would start before the retry of that call, and a limit it met would take that
     call's place as the one to retry. After that retry it comes before the next worker: launch_decision holds the
     worker back (PROBE_OWED), the loop call ends there, this rule makes the launch, and the loop runs again from where
-    it stopped."""
+    it stopped. Before a call that must not be held back, the launch is made first (_owed_launch_first)."""
     if driver_.state().get("SWITCH_PROBE") == "yes":
         # A failed launch leaves the key set, and so does a usage limit that was waited out: the rule applies again.
         if probe(driver_, "step1", failed=SWITCH_FAILED) == "PROBED":
@@ -456,6 +461,21 @@ def _resume_probe(driver_):
     if status == "PROBED":
         driver_.state().set(RESUME_PROBE_OWED=None)
     return status
+
+
+def _owed_launch_first(driver_):
+    """Make the test launch the run owes now, when it is due (Driver.probe_due), ahead of a call that must not be held
+    back for it, since what the call hands its worker would be lost: a loop takes the answer to a worker's question
+    before it launches that worker (as _probe_asker says), and a Flight Director's notify-ack is sent only once (a
+    design-phase job held back would also go to a fallback instead of its conversation). Not before the retry the user
+    asked for. Returns False when the call is not to be made now, and where the run is leads to it again: the launch
+    has not passed (a stop ended its wait for a limit), or the retry it needed left the stop that follows a limit
+    due."""
+    if driver_.retry_asked or not driver_.probe_due():
+        return True
+    _resume_probe(driver_)
+    r = driver_.state()
+    return r.get("RESUME_PROBE_OWED") != "yes" and r.get("LIMIT_RETRY") != "stop"
 
 
 def rule_message(driver_):
@@ -699,6 +719,8 @@ def _probe_asker(driver_):
 def task_advance(driver_, director_result=None, reply_word=None, answer_path=None):
     """One run_task.py call (Loop.advance) and the routing of its status."""
     if answer_path is not None:
+        if not _owed_launch_first(driver_):
+            return
         _probe_asker(driver_)
 
     def advance(events, moved):
@@ -713,6 +735,9 @@ def task_advance(driver_, director_result=None, reply_word=None, answer_path=Non
 
 def finish_advance(driver_, director_result=None, reply_word=None, answer_path=None):
     """One run_finish.py call (Finish.advance) and the routing of its status."""
+    if answer_path is not None and not _owed_launch_first(driver_):
+        return
+
     def advance(events, moved):
         return run_finish.Finish(driver_.state_path).advance(director_result, reply_word, answer_path, moved)
 
