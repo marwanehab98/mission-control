@@ -62,6 +62,15 @@ class GoldenTests(unittest.TestCase):
     def test_sample_log_costs_match_golden(self):
         self.assertEqual(costs.summarize(SAMPLE), (GOLDEN / "costs.md").read_text(encoding="utf-8"))
 
+    def test_driver_lines_are_notes_and_not_cues(self):
+        """The new [progress] lines a driver writes are shown by wait, and wake it; the animation shows nothing."""
+        for line in ("12:00:00 [progress] hand-over: none -> x:1",
+                     "12:00:00 [progress] driver stopped: no session has listened for 10 minutes"):
+            with self.subTest(line=line):
+                self.assertTrue(watch.shows(line))
+                self.assertTrue(watch.wakes(line))
+                self.assertIsNone(cues.parse_line(line))
+
     def test_notes_show_paths_relative_to_the_run_folder(self):
         notes = "\n".join(note_rows(sample_lines()))
         self.assertIn(str(RUN_DIR), "\n".join(sample_lines()))
