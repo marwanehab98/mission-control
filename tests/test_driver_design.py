@@ -424,7 +424,19 @@ class DesignLoop(DesignBase):
 
 
 class SetUp(DesignBase):
-    UNROUTED = ("ERROR", ["UNROUTED state STEP=run_task start"])
+    def setUp(self):
+        super().setUp()
+        self.task_loop = []  # STEP each time the driver reached the task loop, where the set-up ends
+
+        def task_loop(d):
+            self.task_loop.append(d.state().get("STEP"))
+            raise driver.Stop("done")
+
+        driver.STATIONS["run_task"] = task_loop  # DriverBase puts the table back
+
+    def assert_task_loop(self, times=1):
+        self.assertEqual((self.task_loop, self.stopped()), (["run_task start"] * times, ("stopped", "done")),
+                         f"{self.items()}\n{self.output}")
 
     def approve(self, manifest, *replies):
         """The Flight Director approves the plan; replies are what the fake answers the jobs the set-up sends."""
@@ -451,8 +463,7 @@ class SetUp(DesignBase):
         manifest = self.commit_plan()
         self.clear_styles(GROUND)
         self.approve(manifest, "ok")  # the test launch of GROUND_CREW_PAIR, the plan's one unprobed pair
-        self.assertEqual(self.items()[-1], self.UNROUTED, self.output)
-        self.assertEqual(self.stopped(), ("stopped", "error"))
+        self.assert_task_loop()
         plan = manifest.parent
         for key, value in (("FEATURE_BRANCH", "mission-feature"), ("DESIGN_FILE", str(plan / "design.md")),
                            ("DECISIONS_LOG", str(plan / "decisions.md")), ("TASKS", "01 02"),
@@ -494,7 +505,7 @@ class SetUp(DesignBase):
     def test_a_fixed_baseline_skip_is_read_again(self):
         manifest = self.commit_plan(VERIFY_1="false")
         self.approve(manifest, self.fixed(manifest, "FLIGHT_MANIFEST_FIXED", BASELINE_SKIP="VERIFY_1"))
-        self.assertEqual(self.items()[-1], self.UNROUTED, self.output)
+        self.assert_task_loop()
         self.assertEqual((self.st("BASELINE_SKIP"), self.st("BASELINE_OK"), self.st("BASELINE_FAILS")),
                          ("VERIFY_1", "yes", "1"))
         self.assertEqual(len(self.says()), 2)
@@ -507,7 +518,7 @@ class SetUp(DesignBase):
     def test_bad_meta_sends_fix_meta_and_rereads_the_ground_crew_pair(self):
         manifest = self.commit_plan(GROUND_CREW_PAIR="antigravity:nosuch@high")
         self.approve(manifest, self.fixed(manifest, "META_FIXED", GROUND_CREW_PAIR=GROUND))
-        self.assertEqual(self.items()[-1], self.UNROUTED, self.output)
+        self.assert_task_loop()
         self.assertEqual(self.jobs(), ["fix-meta"])
         fix = self.calls()[1]
         self.assertEqual(fix["model"], "big-high")  # STEP3_PROBED is not set yet: the Flight Director's own pair
@@ -531,7 +542,7 @@ class SetUp(DesignBase):
         manifest = self.commit_plan()
         self.clear_styles(GROUND)
         self.approve(manifest, "fail", "fail", {"do": "response", "text": "RESULT: META_FIXED\n"}, "ok")
-        self.assertEqual(self.items()[-1], self.UNROUTED, self.output)
+        self.assert_task_loop()
         self.assertEqual(self.jobs(), ["fix-meta"])
         problems = next(p for p in sorted(self.run_dir.glob("validate-*.txt"))
                         if "GROUND_CREW_PAIR failed its test launch" in p.read_text(encoding="utf-8"))
@@ -543,14 +554,14 @@ class SetUp(DesignBase):
         manifest = self.commit_plan(VERIFY_1="false")
         self.set_state(PHASE="execution", STEP="3 setup", FLIGHT_MANIFEST=str(manifest), BASELINE_OK="yes")
         self.drive()
-        self.assertEqual(self.items()[-1], self.UNROUTED, self.output)
+        self.assert_task_loop()
         self.assertEqual(list((self.run_dir / "gates").glob("baseline-*.log")), [])
         self.assertEqual((self.st("FEATURE_BRANCH"), self.st("STEP3_PROBED")), ("mission-feature", "yes"))
         self.assertTrue(Path(self.st("IMPL_WORKTREE")).is_dir())
         # A restart after the worktree was made reuses it.
         self.set_state(STEP="3 setup")
         self.drive()
-        self.assertEqual(self.items()[-1], self.UNROUTED, self.output)
+        self.assert_task_loop(times=2)
 
     def test_a_failed_init_impl_is_an_error(self):
         sh("git", "-C", str(self.main), "branch", "mission-feature", self.base)  # a branch the user already has

@@ -32,6 +32,8 @@ import probe as probe_loop  # noqa: E402
 import run_design  # noqa: E402
 import runbox  # noqa: E402
 import run_director  # noqa: E402
+import run_finish  # noqa: E402
+import run_task  # noqa: E402
 from common import result_words, rest_path  # noqa: E402
 
 # (source, first word of a status line) -> handler(driver, line). Sources: director, probe, design, task, finish.
@@ -167,8 +169,9 @@ def _resumed(driver_, saved, words):
     send_job(driver_, r.need("LAST_JOB"), r.get("LAST_JOB_INPUT") or "none")
 
 
+ANY = object()  # a row for every word: the loop that asked for the job judges the line itself
 # The rows of director_result: (word after RESULT:, where the run must be, action(driver, saved, words)). The first
-# row whose word and place match acts; Task 10 adds the rows of the task loop, the final checks and landing.
+# row whose word and place match acts.
 RESULT_ROWS = [
     ("NOTED", lambda r: r.get("LAST_JOB") == "user-message", _noted),
     ("RESUMED", _design, _resumed),
@@ -182,6 +185,9 @@ RESULT_ROWS = [
     ("META_FIXED", lambda r: r.get("STEP") == "3 setup",
      lambda driver_, saved, words: _meta_fixed(driver_, saved, words)),
     ("STOP", lambda r: r.get("STEP") == "3 setup", lambda driver_, saved, words: _stop_asked(driver_, saved, words)),
+    ("ANSWER", _step_starts("run_task"),
+     lambda driver_, saved, words: task_advance(driver_, answer_path=rest_path(words, 2))),
+    (ANY, _step_starts("run_task"), lambda driver_, saved, words: task_advance(driver_, director_result=saved)),
 ]
 
 
@@ -192,7 +198,7 @@ def director_result(driver_, saved):
     word = words[1] if len(words) > 1 and words[0] == "RESULT:" else ""
     r = driver_.state()
     for row_word, where, action in RESULT_ROWS:
-        if row_word == word and where(r):
+        if word and row_word in (word, ANY) and where(r):
             action(driver_, saved, words)
             return
     r.log(f"Flight Director result not taken here (STEP={r.get('STEP', '')}): {' '.join(words)[:200]}")
@@ -555,12 +561,152 @@ def station_setup(driver_):
     setup(driver_, 2)
 
 
+# -- the task loop and the final checks (references/capcom/step-4-tasks.md, and step-5-finish.md items 1 to 3)
+
+def _loop_call(driver_, source, advance, again):
+    """One call of the task loop or the final checks, advance(events, moved), and the routing of its status. Each task
+    the call merged is said and logged before the status is routed, also when the call ends without one because the
+    driver stops before a worker starts."""
+    moved = driver_.state().get("DOCS_MOVED") == "yes"
+    printed = []
+
+    def body(events):
+        nonlocal printed
+        printed = events
+        return advance(events, moved)
+
+    try:
+        code, line, _ = common.call(body)
+    finally:
+        _say_merged(driver_, printed)
+    if moved:
+        driver_.state().set(DOCS_MOVED=None)  # after the call, as design_advance does
+    route(driver_, source, code, line, again=again)
+
+
+def _say_merged(driver_, events):
+    """Each MERGED <id> <head> a loop call printed: said to the user, and a line of the mission log."""
+    for event in events:
+        words = event.split()
+        if words[:1] == ["MERGED"] and len(words) == 3:
+            text = f"Merged task {words[1]} at {words[2]}."
+            driver_.say(text)
+            driver_.state().log(text)
+
+
+def task_advance(driver_, director_result=None, reply_word=None, answer_path=None):
+    """One run_task.py call (Loop.advance) and the routing of its status."""
+    def advance(events, moved):
+        loop = run_task.Loop(driver_.state_path)
+        loop.events = events
+        return loop.advance(director_result, reply_word, answer_path, moved)
+
+    # A call made again after ERROR NOT_PROBED takes none of these: a loop comes to a worker only after it has used
+    # what it was given, and it resumes from its phase.
+    _loop_call(driver_, "task", advance, again=lambda: task_advance(driver_))
+
+
+def finish_advance(driver_, director_result=None, reply_word=None, answer_path=None):
+    """One run_finish.py call (Finish.advance) and the routing of its status."""
+    def advance(events, moved):
+        return run_finish.Finish(driver_.state_path).advance(director_result, reply_word, answer_path, moved)
+
+    _loop_call(driver_, "finish", advance, again=lambda: finish_advance(driver_))
+
+
+def _queue_empty(driver_, line):
+    finish_advance(driver_)  # after the plan's tasks, and again after a final-fix task's (PHASE finish)
+
+
+def _escalate(driver_, line):
+    send_job(driver_, "escalate", _after(line, "ESCALATE"))
+
+
+def _fix_meta(driver_, line):
+    send_job(driver_, "fix-meta", _after(line, "FIX_META"))
+
+
+def _loop_consult(driver_, line):
+    send_job(driver_, "consult", _after(line, "CONSULT"))
+
+
+def _yielded(driver_, line):
+    pass  # back to where the run is, whose rule 9 sends the message
+
+
+def _prompt_parts(line):
+    """(file, words) of a loop's PROMPT <file> <word>... line. The loops print the file unquoted, so a path with a
+    space is told apart from the words by the file that is there."""
+    rest = _after(line, "PROMPT")
+    for end in range(len(rest) - 1, 0, -1):
+        if rest[end] == " " and Path(rest[:end]).is_file():
+            return rest[:end], rest[end:].split()
+    path, _, words = rest.partition(" ")
+    return path, words.split()
+
+
+def _usage_parts(path):
+    """(who, detail) from the first line of a loop's usage-limit prompt (common.usage_prompt), which reads
+    "<who> hit its model's usage limit: <detail>": cut before that phrase, which the driver's own prompt repeats."""
+    try:
+        first = Path(path).read_text(encoding="utf-8", errors="replace").splitlines()[0]
+    except (OSError, IndexError):
+        return "A worker", ""
+    who, _, detail = first.partition(" hit its model's usage limit")
+    return who, detail.removeprefix(": ")
+
+
+def _loop_prompt(source):
+    """The route of a loop's PROMPT. Its usage-limit prompt is asked as the driver's own, whose replies go to the
+    loop's, which stays open in the loop's state; every other prompt is shown as the loop wrote it."""
+    def shown(driver_, line):
+        path, words = _prompt_parts(line)
+        if words == common.USAGE_REPLIES:
+            who, detail = _usage_parts(path)
+            # A run 1.6.0 stopped at this prompt recorded no USAGE_DETAIL: the prompt's own text has it.
+            usage(driver_, who, driver_.state().get("USAGE_DETAIL") or detail, retry=source)
+        driver_.emit("PROMPT", path, *words)
+        raise driver.Stop("needs-user")
+
+    return shown
+
+
+def _paused(driver_, line):
+    raise driver.Stop("paused")
+
+
+def _switch_asked(driver_, line):
+    driver_.emit("SWITCH")
+    raise driver.Stop("needs-user")
+
+
+def _loop_stop(driver_, line):
+    driver_.stop_requested = True  # dispatch nothing more: the report station is next
+
+
+def station_task_loop(driver_):
+    """STEP run_task ...: the task loop, which carries on from its phase."""
+    task_advance(driver_)
+
+
 # -- usage limits
 
 def usage(driver_, who, detail, retry):
     """A usage limit stopped a call: ask the user, and record which call a retry repeats."""
     driver_.state().set(USAGE_RETRY_CALL=retry)
     driver_.ask("usage", common.usage_prompt(who, detail), common.USAGE_REPLIES)
+
+
+def _usage_answered(driver_, word):
+    """The reply to the driver's usage-limit prompt."""
+    retry = str(driver_.state().get("USAGE_RETRY_CALL") or "")
+    if word == "retry":
+        repeat_call(driver_, retry)
+    elif retry in ("task", "finish"):
+        # The loop's own prompt is still open: switch, pause and stop are its replies too, and it acts on them.
+        (task_advance if retry == "task" else finish_advance)(driver_, reply_word=word)
+    else:
+        driver_._unrouted(f"prompt usage {word}")
 
 
 def repeat_call(driver_, retry):
@@ -589,12 +735,23 @@ ROUTES.update({
     ("design", "CONSULT"): _design_consult,
     ("design", "USAGE_LIMIT"): _design_usage,
     ("design", "ERROR"): _error,
+    ("task", "QUEUE_EMPTY"): _queue_empty,
+    ("task", "ESCALATE"): _escalate,
+    ("task", "FIX_META"): _fix_meta,
+    ("task", "CONSULT"): _loop_consult,
+    ("task", "YIELD"): _yielded,
+    ("task", "PROMPT"): _loop_prompt("task"),
+    ("task", "PAUSED"): _paused,
+    ("task", "SWITCH"): _switch_asked,
+    ("task", "STOP"): _loop_stop,
+    ("task", "ERROR"): _error,
 })
 RETRY_CALLS.update({"director": _repeat_director, "probe": _repeat_probe,
-                    "design": lambda driver_, rest: design_advance(driver_)})
+                    "design": lambda driver_, rest: design_advance(driver_),
+                    "task": lambda driver_, rest: task_advance(driver_, reply_word="retry")})
 driver.STATIONS.update({"1": station_intake, "2": station_design, "run_design": station_design_loop,
-                        "3": station_setup})
-driver.PROMPTS.update({"director-failed": _failed_twice_answered})
+                        "3": station_setup, "run_task": station_task_loop})
+driver.PROMPTS.update({"director-failed": _failed_twice_answered, "usage": _usage_answered})
 driver.RULES.update({"test-launch": rule_test_launch, "saved-result": rule_saved_result, "fallback": rule_fallback})
 
 
@@ -604,4 +761,14 @@ def _deliver_relay(driver_, question, answer):
     director(driver_, "reply", file=(answer.get("args") or [""])[0])
 
 
-driver.DELIVERIES[("RELAY", "reply-file")] = _deliver_relay
+def _deliver_prompt(driver_, question, answer):
+    """The user replied to a prompt a loop asked (the driver's own prompts go to PROMPTS): the word goes back to the
+    loop STEP names."""
+    step = str(driver_.state().get("STEP") or "")
+    loop = step.partition(" ")[0]
+    if loop not in ("run_task", "run_finish"):
+        driver_._unrouted(f"answer PROMPT at STEP={step}")
+    (task_advance if loop == "run_task" else finish_advance)(driver_, reply_word=(answer.get("args") or [""])[0])
+
+
+driver.DELIVERIES.update({("RELAY", "reply-file"): _deliver_relay, ("PROMPT", "reply-word"): _deliver_prompt})
