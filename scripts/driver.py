@@ -130,6 +130,11 @@ def _number(value):
     return int(value) if str(value or "").isdigit() else 0
 
 
+def inbox_pos(state):
+    """INBOX_POS: the number of the last request a driver has read."""
+    return _number(state.get("INBOX_POS"))
+
+
 def _requested(key, doc):
     """A request kept in the state until it is acted on, as a bool attribute of the driver."""
     def get(self):
@@ -285,7 +290,7 @@ class Driver:
     def read_inbox(self):
         """Apply every request written since the last read, in order."""
         try:
-            items = runbox.inbox_after(self.run_dir, _number(self.state().get("INBOX_POS")))
+            items = runbox.inbox_after(self.run_dir, inbox_pos(self.state()))
         except runbox.BadRecord as bad:
             raise Stop(*self._failed(_bad_record(bad))) from None
         for item in items:
@@ -375,7 +380,7 @@ class Driver:
         answer = self.answers.get(question["n"])
         if answer is None:
             answer = runbox.answer_for(self.run_dir, question["n"])
-            if answer is not None and answer["n"] > _number(self.state().get("INBOX_POS")):
+            if answer is not None and answer["n"] > inbox_pos(self.state()):
                 return None
         return answer
 

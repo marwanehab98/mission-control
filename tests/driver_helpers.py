@@ -126,10 +126,10 @@ class DriverBase(helpers.Base):
         self.assertEqual(proc.stdout.readline(), "held\n")
         return proc
 
-    def hold_lock(self, seconds=60):
-        """A process holding .driver.lock for this long; killed when the test ends."""
-        proc = subprocess.Popen([sys.executable, "-I", "-c", HOLD_LOCK, str(self.run_dir / ".driver.lock"),
-                                 str(seconds)], stdout=subprocess.PIPE, text=True)
+    def hold_lock(self, seconds=60, name=".driver.lock"):
+        """A process holding this lock file of the run for this long; killed when the test ends."""
+        proc = subprocess.Popen([sys.executable, "-I", "-c", HOLD_LOCK, str(self.run_dir / name), str(seconds)],
+                                stdout=subprocess.PIPE, text=True)
         self.addCleanup(self._end, proc)
         self.assertEqual(proc.stdout.readline(), "held\n")
         return proc
