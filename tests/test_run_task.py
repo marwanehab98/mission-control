@@ -1,8 +1,12 @@
 """Tests for scripts/run_task.py against fake_agy.py. Run: bash tests/run_all.sh"""
+import contextlib
+import io
 import json
 import os
+import signal
 import subprocess
 import sys
+import time
 import unittest
 import unittest.mock
 from pathlib import Path
@@ -642,6 +646,258 @@ class TreeAndWorkers(Base):
         self.assertNotIn("stray_esc_impl.txt", changed)
 
 
+class InterruptedRounds(Base):
+    """A call that finds a Crew round open (a worker of it was running, or about to run, when the last call ended)."""
+
+    PAIR = "antigravity:g@high"
+
+    def interrupted(self, phase="impl", dirty="half.txt", started=True, **state):
+        """Leave task 01 as a call killed during a Crew round leaves it; returns the round's spec."""
+        name = "01-fix-1.txt" if phase == "fixing" else "01-implement.txt"
+        spec = self.run_dir / "specs" / name
+        spec.write_text("The round's instructions.\n", encoding="utf-8")
+        (self.run_dir / "specs" / "01-implement.txt").touch()
+        s = {**self.st(), "CURRENT_TASK": "01", "LOOP_01": phase, "PAIR_01": self.PAIR, "BASE_SHA_01": self.base,
+             "LAST_IMPL_SPEC_01": str(spec), "IMPLEMENT_SPEC_01": str(self.run_dir / "specs" / "01-implement.txt"),
+             "WORKER_CONV": "conv_live", "WORKER_TAG": spec.stem, **state}
+        self.state.write_text(json.dumps({k: v for k, v in s.items() if v is not None}), encoding="utf-8")
+        if started:
+            self.log_line(f"[progress] 01 {'fix' if phase == 'fixing' else 'impl'} dispatched {self.PAIR}")
+            self.log_line(f"[worker] start {spec.stem} (antigravity pid=1) log=/x")
+        if dirty:
+            (self.impl / dirty).write_text("partial\n", encoding="utf-8")
+        return spec
+
+    def log_line(self, line):
+        with (self.run_dir / "progress.log").open("a", encoding="utf-8") as f:
+            f.write(f"10:00:00 {line}\n")
+
+    def killed_call(self, conv):
+        """One advance, killed with SIGKILL while its worker is at work; the worker, which the stream showed in
+        conversation conv, dies with it."""
+        self.behave({"do": "script", "session_id": conv,
+                     "steps": [{"event": {"event": "init", "conversation_id": conv, "init": {}}}, {"sleep": 60}]})
+        proc = subprocess.Popen([sys.executable, "-I", str(self.SCRIPT), "--state", str(self.state), "advance"],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                env={**os.environ, "FAKE_AGY_WORLD": str(self.world)})
+        try:
+            deadline = time.monotonic() + 20
+            while self.st("WORKER_CONV") != conv:
+                self.assertIsNone(proc.poll(), "the call ended before it could be killed")
+                self.assertLess(time.monotonic(), deadline, "the worker never named its conversation")
+                time.sleep(0.05)
+        finally:
+            proc.kill()
+            proc.wait(timeout=10)
+            worker = self.st("WORKER_PID")
+            if worker:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(int(worker), signal.SIGKILL)
+
+    def interrupted_message(self, why, spec):
+        return (f"You were interrupted ({why}). The worktree is as you left it: run git status and git diff before "
+                "you change anything, keep what is right, and carry on. "
+                + common.RESUME_TASK_SPEC.format(spec=spec.resolve()))
+
+    def merged_files(self):
+        return sh("git", "-C", str(self.impl), "log", "--name-only", "--format=", f"{self.base}..HEAD").split()
+
+    def assert_new_worker_with_a_note(self, call, spec, why, n=1):
+        """call is a new worker whose spec is the round's, the frame and the note in specs/01-handoff-<n>.md."""
+        note = (self.run_dir / "specs" / f"01-handoff-{n}.md").read_text(encoding="utf-8")
+        self.assertIn(f"The previous worker on this round stopped because {why}.", note)
+        frame = (SKILL / "references" / "templates" / "handoff.txt").read_text(encoding="utf-8")
+        combined = self.run_dir / "specs" / "handoff" / spec.name
+        self.assertEqual(call["conversation"], "")
+        self.assertEqual(call["prompt"], combined.read_text(encoding="utf-8"))
+        self.assertEqual(call["prompt"].rstrip("\n"),
+                         (spec.read_text(encoding="utf-8")
+                          + frame.replace("{{FILE:HANDOFF}}", note.rstrip("\n"))).rstrip("\n"))
+
+    def test_interrupted_impl_keeps_uncommitted_work_and_resumes_the_conversation(self):
+        spec = self.interrupted()
+        self.behave("commit-all", "pass", "pass")  # commit-all commits only what is there when it runs
+        self.expect(0, "QUEUE_EMPTY")
+        first = self.calls()[0]
+        self.assertEqual((first["conversation"], first["prompt"]),
+                         ("conv_live", self.interrupted_message("the run stopped unexpectedly", spec)))
+        self.assertIn("half.txt", self.merged_files())
+        progress = (self.run_dir / "progress.log").read_text(encoding="utf-8")
+        self.assertIn(f"[progress] 01 impl reused {self.PAIR}\n", progress)
+        self.assertIn("[worker] start 01-implement-resume (", progress)
+        self.assertEqual(self.st("RESUMED_ROUND_01"), "01-implement")
+        self.assertEqual(list((self.run_dir / "specs").glob("01-handoff-*")), [])
+
+    def test_a_recorded_conversation_comes_before_the_one_the_worker_named(self):
+        # A fix round resumes the implement round's conversation: no worker of its own tag need have started.
+        spec = self.interrupted("fixing", IMPL_CONVERSATION_ID_01="conv_impl", WORKER_CONV=None, WORKER_TAG=None,
+                                TOTAL_FIX_ROUNDS_01="1", STAGE_FIX_ROUNDS_01_S1="1")
+        self.behave("commit-all", "pass", "pass")
+        self.expect(0, "QUEUE_EMPTY")
+        self.assertEqual((self.calls()[0]["conversation"], self.calls()[0]["prompt"]),
+                         ("conv_impl", self.interrupted_message("the run stopped unexpectedly", spec)))
+        self.assertEqual(self.st("TOTAL_FIX_ROUNDS_01"), "1")
+        self.assertIn("half.txt", self.merged_files())
+
+    def test_another_workers_conversation_is_not_resumed(self):
+        spec = self.interrupted(WORKER_TAG="director-start-1")
+        self.behave("commit-all", "pass", "pass")
+        self.expect(0, "QUEUE_EMPTY")
+        self.assert_new_worker_with_a_note(self.calls()[0], spec, "the run stopped unexpectedly")
+
+    def test_the_message_says_why_the_worker_was_interrupted(self):
+        unexpectedly = "the run stopped unexpectedly"
+        rows = (("a usage limit", {"USAGE_STEP": "01-implement"}, '{"reason": "paused"}', "a usage limit"),
+                ("a limit of a resumed worker", {"USAGE_STEP": "01-implement-resume"}, None, "a usage limit"),
+                ("another round's limit", {"USAGE_STEP": "01-s1-1"}, None, unexpectedly),
+                ("paused", {}, '{"reason": "paused"}', "the run was paused"),
+                ("another reason", {}, '{"reason": "error"}', unexpectedly),
+                ("a half-written record", {}, '{"reason": "paus', unexpectedly),
+                ("no record", {}, None, unexpectedly))
+        for name, state, record, why in rows:
+            with self.subTest(name):
+                self.doCleanups()
+                self.setUp()
+                spec = self.interrupted(**state)
+                if record:
+                    (self.run_dir / "driver.json").write_text(record, encoding="utf-8")
+                self.behave("commit-all", "pass", "pass")
+                self.expect(0, "QUEUE_EMPTY")
+                self.assertEqual(self.calls()[0]["prompt"], self.interrupted_message(why, spec))
+
+    def test_a_round_is_resumed_only_once(self):
+        self.killed_call("conv_first")
+        spec = self.run_dir / "specs" / "01-implement.txt"
+        (self.impl / "half.txt").write_text("partial\n", encoding="utf-8")
+        self.killed_call("conv_resumed")
+        self.assertEqual(self.calls()[1]["conversation"], "conv_first")
+        self.killed_call("conv_new")
+        self.assert_new_worker_with_a_note(self.calls()[2], spec, "the run stopped unexpectedly")
+        # A second interruption is handed over from the round's original spec: never a second frame.
+        self.behave("commit-all", "pass", "pass")
+        self.expect(0, "QUEUE_EMPTY")
+        self.assert_new_worker_with_a_note(self.calls()[3], spec, "the run stopped unexpectedly", n=2)
+        self.assertEqual(self.calls()[3]["prompt"].count("A previous worker on this task was interrupted."), 1)
+        self.assertIn("half.txt", self.merged_files())
+
+    def test_changed_pair_gets_a_new_worker_with_a_note(self):
+        for name, last in (("dispatched", None),
+                           ("after a failed resume",
+                            f"[progress] 01 impl resume failed; a fresh worker is dispatched {self.PAIR}")):
+            with self.subTest(name):
+                self.doCleanups()
+                self.setUp()
+                spec = self.interrupted(PAIR_01="antigravity:g@xhigh", IMPL_CONVERSATION_ID_01="conv_old")
+                if last:
+                    self.log_line(last)
+                self.behave("commit-all", "pass", "pass")
+                self.expect(0, "QUEUE_EMPTY")
+                self.assertEqual(self.calls()[0]["model"], "g-xhigh")
+                self.assert_new_worker_with_a_note(self.calls()[0], spec, "the run's picks were switched")
+                self.assertIn("half.txt", self.merged_files())
+                self.assertIn("[progress] 01 impl dispatched antigravity:g@xhigh\n",
+                              (self.run_dir / "progress.log").read_text(encoding="utf-8"))
+
+    def in_process(self, hook=None):
+        """One advance in this process, so that a hook can watch or stop its workers: the Done it ends with."""
+        with unittest.mock.patch.dict(os.environ, {"FAKE_AGY_WORLD": str(self.world)}), \
+                unittest.mock.patch.object(common, "launch_hook", hook), \
+                contextlib.redirect_stderr(io.StringIO()):
+            run_task.Loop(self.state).advance()
+
+    def test_a_new_worker_held_back_leaves_no_old_conversation_to_resume(self):
+        # The old pair's conversation must be gone before the new pair's line is logged: a driver that holds the new
+        # worker back (nobody listening) would otherwise leave it to be resumed on the new pair.
+        self.interrupted(PAIR_01="antigravity:g@xhigh", IMPL_CONVERSATION_ID_01="conv_old")
+
+        def hold(label):
+            raise common.Halt("unattended")
+
+        with self.assertRaises(common.Halt):
+            self.in_process(hold)
+        self.assertEqual([self.st(k) for k in ("IMPL_CONVERSATION_ID_01", "WORKER_CONV", "WORKER_TAG")], [None] * 3)
+        self.behave("commit-all", "pass", "pass")
+        self.expect(0, "QUEUE_EMPTY")
+        self.assertEqual(self.calls()[0]["conversation"], "")
+
+    def test_a_resume_held_back_before_its_worker_started_is_still_to_be_tried(self):
+        def hold(label):
+            raise common.Halt("unattended")
+
+        for name, patch in (("held back", {"launch_hook": hold}), ("not probed", {"strict_launch": True})):
+            with self.subTest(name):
+                self.doCleanups()
+                self.setUp()
+                self.interrupted()
+                with self.assertRaises((common.Halt, common.Done)), \
+                        unittest.mock.patch.object(common, "strict_launch", patch.get("strict_launch", False)):
+                    self.in_process(patch.get("launch_hook"))
+                self.assertEqual((self.calls(), self.st("RESUMED_ROUND_01")), ([], None))
+                self.behave("commit-all", "pass", "pass")
+                self.expect(0, "QUEUE_EMPTY")
+                self.assertEqual(self.calls()[0]["conversation"], "conv_live")
+
+    def expire(self, conv):
+        w = json.loads(self.world.read_text())
+        w["expired_conversations"] = [conv]
+        self.world.write_text(json.dumps(w))
+
+    def test_resume_failure_falls_back_to_a_new_worker_with_a_note(self):
+        spec = self.interrupted("fixing")
+        self.expire("conv_live")
+        self.behave("commit-all", "pass", "pass")
+        self.expect(0, "QUEUE_EMPTY")
+        failed, fresh = self.calls()[:2]
+        self.assertEqual(failed["conversation"], "conv_live")
+        self.assert_new_worker_with_a_note(fresh, spec, "the run stopped unexpectedly")
+        self.assertIn("half.txt", self.merged_files())  # kept for a fix round too
+        self.assertIn(f"[progress] 01 fix resume failed; a fresh worker is dispatched {self.PAIR}\n",
+                      (self.run_dir / "progress.log").read_text(encoding="utf-8"))
+
+    def test_the_worker_that_replaces_a_failed_resume_is_the_same_step(self):
+        # The hook runs once for the step: a driver finishing the step a usage limit interrupted must not stop
+        # between the failed resume and the worker that replaces it.
+        self.interrupted()
+        self.expire("conv_live")
+        self.behave("usage")
+        labels = []
+        with self.assertRaises(common.Done):
+            self.in_process(labels.append)
+        self.assertEqual((labels, len(self.calls())), (["01-implement-resume"], 2))
+
+    def test_a_run_folder_with_a_space(self):
+        spaced = self.tmp / "a run"
+        self.run_dir.rename(spaced)
+        self.run_dir, self.state = spaced, spaced / "state.json"
+        self.state.write_text(json.dumps({**self.st(), "RUN_DIR": str(spaced)}), encoding="utf-8")
+        spec = self.interrupted()
+        self.expire("conv_live")
+        self.behave("commit-all", "pass", "pass")
+        self.expect(0, "QUEUE_EMPTY")
+        self.assertIn(str(spec.resolve()), self.calls()[0]["prompt"])
+        self.assert_new_worker_with_a_note(self.calls()[1], spec, "the run stopped unexpectedly")
+
+    def test_no_note_when_nothing_was_started(self):
+        spec = self.interrupted(dirty=None, started=False, WORKER_CONV=None, WORKER_TAG=None)
+        self.behave("commit", "pass", "pass")
+        self.expect(0, "QUEUE_EMPTY")
+        self.assertEqual((self.calls()[0]["conversation"], self.calls()[0]["prompt"]),
+                         ("", spec.read_text(encoding="utf-8")))
+        self.assertEqual(self.st("LAST_IMPL_SPEC_01"), str(spec))
+        self.assertEqual(list((self.run_dir / "specs").glob("01-handoff-*")), [])
+
+    def test_a_missing_worktree_is_still_refused(self):
+        self.interrupted(IMPL_WORKTREE=str(self.tmp / "gone"), dirty=None)
+        self.expect(2, "ERROR")
+        self.assertEqual(self.calls(), [])
+
+    def test_a_task_started_again_is_a_new_round(self):
+        self.state.write_text(json.dumps({**self.st(), "RESUMED_ROUND_01": "01-implement"}), encoding="utf-8")
+        self.behave("usage")
+        self.expect(30, "PROMPT")
+        self.assertIsNone(self.st("RESUMED_ROUND_01"))
+
+
 class Prompts(Base):
     def test_usage_limit_prompts_then_retry_restarts(self):
         self.behave("usage")
@@ -787,28 +1043,6 @@ class Prompts(Base):
         self.expect(0, "QUEUE_EMPTY")
         self.assertEqual(self.st("VOIDS_01_S1"), "0")
 
-    def test_resume_interrupted_fixing_does_not_double_count_rounds(self):
-        s = self.st()
-        spec = self.run_dir / "specs" / "01-fix-manual.txt"
-        spec.write_text("Fix task 01.\n")
-        s.update({
-            "CURRENT_TASK": "01",
-            "LOOP_01": "fixing",
-            "PAIR_01": "antigravity:g@high",
-            "BASE_SHA_01": self.base,
-            "LAST_IMPL_SPEC_01": str(spec),
-            "IMPLEMENT_SPEC_01": str(self.run_dir / "specs" / "01-implement.txt"),
-            "TOTAL_FIX_ROUNDS_01": "1",
-            "STAGE_FIX_ROUNDS_01_S1": "1",
-        })
-        (self.run_dir / "specs" / "01-implement.txt").write_text("Impl 01.\n")
-        self.state.write_text(json.dumps(s))
-        (self.impl / "half_written.txt").write_text("partial\n")
-        self.behave("commit", "pass", "pass")
-        self.expect(0, "QUEUE_EMPTY")
-        self.assertEqual(self.st("TOTAL_FIX_ROUNDS_01"), "1")
-        self.assertFalse((self.impl / "half_written.txt").exists())
-
     def test_resume_interrupted_reviewing_cleans_and_retries(self):
         s = self.st()
         s.update({
@@ -824,26 +1058,6 @@ class Prompts(Base):
         self.expect(0, "QUEUE_EMPTY")
         self.assertFalse((self.impl / "stray_mid_review.txt").exists())
         self.assertEqual(self.st("VOIDS_01_S1"), "0")
-
-    def test_resume_interrupted_impl_cleans_and_restarts(self):
-        s = self.st()
-        spec = self.run_dir / "specs" / "01-implement.txt"
-        spec.write_text("Impl task 01.\n")
-        s.update({
-            "CURRENT_TASK": "01",
-            "LOOP_01": "impl",
-            "PAIR_01": "antigravity:g@high",
-            "BASE_SHA_01": self.base,
-            "LAST_IMPL_SPEC_01": str(spec),
-            "IMPLEMENT_SPEC_01": str(spec),
-            "IMPL_CONVERSATION_ID_01": "stale_impl_conv",
-        })
-        self.state.write_text(json.dumps(s))
-        (self.impl / "half_impl.txt").write_text("partial\n")
-        self.behave("commit", "pass", "pass")
-        self.expect(0, "QUEUE_EMPTY")
-        self.assertFalse((self.impl / "half_impl.txt").exists())
-        self.assertEqual(self.calls()[0]["conversation"], "")
 
     def test_resume_interrupted_committing_preserves_dirty_files_and_reuses(self):
         s = self.st()

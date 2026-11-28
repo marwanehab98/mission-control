@@ -72,6 +72,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # -I drops the script dir from sys.path
 import common  # noqa: E402  (yield_hook is read where it is used: a driver sets it after this import)
+import runbox  # noqa: E402
+import watch  # noqa: E402  (its patterns read the Crew's lines in progress.log)
 from common import (QUEUE_EMPTY, ESCALATE, FIX_META, CONSULT, PROMPT, STOP, ERROR, USAGE_REPLIES, YIELD,  # noqa: E402
                     WorkerRunner, Done, Run, paused, prompt_replies, switch_requested,
                     answer_worker, build, drive, first_words, git, next_free, pick_verdict, read_answer, read_meta,
@@ -211,6 +213,32 @@ def handoff_note(run, t, why, tag):
     return text[:HANDOFF_CHARS]
 
 
+def last_crew_pair(run, t):
+    """The pair task t's last Crew worker was started on, by its last line in progress.log that names one; None when
+    there is no such line."""
+    pair = None
+    for line in progress_lines(run):
+        event = line.partition(" [progress] ")[2]
+        m = watch._STARTED.match(event) or watch._RESUME_FAILED.match(event)
+        if m and m[1] == t:
+            pair = m[m.lastindex]
+    return pair
+
+
+def interrupted_why(run, tag, switched):
+    """Why the last worker of the round `tag` stopped; switched: the task's pair is no longer the one it ran on."""
+    if run.get("USAGE_STEP") in round_tags(tag):
+        return "a usage limit"
+    if switched:
+        return "the run's picks were switched"
+    record = runbox.read_driver(run.run_dir) or {}
+    return "the run was paused" if record.get("reason") == "paused" else "the run stopped unexpectedly"
+
+
+RESUME_INTERRUPTED = ("You were interrupted ({why}). The worktree is as you left it: run git status and git diff before "
+                      "you change anything, keep what is right, and carry on. ")
+
+
 def git_lines(wt, *args):
     """A git command's output lines as they are (common.git strips the whole output, and with it the first line's
     leading space, which `status --short` means something by)."""
@@ -282,7 +310,9 @@ class Loop:
                 raise Done(ERROR, f"ERROR RESET [{repo}] {out2}")
 
     # -- crew
-    def start_impl(self, t, spec, kind, title, reuse):
+    def start_impl(self, t, spec, kind, title, reuse, after_failed_resume=False):
+        """after_failed_resume: the new worker replaces one resume_interrupted could not resume, so it is the same
+        step (WorkerRunner.run), and its line says so."""
         pair = self.r.need(f"PAIR_{t}")
         wt = self.task_impl(t)
         self.r.set(**{f"LAST_IMPL_SPEC_{t}": spec, f"LAST_IMPL_KIND_{t}": kind})
@@ -300,12 +330,72 @@ class Loop:
                     self._discard_or_error(self.r.need(f"WORKER_HEAD_{t}"), t)
                 self.r.log(f"{t} {kind} resume failed; a fresh worker is dispatched {pair}")
         if result is None:
-            if not conv:
+            if after_failed_resume:
+                self.r.log(f"{t} {kind} resume failed; a fresh worker is dispatched {pair}")
+            elif not conv:
                 self.r.log(f"{t} {kind} dispatched {pair}")
-            result = self.runner.run(spec, pair=pair, worktree=wt, after_failed_resume=bool(conv))
+            result = self.runner.run(spec, pair=pair, worktree=wt,
+                                     after_failed_resume=after_failed_resume or bool(conv))
+        self.after_worker(t, kind, result)
+
+    def after_worker(self, t, kind, result):
         if result[3]:
             self.r.set(**{f"IMPL_CONVERSATION_ID_{t}": result[3]})
         self.after_impl(t, kind, result)
+
+    def resume_interrupted(self, t, kind):
+        """A worker of task t's implement or fix round was running, or about to run, when it was interrupted. The
+        worktree is kept as it is. The round's conversation is resumed, once, while the task's pair is unchanged;
+        otherwise, or when that fails, a new worker takes over, with a hand-over note when there is something to hand
+        over."""
+        r = self.r
+        wt = self.task_impl(t)
+        if git(wt, "rev-parse", "HEAD") is None:
+            raise Done(ERROR, f"ERROR IMPL_WORKTREE_NOT_READY no HEAD in {wt}")
+        self.set_phase(t, "fixing" if kind == "fix" else "impl")
+        pair = r.need(f"PAIR_{t}")
+        spec = Path(r.need(f"LAST_IMPL_SPEC_{t}"))
+        tag = spec.stem
+        switched = last_crew_pair(r, t) not in (None, pair)
+        why = interrupted_why(r, tag, switched)
+        conv = r.get(f"IMPL_CONVERSATION_ID_{t}") or (
+            r.get("WORKER_CONV") if r.get("WORKER_TAG") in round_tags(tag) else None)
+        resume_failed = False
+        if conv and not switched and r.get(f"RESUMED_ROUND_{t}") != tag:
+            # The conversation is kept too: WORKER_CONV goes when the resumed worker starts.
+            r.set(**{f"RESUMED_ROUND_{t}": tag, f"IMPL_CONVERSATION_ID_{t}": conv})
+            r.log(f"{t} {kind} reused {pair}")
+            message = RESUME_INTERRUPTED.format(why=why) + common.RESUME_TASK_SPEC.format(spec=spec.resolve())
+            try:
+                result = self.runner.try_resume(message, pair, wt, conv, label=round_tags(tag)[1])
+            except (common.Halt, Done):
+                # Raised before the worker started (the launch hook, a pair not probed): nothing was tried.
+                r.set(**{f"RESUMED_ROUND_{t}": None})
+                raise
+            if result is not None:
+                return self.after_worker(t, kind, result)
+            resume_failed = True
+        note = handoff_note(r, t, why, tag)
+        if note is not None:
+            spec = self.handoff_spec(t, spec, note)
+        # Before the new worker's line names the pair: no conversation of an earlier worker may be left to be resumed
+        # as this one's, possibly on another pair, when this one is held back or killed before it names its own.
+        r.set(**{f"IMPL_CONVERSATION_ID_{t}": None, "WORKER_CONV": None, "WORKER_TAG": None})
+        self.start_impl(t, spec, kind, self.meta(t)["TITLE"], reuse=False, after_failed_resume=resume_failed)
+
+    def handoff_spec(self, t, spec, note):
+        """The spec a new worker gets for an interrupted round: the round's original spec, then the fixed frame around
+        the note. It keeps the original's file name, so the worker's tag stays the round's."""
+        specs = self.r.run_dir / "specs"
+        original = spec.parent.parent / spec.name if spec.parent.name == "handoff" else spec
+        note_file = next_free(specs, f"{t}-handoff-{{n}}.md")
+        write_atomic(note_file, note)
+        out = specs / "handoff" / original.name
+        out.parent.mkdir(exist_ok=True)
+        frame = build("handoff.txt", out.with_name(".frame"), files={"HANDOFF": note_file})
+        write_atomic(out, original.read_text(encoding="utf-8") + frame.read_text(encoding="utf-8"))
+        frame.unlink()
+        return out
 
     def do_start(self, t):
         r = self.r
@@ -346,7 +436,8 @@ class Loop:
                                  f"GATE_FIX_ROUNDS_{t}": 0, f"TOTAL_FIX_ROUNDS_{t}": 0, f"FAIL_MSG_{t}": None,
                                  f"REJECTS_{t}": 0, f"IMPL_CONVERSATION_ID_{t}": None,
                                  f"NO_VERDICT_{t}_S1": 0, f"NO_VERDICT_{t}_S2": 0,
-                                 f"VOIDS_{t}_S1": 0, f"VOIDS_{t}_S2": 0, **self.fresh_reviews(t)})
+                                 f"VOIDS_{t}_S1": 0, f"VOIDS_{t}_S2": 0, f"RESUMED_ROUND_{t}": None,
+                                 **self.fresh_reviews(t)})
         self.start_impl(t, spec, "impl", meta["TITLE"], reuse=False)
 
     @staticmethod
@@ -1063,14 +1154,7 @@ class Loop:
                     raise Done(YIELD, "YIELD")
                 self.do_start(t)
             elif phase in ("impl", "fixing"):
-                wt = self.task_impl(t)
-                cur_head = git(wt, "rev-parse", "HEAD")
-                rc, out = tool("discard-changes.sh", wt, cur_head)
-                if rc != 0:
-                    raise Done(ERROR, f"ERROR RESET {out}")
-                self.r.set(**{f"IMPL_CONVERSATION_ID_{t}": None})
-                kind = "fix" if phase == "fixing" else "impl"
-                self.start_impl(t, self.r.need(f"LAST_IMPL_SPEC_{t}"), kind, self.meta(t)["TITLE"], reuse=False)
+                self.resume_interrupted(t, "fix" if phase == "fixing" else "impl")
             elif phase == "committing":
                 self.start_impl(t, self.r.need(f"LAST_IMPL_SPEC_{t}"), "commit", f"Commit: {self.meta(t)['TITLE']}",
                                 reuse=True)
