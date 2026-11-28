@@ -166,12 +166,70 @@ def _repeat_director(driver_, rest):
 
 # -- test launches
 
-def probe(driver_, set_name, one=None, if_changed=False):
-    """One probe.py call (probe.run_advance) and the routing of its status. Returns when every pair is probed."""
-    driver_.probe_call = {"set": set_name, "one": one}
+INTAKE_FAILED = "The test launch of {pair} failed, so the run stops here."
+
+
+def probe(driver_, set_name, one=None, if_changed=False, failed=INTAKE_FAILED):
+    """One probe.py call (probe.run_advance) and the routing of its status. Returns once every pair of the set is
+    probed; a failed launch is FATAL with the line failed (its {pair} filled in)."""
+    driver_.probe_call = {"set": set_name, "one": one, "failed": failed}
     code, line, _ = common.call(
         lambda events: probe_loop.run_advance(common.Run(driver_.state_path), set_name, one, False, if_changed))
     route(driver_, "probe", code, line)
+
+
+def fatal_probe(driver_, line, text):
+    """PROBE_FAILED <pair> <file>: a file with <file>'s contents and then text is emitted as FATAL."""
+    words = result_words(line)
+    failure = Path(rest_path(words, 2))
+    try:
+        body = failure.read_text(encoding="utf-8", errors="replace")
+    except OSError as e:
+        body = f"(the failure file {failure} could not be read: {e})\n"
+    out = common.next_free(driver_.run_dir / "results", "fatal-{n}.md")
+    out.write_text(f"{body.rstrip(chr(10))}\n\n{text}\n", encoding="utf-8")
+    driver_.emit("FATAL", str(out))
+    raise driver.Stop("fatal")
+
+
+def _probe_call(driver_):
+    return getattr(driver_, "probe_call", None) or {"set": "", "one": None, "failed": INTAKE_FAILED}
+
+
+def _probe_failed(driver_, line):
+    words = result_words(line)
+    fatal_probe(driver_, line, _probe_call(driver_)["failed"].format(pair=words[1] if len(words) > 1 else "?"))
+
+
+def _probe_usage(driver_, line):
+    call = _probe_call(driver_)
+    pair = result_words(line)[1]
+    retry = f"probe pair {call['one']}" if call["set"] == "pair" else f"probe {call['set']}"
+    usage(driver_, f"The test launch of {pair}", _after(line, pair), retry=retry)
+
+
+def _probe_fix_meta(driver_, line):
+    if _probe_call(driver_)["set"] != "step3":
+        driver_._unrouted(f"probe {line}")
+    _meta_failed(driver_, rest_path(result_words(line), 1))
+
+
+def _meta_failed(driver_, file):
+    """The plan failed its validation (set-up item 6), or a pair it names failed its test launch (item 7)."""
+    driver_._unrouted(f"probe FIX_META {file}")
+
+
+def _repeat_probe(driver_, rest):
+    set_name, _, one = rest.partition(" ")
+    probe(driver_, set_name, one or None)
+
+
+def station_intake(driver_):
+    """STEP 1 probe: test-launch the picks, then start the Flight Director on its first job, kept open."""
+    probe(driver_, "step1")
+    r = driver_.state()
+    r.set(STEP="2 design")
+    send_job(driver_, r.get("FIRST_JOB") or "start", r.get("FIRST_JOB_INPUT") or "none")
 
 
 # -- usage limits
@@ -199,8 +257,14 @@ ROUTES.update({
     ("director", "FAILED"): _director_lost,
     ("director", "USAGE_LIMIT"): _director_usage,
     ("director", "ERROR"): _error,
+    ("probe", "PROBED"): lambda driver_, line: None,
+    ("probe", "PROBE_FAILED"): _probe_failed,
+    ("probe", "USAGE_LIMIT"): _probe_usage,
+    ("probe", "FIX_META"): _probe_fix_meta,
+    ("probe", "ERROR"): _error,
 })
-RETRY_CALLS.update({"director": _repeat_director})
+RETRY_CALLS.update({"director": _repeat_director, "probe": _repeat_probe})
+driver.STATIONS.update({"1": station_intake})
 
 
 def _deliver_relay(driver_, question, answer):

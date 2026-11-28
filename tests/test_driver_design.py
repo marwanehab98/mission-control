@@ -188,5 +188,77 @@ class DirectorCall(DesignBase):
         self.assertIsNone(self.st("LAST_DIRECTOR_OP"))
 
 
+
+class Intake(DesignBase):
+    def setUp(self):
+        super().setUp()
+        self.set_state(STEP="1 probe")
+        self.catch_results()
+
+    def start_spec(self):
+        """The prompt the Flight Director was started with: its start spec."""
+        return self.calls()[-1]["prompt"]
+
+    def test_intake_probes_then_starts_the_first_job(self):
+        self.clear_styles()
+        self.behave("ok", "ok", "ok", {"do": "response", "text": "RESULT: COMMITTED\n", "conv_id": "dir_1"})
+        self.drive()
+        self.assertEqual(self.routed, ["RESULT: COMMITTED"], self.output)
+        # The step1 set: the Flight Director, Range Safety and the Crew (the same pair here), and the Crew at its top.
+        probes = [(c["model"], c["effort"]) for c in self.calls()[:-1]]
+        self.assertEqual(probes, [("big-high", ""), ("g-high", ""), ("g-xhigh", "")])
+        self.assertIn("JOB: start", self.start_spec())
+        self.assertIn("Input: none", self.start_spec())
+        self.assertEqual(self.calls()[-1]["model"], "big-high")
+        self.assertEqual((self.st("STEP"), self.st("DIRECTOR_CONVERSATION_ID")), ("2 design", "dir_1"))
+        self.assertEqual(self.st("LAUNCH_STYLE_antigravity_big_high"), "slug")
+
+    def test_first_job_can_be_prepare_plan(self):
+        self.set_state(FIRST_JOB="prepare-plan", FIRST_JOB_INPUT="/r/the plan.md")
+        self.behave({"do": "response", "text": "RESULT: COMMITTED\n", "conv_id": "dir_1"})
+        self.drive()
+        self.assertEqual(len(self.calls()), 1, self.output)
+        self.assertIn("JOB: prepare-plan", self.start_spec())
+        self.assertIn("Input: /r/the plan.md", self.start_spec())
+        self.assertEqual((self.st("LAST_JOB"), self.st("LAST_JOB_INPUT")), ("prepare-plan", "/r/the plan.md"))
+
+    def test_failed_test_launch_is_fatal(self):
+        self.clear_styles(DIRECTOR)
+        self.behave("fail", "fail")
+        self.drive()
+        self.assertEqual(self.stopped(), ("stopped", "fatal"), self.output)
+        (kind, (path,)), = self.items()
+        self.assertEqual(kind, "FATAL")
+        failure = (self.run_dir / "results" / "probe-antigravity_big_high.md").read_text(encoding="utf-8")
+        text = Path(path).read_text(encoding="utf-8")
+        self.assertTrue(text.startswith(failure), text)
+        self.assertTrue(text.rstrip().endswith(f"The test launch of {DIRECTOR} failed, so the run stops here."), text)
+        self.assertEqual(len(self.calls()), 2)
+        self.assertEqual(self.st("STEP"), "1 probe")
+
+    def test_not_probed_is_answered_with_a_test_launch(self):
+        # The Flight Director's pair has no recorded launch style: the call stops with ERROR NOT_PROBED before any
+        # worker starts, as a run adopted from 1.6.0 that borrowed a style would.
+        self.set_state(STEP="2 design")
+        self.clear_styles(DIRECTOR)
+        self.calling(lambda d: stations.send_job(d, "start", "none"))
+        self.behave("ok", {"do": "response", "text": "RESULT: COMMITTED\n", "conv_id": "dir_1"})
+        self.drive()
+        self.assertEqual(self.routed, ["RESULT: COMMITTED"], self.output)
+        self.assertEqual(len(self.calls()), 2)
+        self.assertIn("This is a launch test.", self.calls()[0]["prompt"])
+        self.assertEqual(self.st("LAUNCH_STYLE_antigravity_big_high"), "slug")
+        self.assertEqual(self.st("PROBE_SET"), "pair")
+
+    def test_a_failed_test_launch_of_an_unprobed_pair_is_fatal(self):
+        self.clear_styles(DIRECTOR)
+        self.calling(lambda d: stations.send_job(d, "start", "none"))
+        self.behave("fail", "fail")
+        self.drive()
+        self.assertEqual(self.stopped(), ("stopped", "fatal"), self.output)
+        self.assertEqual([kind for kind, _ in self.items()], ["FATAL"])
+        self.assertEqual(self.routed, [])
+
+
 if __name__ == "__main__":
     unittest.main()
