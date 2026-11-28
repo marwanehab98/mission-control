@@ -2,7 +2,7 @@
 
 Part of mission-control. The driver (`scripts/driver.py`) is the one long-lived process that carries a run from one stop to the next; `scripts/stations.py` holds what it does at each station and where every status line goes. This file describes them for a human reader, in the order a run goes through them. Where it and the code differ, the code is wrong or this file is out of date: fix one of them.
 
-The session never runs a loop script or `run_director.py` itself while a driver runs. It reads what the driver writes to the run folder's outbox (`autopilot.py wait`) and answers with `autopilot.py reply`.
+The session never runs a loop script or `run_director.py` itself while a driver runs. It reads what the driver writes to the run folder's outbox (`autopilot.py wait`) and answers with `autopilot.py reply`. It lands the branch itself when the driver asks it to (`LANDING`): the driver never runs `touchdown`, `git push`, `gh` or `merge-local.sh`.
 
 ## Where the run is
 
@@ -10,11 +10,30 @@ Every time a station returns, the driver reads the inbox and then does the first
 
 1. A stop was asked for: the report station.
 2. `SWITCH_PROBE` is `yes` (`switch.py apply` changed the picks): test-launch the picks (`probe` set `step1`) before any other worker. On `PROBED` the key is cleared. A failed launch is `FATAL`, with the failure file's contents and the line "The test launch of <pair> failed. Say "capcom: switch" to pick again, or "capcom: stop" to end the run.", and the key stays set. Otherwise, once at a start that read an `attach` item or adopted a 1.6.0 run (a state without `STATE_VERSION`): test-launch the `resume` set with `--if-changed`, which launches nothing when the harness versions are unchanged and every pair has a launch style, and carry on. A failed launch there is `FATAL` with the intake line (below). This launch is part of starting up: it does not count as a settled step, so a driver killed soon after every start is still caught by its second crash. An `attach` read while the driver runs does not test-launch: its pairs already launch under the harness versions it started with.
-3. A question is open and an inbox item answers it: the answer goes to what asked. A relay answered with a file goes back to the Flight Director's conversation (`run_director reply --file`, after `OPEN_RELAY` and `LAST_DIRECTOR_RESULT` are cleared and `WAITING_ON` is `director`). A prompt the driver asked itself goes to that prompt's handler.
+3. A question is open and an inbox item answers it: the answer goes to what asked.
+   - A relay answered with a file goes back to the Flight Director's conversation (`run_director reply --file`, after `OPEN_RELAY` and `LAST_DIRECTOR_RESULT` are cleared and `WAITING_ON` is `director`).
+   - A prompt the driver asked itself goes to that prompt's handler.
+   - A prompt a loop asked goes to the loop `STEP` names: the task loop for `run_task ...`, the final checks for `run_finish ...`, with the word as the loop's reply.
+   - A `LANDING` answered with `reply --landed` goes to landing, which carries on at item 5.
 4. A question is open and nothing answers it: stop with `needs-user`. Nothing is emitted again.
-5. `LAST_DIRECTOR_RESULT` is `RESULT <saved>` and the file exists (a driver stopped between the Flight Director's answer and its routing): route `<saved>` as below. `NOTIFY <path> <saved>`: emit `NOTIFY <path>` unless an outbox item already carries it, then `notify-ack`.
-6. A `fallback` item was read: in the design phase, start a fallback Flight Director ("Flight Director lost" below). The request stays recorded until that fallback's own call has returned a status other than `ERROR`, so a driver killed before then, or a call that ends in an error, leaves it to the next one; what the fallback's result leads to afterwards is the run going on, and never starts a second fallback. After plan approval it is logged and skipped.
-7. By `STEP`, the station below. A `STEP` with no station is `ERROR UNROUTED state STEP=<STEP>`.
+5. `OPEN_USAGE_PROMPT` is `yes`: a 1.6.0 run paused at the Flight Director's usage-limit prompt (or the driver's own prompt, left by a `pause` or `switch` there). Ask the driver's usage prompt, "The Flight Director hit its model's usage limit: the limit this run was paused on", whose retry makes the call `LAST_DIRECTOR_OP` and `LAST_DIRECTOR_ARG` record. The key is cleared once the question is out.
+6. `OPEN_RELAY` is set and no outbox item carries it (a relay a 1.6.0 session was showing, or one a driver was killed before it showed): emit `RELAY <OPEN_RELAY>` and stop with `needs-user`.
+7. `LAST_DIRECTOR_RESULT` is `RESULT <saved>` and the file exists (a driver stopped between the Flight Director's answer and its routing): clear `WAITING_ON` and route `<saved>` as in "The Flight Director's result". `NOTIFY <path> <saved>`: emit `NOTIFY <path>` unless an outbox item already carries it, then `notify-ack`.
+8. A `fallback` item was read: in the design phase, start a fallback Flight Director ("A failed Flight Director call" below). The request stays recorded until that fallback's own call has returned a status other than `ERROR`, so a driver killed before then, or a call that ends in an error, leaves it to the next one; what the fallback's result leads to afterwards is the run going on, and never starts a second fallback. After plan approval it is logged and skipped.
+9. A message waits (`PENDING_MESSAGES`) and no Flight Director job is open (`WAITING_ON` is not `director`): send job `user-message` with the first one. Not at `STEP` `2 design`: the design job there has led nowhere yet and the station resends it through a fallback, which would then resend the message over and over.
+10. By `STEP`, the station below. A `STEP` with no station is `ERROR UNROUTED state STEP=<STEP>`.
+
+## Messages
+
+A message the user sends while no relay is open (`autopilot.py message`) is queued in the inbox; it never starts a driver. The driver reads the inbox when it starts, before each worker starts, each time the task loop or the final checks return, and when the task loop is about to start a task. It reaches the Flight Director as job `user-message`, which ends `RESULT: NOTED`; the driver then drops that message, sets `DOCS_MOVED=yes`, and tells the next loop or design call that the docs moved.
+
+A message waits while the task in progress finishes its rounds:
+
+- The task loop asks before it starts a task (`common.yield_hook`, which reads the inbox first). While a message waits it ends with `YIELD` instead of starting it. The driver then clears `WAITING_ON` (a loop that yields has no job open), and rule 9 sends the message before any worker of the next task.
+- Once the queue is empty, once the final checks have passed (`VERIFIED`), and between landing and the report, the driver goes back to where the run is while a message waits (or a stop was asked for), so rule 9 sends it before the next step. `STEP` already names that step.
+- With no loop running, rule 9 sends it when the driver next starts.
+
+A message that arrives while the report is being written stays in `PENDING_MESSAGES`: the run ends with that report.
 
 ## The stations
 
@@ -24,28 +43,18 @@ Every time a station returns, the driver reads the inbox and then does the first
 | `2 design` | Design, entered when the Flight Director's job had no saved result |
 | `run_design ...` | The design loop |
 | `3 setup` | Set up execution, entered again at item 2 |
+| `run_task ...` | The task loop |
+| `run_finish ...` | The final checks |
+| `5 4`, `5 5`, `5 6` | Landing, from that item on |
+| `5 7` | The report (also the station a stop goes to) |
 
 ### Test launch at intake (`1 probe`)
 
 Test-launch the picks (`probe` set `step1`: the Flight Director, Range Safety, the Crew and the Crew's model at `CREW_TOP`). On `PROBED`, set `STEP="2 design"` and start the Flight Director on `FIRST_JOB` (default `start`) with `FIRST_JOB_INPUT` (default `none`), kept open. `PROBE_FAILED <pair> <file>`: emit `FATAL` with a file that holds `<file>`'s contents and the line "The test launch of <pair> failed, so the run stops here." A usage limit asks the usage-limit prompt; its retry runs the test launch again.
 
-### Design (`2 design`, and every Flight Director result in the design phase)
+### Design (`2 design`)
 
-A driver that starts at `2 design` with no saved result does what "Flight Director lost" says: the job it sent may never have reached the conversation.
-
-The Flight Director's result is routed by its first line:
-
-| First line | Where | The driver |
-| --- | --- | --- |
-| `RESULT: NEED ...`, `RESULT: COMMITTED` | design phase | the design loop with that result (`Design.advance(result)`) |
-| `RESULT: ANSWER <file>` | `STEP` starts `run_design` | the design loop with that answer (`Design.advance(answer)`) |
-| `RESULT: RESUMED` | design phase | send `LAST_JOB` with `LAST_JOB_INPUT` again |
-| `RESULT: NOTED` | the job was `user-message` | drop the message from `PENDING_MESSAGES`, set `DOCS_MOVED=yes`, and go back to where the run is |
-| `RESULT: PLAN_APPROVED <file>` | design phase | record `<file>` as `FLIGHT_MANIFEST`, then set up execution from item 1 |
-| `RESULT: FLIGHT_MANIFEST_FIXED` | `STEP` is `3 setup` | read `BASELINE_SKIP` from the manifest again; set-up from item 4 |
-| `RESULT: META_FIXED` | `STEP` is `3 setup` | read `GROUND_CREW_PAIR` from the manifest again; set-up from item 6 |
-| `RESULT: STOP` | `STEP` is `3 setup` | a stop is asked for: the report station |
-| anything else, or one of these elsewhere | | a failed Flight Director call (below) |
+A driver that starts at `2 design` with no saved result does what "A failed Flight Director call" says for the design phase: the job it sent may never have reached the conversation.
 
 ### The design loop (`run_design ...`)
 
@@ -53,7 +62,7 @@ The Flight Director's result is routed by its first line:
 
 ### Set up execution (`3 setup`)
 
-The items of `step-3-setup.md`, in order. Item 1 runs only after the plan is approved; a driver that starts at `3 setup` enters at item 2, and item 4 is skipped once `BASELINE_OK` is `yes`. An item that sends a Flight Director job ends there: the job's result carries the set-up on (the table above).
+The items of `step-3-setup.md`, in order. Item 1 runs only after the plan is approved; a driver that starts at `3 setup` enters at item 2, and item 4 is skipped once `BASELINE_OK` is `yes`. An item that sends a Flight Director job ends there: the job's result carries the set-up on ("The Flight Director's result").
 
 1. Close the design conversation (`DIRECTOR_CONVERSATION_ID`, `DIRECTOR_KEEP_OPEN` cleared), set `PHASE=execution` and `STEP="3 setup"`. Every later Flight Director job starts a fresh worker.
 2. Copy the manifest's values into the state: `FEATURE_BRANCH`, `CONVENTION_PATHS`, `PR_TARGET` (each only when present), `DESIGN_FILE`, `DECISIONS_LOG`, `TASKS`, `GROUND_CREW_PAIR`, `BASELINE_SKIP` (empty when absent), `DRIFT_CHECK` (`no` when absent). An unreadable manifest is an `ERROR`.
@@ -64,6 +73,63 @@ The items of `step-3-setup.md`, in order. Item 1 runs only after the plan is app
 7. Test-launch the plan's pairs (`probe` set `step3`). `PROBED`: `STEP3_PROBED=yes`. `FIX_META <file>` (a pair the Flight Director chose failed): as a failed validation in item 6, with that file.
 8. Say "Plan approved: <n> tasks. Implementation is starting." ("1 task" for one) and "Live progress: <RUN_DIR>/progress.log (worker logs in <RUN_DIR>/logs/).", and set `STEP="run_task start"`: the task loop is next.
 
+### The task loop (`run_task ...`)
+
+`Loop.advance`, which carries on from its phase (`step-4-tasks.md`). It runs every queued task and returns only when it needs the driver ("The task loop's statuses"). For each `MERGED <id> <head>` it printed, the driver says "Merged task <id> at <head>." and writes the same line to the mission log. It does this even when the call ends without a status, because the driver stopped it before a worker started. Only a killed driver can lose that line.
+
+The loop is told `moved` when `DOCS_MOVED` is `yes`, and the key is cleared after the call. Before an answer to a worker's question (`ANSWER`) goes to the loop, the driver test-launches the asking worker's pair when no launch style was recorded for it (a run adopted from 1.6.0 could borrow one). The loop takes the answer before it comes to the launch, so the retry after `ERROR NOT_PROBED` would otherwise start a fresh worker without it.
+
+### The final checks (`run_finish ...`)
+
+`Finish.advance`: the final review, final-fix rounds, verification and the drift check (`step-5-finish.md` items 1 to 3), told `moved` as the task loop is. A final fix they queued runs in the task loop, whose empty queue comes back here. They set `STEP` back to `run_finish review` as they queue it. So while a queued task is not built yet (`FIN_PHASE` is `review` and `queue.txt` is not empty), the station runs the task loop first: a new final review without the fix would be wrong.
+
+### Landing (`5 4` to `5 6`)
+
+`step-5-finish.md` items 4 to 6, from the item `STEP` names; the driver sets `STEP="5 <item>"` as it enters each. Each is safe to enter again, so a driver that comes back to one does it again.
+
+4. Unless `BASE_DRIFT_OK` is `yes`: `base-drift.sh <MAIN_CHECKOUT> <PR_TARGET> <FEATURE_BRANCH>` (multi-repo: each repo a task was merged into, with `<REPO_PATH_k> <PR_TARGET_k> <FEATURE_BRANCH_k>`).
+   - Exit 0 everywhere: `BASE_DRIFT_OK=yes`.
+   - Exit 1 anywhere: ask the driver's prompt `base-drift` with the words `continue` and `keep`. Its text is the output (in a multi-repo run, under each repo's name) and "`<PR_TARGET>` moved while this run worked. Reply "continue" to land the branch as it is (a PR will show any conflicts), or "keep" to keep the branch without landing it." `continue` sets `BASE_DRIFT_OK=yes` and carries on; `keep` goes to item 6.
+   - Exit 64: say the output and carry on. Any other exit is an `ERROR`.
+
+   Then send job `pr` with the passing verification log (`VERIFY_LOG`), except when no repo to land can open a PR: `START_HOW` is `no-remote` and `REQUIREMENTS_SOURCE` is `written` (in a multi-repo run, for every touched repo). Hand the landing to the session: write `<RUN_DIR>/landing.txt`, emit `LANDING <that file>`, set `WAITING_ON=user` and stop with `needs-user`. The file has `KEY=VALUE` lines:
+
+   | Key | Value |
+   | --- | --- |
+   | `VERIFY_LOG` | the passing verification log |
+   | `MODE` | `pr` when the `pr` job ran, else `no-remote` |
+   | `PUSH_NOW` | `yes` for a `jira` run, else `no` |
+   | `PR_READY` | only when the `pr` job ran: the words after `PR_READY`, each with a space in double quotes (the title and body files; multi-repo: the manifest) |
+
+   The session lands the branch and answers `reply --landed` with `pr=<url>`, `merged-local` or `kept`, each after `<repo>:` in a multi-repo run. The driver writes `PR <url>` to the mission log for each PR, and for the other results how the branch landed (the report reads it). A driver that reaches item 4 when the newest `LANDING` is already answered carries on at item 5 with that answer, so the session is never asked to land twice.
+5. A `jira` run with at least one PR: send job `jira-close` with the PR URLs. Its `RESULT: JIRA_DONE <line>` is written to the mission log and landing goes on. (A run 1.6.0 stopped here has no answer on record: its `jira-close` job, when it sent one, is sent again.)
+6. `workspace.py remove-impl`. A failure is said, and no branch is deleted. Otherwise each feature branch the session merged locally is deleted (`git branch -d`; a refusal is said, and a branch already gone is left be). Then the report.
+
+### The report (`5 7`)
+
+`costs.py` writes `<RUN_DIR>/costs.md` (a failure is said), then job `report` with "<RUN_DIR>/mission-log.md <RUN_DIR>/costs.md". Its `RESULT: REPORT <path>`: emit `DONE <path>`, set `PHASE=done` and `WAITING_ON` empty, and stop with `done`. When the outbox already has a `DONE` (a driver killed right after it showed the report), the run is recorded as done without a second report. A stop (`autopilot.py stop`, a loop's or the Flight Director's `STOP`, a prompt's "stop") comes straight here, in any phase.
+
+## The Flight Director's result
+
+A result is routed by its first line, `RESULT: <WORD> ...`, and by where the run is. The first row that matches acts.
+
+| First line | Where | The driver |
+| --- | --- | --- |
+| `RESULT: NOTED` | the job was `user-message` | drop that message from `PENDING_MESSAGES`, set `DOCS_MOVED=yes`, and go back to where the run is |
+| `RESULT: RESUMED` | design phase | send `LAST_JOB` with `LAST_JOB_INPUT` again |
+| `RESULT: NEED ...`, `RESULT: COMMITTED` | design phase | the design loop with that result (`Design.advance(result)`) |
+| `RESULT: ANSWER <file>` | `STEP` starts `run_design` | the design loop with that answer (`Design.advance(answer)`) |
+| `RESULT: PLAN_APPROVED <file>` | design phase | record `<file>` as `FLIGHT_MANIFEST`, then set up execution from item 1 |
+| `RESULT: FLIGHT_MANIFEST_FIXED` | `STEP` is `3 setup` | read `BASELINE_SKIP` from the manifest again; set-up from item 4 |
+| `RESULT: META_FIXED` | `STEP` is `3 setup` | read `GROUND_CREW_PAIR` from the manifest again; set-up from item 6 |
+| `RESULT: STOP` | `STEP` is `3 setup` | a stop is asked for: the report station |
+| `RESULT: ANSWER <file>` | `STEP` starts `run_task` or `run_finish` | that loop with the answer |
+| any other `RESULT:` line | `STEP` starts `run_task` or `run_finish` | that loop with the result; the loop judges it |
+| `RESULT: PR_READY ...` | `STEP` is `5 4` | write `landing.txt` and emit `LANDING` |
+| `RESULT: JIRA_DONE <line>` | `STEP` is `5 5` | write the line to the mission log; landing goes on at item 6 |
+| `RESULT: REPORT <path>` | `STEP` is `5 7` | emit `DONE <path>`; the run is done |
+| anything else, or one of these elsewhere | | a failed Flight Director call (below) |
+
 ## A Flight Director call
 
 Every Flight Director call is one `run_director` call and the routing of its result line. In the design phase a job goes to the open conversation (`send`), or starts one kept open when there is none; after plan approval every job starts a fresh Flight Director. Each job started or sent is a mission-log line, `Flight Director job <job> (<pair>)`.
@@ -72,7 +138,7 @@ The pair: in the design phase, `ROLE_DIRECTOR`. After plan approval, `ROLE_DIREC
 
 | Result line | The driver |
 | --- | --- |
-| `RESULT <saved>` | `JOB_RETRIES=0`, `FALLBACKS=0`; clear `OPEN_RELAY`, `OPEN_USAGE_PROMPT`, `LAST_DIRECTOR_OP`, `LAST_DIRECTOR_ARG`, `LAST_DIRECTOR_RESULT`; route `<saved>` (the design table above). |
+| `RESULT <saved>` | `JOB_RETRIES=0`, `FALLBACKS=0`; clear `OPEN_RELAY`, `OPEN_USAGE_PROMPT`, `LAST_DIRECTOR_OP`, `LAST_DIRECTOR_ARG`, `LAST_DIRECTOR_RESULT` and `WAITING_ON`; route `<saved>` (the table above). |
 | `RELAY <path> <saved>` | `WAITING_ON=user`; emit `RELAY <path>` and stop with `needs-user`. The user's answer goes back to the conversation (rule 3). |
 | `NOTIFY <path> <saved>` | Emit `NOTIFY <path>`, then `notify-ack` at once. |
 | `LOST ...`, `FAILED ...` | A failed Flight Director call (below). |
@@ -102,12 +168,50 @@ Relay and notice files reach the session as their paths, never rewritten. A path
 | `USAGE_LIMIT <pair> <detail>` | The usage-limit prompt for the test launch of `<pair>`; its retry calls the design loop again. |
 | `ERROR ...` | Emit it; stop with `error`. |
 
+## The task loop's statuses
+
+| Status (`run_task.py`) | The driver |
+| --- | --- |
+| `QUEUE_EMPTY` | The final checks (or, while a message waits, rule 9 first). In `PHASE=finish` the queue held a final fix: back to the final checks. |
+| `ESCALATE <input>` | Send job `escalate` with everything after the word. |
+| `FIX_META <file>` | Send job `fix-meta` with the file. |
+| `CONSULT <ask file>` | Send job `consult` with the ask file; its `RESULT: ANSWER <file>` goes back to the loop. |
+| `YIELD` | Clear `WAITING_ON` and go back to where the run is, whose rule 9 sends the waiting message. |
+| `PROMPT <file> <word>...` | With the usage-limit words (`retry switch pause stop`): the driver's usage prompt (below). Otherwise emit it as the loop wrote it and stop with `needs-user`; the reply goes back to the loop (rule 3). |
+| `PAUSED <file>` | Stop with `paused`. |
+| `SWITCH <file>` | Emit `SWITCH`; stop with `needs-user`. |
+| `STOP <reason>` | A stop is asked for: the report station. |
+| `ERROR ...` | Emit it; stop with `error`. |
+
+The file of a `PROMPT` is printed unquoted, so a run folder with a space in its path is told apart from the words by the file that exists.
+
+## The final checks' statuses
+
+| Status (`run_finish.py`) | The driver |
+| --- | --- |
+| `VERIFIED <log>` | Set `STEP="5 4"` and `VERIFY_LOG=<log>`, then landing (or, while a message waits, rule 9 first). |
+| `DIRECTOR_JOB <job> <input>` | Send that job. |
+| `RUN_QUEUE <id>` | The task loop, which builds the final fix. |
+| `CONSULT`, `PROMPT`, `PAUSED`, `SWITCH`, `STOP`, `ERROR` | As for the task loop, with the final checks in its place. |
+
 ## Every source
 
-Two lines are handled before any table. A line that starts `bad usage` (exit 64) means the driver built a wrong call: it is emitted as `ERROR BAD_USAGE <source>: <line>`. `ERROR NOT_PROBED <pair>` means a pair had no recorded launch style (a run adopted from 1.6.0 that borrowed one, for example): the driver test-launches that pair (`probe` set `pair`) and makes the call again; a failed launch is `FATAL` with the intake line. Any other status no table lists is `ERROR UNROUTED <source> <line>`: nothing is guessed.
+Two lines are handled before any table. A line that starts `bad usage` (exit 64) means the driver built a wrong call: it is emitted as `ERROR BAD_USAGE <source>: <line>`. `ERROR NOT_PROBED <pair>` means a pair had no recorded launch style (a run adopted from 1.6.0 that borrowed one, for example): the driver test-launches that pair (`probe` set `pair`) and makes the call again; a failed launch is `FATAL` with the intake line. A loop is called again with nothing: it comes to a worker only after it has taken what it was given, and carries on from its phase. Any other status no table lists is `ERROR UNROUTED <source> <line>`: nothing is guessed.
 
 A status other than `ERROR` settles the step: `DRIVER_CRASHES` goes back to 0.
 
 ## Usage limits
 
-The usage-limit prompt is today's fixed text ("<who> hit its model's usage limit: <detail>", then the `retry`, `switch`, `pause`, `stop` sentence), asked as the driver's own prompt `usage` with those four words. `USAGE_RETRY_CALL` names the call a retry repeats: `director`, `probe <set>`, `probe pair <pair>` or `design`.
+The usage-limit prompt is today's fixed text ("<who> hit its model's usage limit: <detail>", then the `retry`, `switch`, `pause`, `stop` sentence), asked as the driver's own prompt `usage` with those four words. `USAGE_RETRY_CALL` names the call a retry repeats: `director`, `probe <set>`, `probe pair <pair>`, `design`, `task` or `finish`.
+
+For a loop's usage-limit prompt, `<who>` is taken from the loop's prompt file, and `<detail>` is `USAGE_DETAIL` (the file's own detail when a 1.6.0 run recorded none). The loop's prompt stays open in the loop's state, and every reply goes to it. `retry` runs the call again; `switch` prints `SWITCH` and `pause` stops with `paused`, both leaving the prompt open; `stop` goes to the report.
+
+For the other calls:
+
+- `retry` repeats the call. When a switch of the Flight Director pick has dropped the call a Flight Director prompt was about (`LAST_DIRECTOR_OP`), there is nothing to repeat: the step sends its job again.
+- `switch` prints `SWITCH`; `pause` stops with `paused`. Both keep a Flight Director call to be asked about again (`OPEN_USAGE_PROMPT`, rule 5), unless the switch drops it; a test launch or the design loop is made again by its station.
+- `stop` goes to the report.
+
+## Runs started on 1.6.0
+
+A state without `STATE_VERSION` is adopted by the first driver that runs it. It sets the version, test-launches the run's pairs when needed (rule 2), and then carries on from the same keys 1.6.0's "Resume a run" read: an open relay is shown (rule 6), a usage prompt asked again (rule 5), a saved result routed (rule 7), and otherwise `STEP` picks the station. A pair 1.6.0 never test-launched is test-launched when a call first needs it (`ERROR NOT_PROBED`, or before an answer to its question).

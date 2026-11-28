@@ -1,23 +1,38 @@
-"""The driver's routes and stations: what it does with each status line a loop, probe.py or run_director.py returns.
+"""The driver's routes and stations: what it does with each status line a loop, probe.py or run_director.py returns,
+and what each step of a run does.
 
 A library: autopilot.py imports it, and its registrations in driver.py's tables (STATIONS, PROMPTS, RULES,
 DELIVERIES) happen on import. references/driver.md describes each station for a human reader.
 
-Routes are data (ROUTES): (source, first word of the status line) -> handler(driver, line). A status with no row is
-emitted as `ERROR UNROUTED <source> <line>` and the driver stops; nothing is guessed. Every line is split with
-common.result_words, which undoes the double quotes run_director.py puts around a path with a space; a path at the
-end of a line that is not quoted (probe.py's, a saved result's) is read with common.rest_path.
+Routes are data (ROUTES): (source, first word of the status line) -> handler(driver, line), the sources director,
+probe, design, task and finish. A status with no row is emitted as `ERROR UNROUTED <source> <line>` and the driver
+stops; nothing is guessed. RESULT_ROWS routes a Flight Director's result by its word and where the run is. A line is
+split with common.result_words, which undoes the double quotes run_director.py puts around a path with a space; a
+path at the end of a line that is not quoted (probe.py's, a saved result's) is read with common.rest_path or taken
+as the rest of the line, and the file of a loop's PROMPT is told from its reply words by what is there.
 
-Every loop and Flight Director call goes through common.call, with a new Run, Design or Prober object each time.
+Every loop and Flight Director call goes through common.call, with a new Run, Design, Prober, Loop or Finish object
+each time.
 
 Status lines it emits (outbox items, through the driver):
+  SAY <text>                       a task merged, the plan approved and where to follow it, or what a script said that
+                                   does not stop the run (base-drift.sh, remove-impl, costs.py, git branch -d)
   RELAY <path>, NOTIFY <path>      a file the Flight Director wrote, as its path; no file it wrote is rewritten
-  PROMPT <file> <word>...          a question of the driver's own (driver.ask)
+  PROMPT <file> <word>...          a loop's question as it wrote it, or one of the driver's own (driver.ask)
+  SWITCH                           the user asked at a usage-limit prompt to change the picks
+  LANDING <file>                   the session is to land the branch: <file> is <RUN_DIR>/landing.txt, KEY=VALUE lines
+                                   VERIFY_LOG, MODE (pr|no-remote), PUSH_NOW (yes|no) and, after the pr job, PR_READY
+  DONE <path>                      the run is over; <path> is the closing report
   FATAL <file>                     a test launch failed: <file> holds probe.py's failure file and one line more
-  ERROR <what>                     ERROR UNROUTED <source> <line>, ERROR BAD_USAGE <source>: <line>, or a loop's ERROR
-State keys it writes: those of a Flight Director call (JOB_RETRIES, FALLBACKS, WAITING_ON, OPEN_RELAY,
-OPEN_USAGE_PROMPT, LAST_DIRECTOR_OP, LAST_DIRECTOR_ARG, LAST_DIRECTOR_RESULT), USAGE_RETRY_CALL (the call a retry
-after a usage limit repeats), DOCS_MOVED and PENDING_MESSAGES.
+  ERROR <what>                     ERROR UNROUTED <source> <line>, ERROR BAD_USAGE <source>: <line>, a loop's ERROR,
+                                   or a step that failed (init-impl, the baseline, base-drift.sh)
+Exit codes: none of its own; driver.json records why a driver stopped (driver.py).
+
+State keys it writes: STEP and PHASE (the set-up's, "5 <item>" in landing, done); those of a Flight Director call
+(JOB_RETRIES, FALLBACKS, WAITING_ON, OPEN_RELAY, OPEN_USAGE_PROMPT, LAST_DIRECTOR_OP, LAST_DIRECTOR_ARG,
+LAST_DIRECTOR_RESULT); the set-up's (FLIGHT_MANIFEST and the values it holds, BASELINE_OK, BASELINE_FAILS,
+META_FAILS, STEP3_PROBED) and SWITCH_PROBE; USAGE_RETRY_CALL (the call a retry after a usage limit repeats);
+DOCS_MOVED and PENDING_MESSAGES; and landing's VERIFY_LOG and BASE_DRIFT_OK.
 """
 import argparse
 import re
@@ -290,7 +305,7 @@ def station_design_loop(driver_):
 
 
 def rule_saved_result(driver_):
-    """Rule 8: a Flight Director result was saved and not routed (the driver stopped in between)."""
+    """A Flight Director result that was saved and not routed (the driver stopped in between)."""
     r = driver_.state()
     saved = str(r.get("LAST_DIRECTOR_RESULT") or "")
     words = result_words(saved)

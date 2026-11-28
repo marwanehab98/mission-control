@@ -4,6 +4,11 @@ A library: `python3 -I autopilot.py drive --state <RUN_DIR>/state.json` runs it.
 life. It holds the run (common.hold_run), then goes where the run is (Driver.where) until something raises Stop, and
 records why in driver.json. It talks to the session only through the run folder's records (runbox.py).
 
+Driver.where does the first of these that holds (references/driver.md): a stop; the test launch after a switch, an
+attach or an adoption; an open question; a 1.6.0 run's usage-limit prompt, or a relay no outbox item carries; a saved
+Flight Director result; a fallback; a waiting message; else the station of STEP. Before the task loop starts a task,
+Driver.message_waits (common.yield_hook) reads the inbox, and the loop yields while a message waits.
+
 Stop reasons (runbox.STOP_REASONS), recorded in driver.json:
   needs-user  it asked the user something, or a question is still unanswered
   done        the run is over
