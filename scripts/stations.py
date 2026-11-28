@@ -38,6 +38,7 @@ DOCS_MOVED and PENDING_MESSAGES; and landing's VERIFY_LOG and BASE_DRIFT_OK.
 import argparse
 import re
 import sys
+import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -92,7 +93,8 @@ def route(driver_, source, code, line, again=None, settle=True):
     if handler is None:
         driver_._unrouted(f"{source} {line}")
     if word != "ERROR" and settle:
-        driver_.settled()
+        limited = word == "USAGE_LIMIT" or (word == "PROMPT" and _prompt_parts(line)[1] == common.USAGE_REPLIES)
+        driver_.settled(limited)
     handler(driver_, line)
 
 
@@ -328,6 +330,8 @@ def rule_saved_result(driver_):
 def _repeat_director(driver_, rest):
     r = driver_.state()
     op, arg = r.get("LAST_DIRECTOR_OP"), r.get("LAST_DIRECTOR_ARG") or None
+    if not op:
+        return  # a switch of the Flight Director pick dropped the call: the step sends its job again
     if op in ("start", "send"):
         director(driver_, op, spec=arg, keep_open=op == "start" and r.get("PHASE") == "design")
     elif op == "reply":
@@ -405,8 +409,9 @@ def rule_test_launch(driver_):
     that read an attach item or adopted a 1.6.0 run, test-launch the resume set when the harness versions changed. An
     attach read while the driver runs does not: its pairs launch under the versions it started with."""
     if driver_.state().get("SWITCH_PROBE") == "yes":
-        probe(driver_, "step1", failed=SWITCH_FAILED)  # a failed launch leaves the key set
-        driver_.state().set(SWITCH_PROBE=None)
+        # A failed launch leaves the key set, and so does a usage limit that was waited out: the rule applies again.
+        if probe(driver_, "step1", failed=SWITCH_FAILED) == "PROBED":
+            driver_.state().set(SWITCH_PROBE=None)
         return True
     if driver_.launches_checked:
         return False
@@ -446,7 +451,8 @@ def rule_fallback(driver_):
 
 def station_intake(driver_):
     """STEP 1 probe: test-launch the picks, then start the Flight Director on its first job, kept open."""
-    probe(driver_, "step1")
+    if probe(driver_, "step1") != "PROBED":
+        return  # a usage limit that was waited out: the station comes again
     r = driver_.state()
     r.set(STEP="2 design")
     send_job(driver_, r.get("FIRST_JOB") or "start", r.get("FIRST_JOB_INPUT") or "none")
@@ -740,6 +746,7 @@ def _loop_prompt(source):
             who, detail = _usage_parts(path)
             # A run 1.6.0 stopped at this prompt recorded no USAGE_DETAIL: the prompt's own text has it.
             usage(driver_, who, driver_.state().get("USAGE_DETAIL") or detail, retry=source)
+            return
         driver_.emit("PROMPT", path, *words)
         raise driver.Stop("needs-user")
 
@@ -1006,17 +1013,60 @@ def station_landing(driver_):
 
 # -- usage limits
 
+AUTO_RETRIES = 3  # the times in a row the driver retries a limited step by itself before it asks
+USAGE_WAITING = ('Usage limit on {pair}. The run waits until {at} and then finishes the interrupted step. Say '
+                 '"capcom: switch" to change the picks instead.')
+
+
+def _usage_reset(r):
+    """USAGE_RESET, epoch seconds, or None when it is empty or names no time."""
+    try:
+        reset = int(str(r.get("USAGE_RESET") or ""))
+        time.localtime(reset)
+    except (ValueError, OverflowError, OSError):
+        return None
+    return reset
+
+
+def _usage_step(r):
+    """The step a limit's retries are counted against: USAGE_STEP, a worker's label, without the number at its end.
+    A reviewer's label is its spec file's name, which gets the next free number each time the review is started."""
+    return re.sub(r"-[0-9]+$", "", str(r.get("USAGE_STEP") or ""))
+
+
+def _wait_until(r, reset, retry):
+    """The state of a wait for this reset time."""
+    r.set(USAGE_WAIT_UNTIL=reset + runbox.setting("USAGE_RESET_MARGIN", r.s), USAGE_RETRY_CALL=retry,
+          OPEN_USAGE_PROMPT=None)
+
+
 def usage(driver_, who, detail, retry):
-    """A usage limit stopped a call: ask the user, and record which call a retry repeats."""
-    driver_.state().set(USAGE_RETRY_CALL=retry)
+    """A usage limit stopped a call; retry names the call to make again. Every limit comes here. When its reset time
+    is known and near enough, and the step has not been retried AUTO_RETRIES times in a row, the driver waits for it
+    and makes the call again; otherwise it asks the user.
+
+    It returns once the retry has been made, or when a stop was asked for during the wait. A caller must not take the
+    limited call to have led anywhere after that."""
+    r = driver_.state()
+    reset = _usage_reset(r)
+    step = _usage_step(r)
+    if step != str(r.get("USAGE_LAST_STEP") or ""):
+        r.set(USAGE_AUTO_RETRIES=0, USAGE_LAST_STEP=step)
+    if reset is not None and reset - driver_.clock() <= runbox.setting("USAGE_WAIT_MAX", r.s) \
+            and int(r.get("USAGE_AUTO_RETRIES") or 0) < AUTO_RETRIES:
+        pair, at = r.get("USAGE_PAIR", ""), time.strftime("%H:%M", time.localtime(reset))
+        driver_.say(USAGE_WAITING.format(pair=pair, at=at))
+        r.log(f"usage limit on {pair}: waiting until {at}, then retrying")
+        _wait_until(r, reset, retry)
+        driver_.wait_out()
+        return
+    r.set(USAGE_RETRY_CALL=retry)
     driver_.ask("usage", common.usage_prompt(who, detail), common.USAGE_REPLIES)
 
 
 def _usage_answered(driver_, word):
     """The reply to the driver's usage-limit prompt."""
     retry = str(driver_.state().get("USAGE_RETRY_CALL") or "")
-    if retry == "director" and word == "retry" and not driver_.state().get("LAST_DIRECTOR_OP"):
-        return  # a switch of the Flight Director pick dropped the call: the step sends its job again
     if word == "retry":
         repeat_call(driver_, retry)
     elif retry in ("task", "finish"):
@@ -1047,6 +1097,7 @@ def rule_old_usage_prompt(driver_):
     except driver.Stop:
         driver_.state().set(OPEN_USAGE_PROMPT=None)  # only once the question is out
         raise
+    return True  # waited out (a 1.6.0 run's limit has no reset time, so it is always asked)
 
 
 def repeat_call(driver_, retry):
@@ -1097,14 +1148,17 @@ ROUTES.update({
 })
 RETRY_CALLS.update({"director": _repeat_director, "probe": _repeat_probe,
                     "design": lambda driver_, rest: design_advance(driver_),
-                    "task": lambda driver_, rest: task_advance(driver_, reply_word="retry"),
-                    "finish": lambda driver_, rest: finish_advance(driver_, reply_word="retry")})
+                    # Handed to Driver.then: a retry is made from inside the loop call that met the limit, and a
+                    # long run's retries must not pile up on Python's stack.
+                    "task": lambda driver_, rest: driver_.then(task_advance, reply_word="retry"),
+                    "finish": lambda driver_, rest: driver_.then(finish_advance, reply_word="retry")})
 driver.STATIONS.update({"1": station_intake, "2": station_design, "run_design": station_design_loop,
                         "3": station_setup, "run_task": station_task_loop, "run_finish": station_finish_loop,
                         "5": station_landing, "report": report})
 driver.PROMPTS.update({"director-failed": _failed_twice_answered, "usage": _usage_answered,
                        "base-drift": _base_moved_answered})
-driver.RULES.update({"test-launch": rule_test_launch, "old-usage-prompt": rule_old_usage_prompt,
+driver.RULES.update({"limit-retry": lambda driver_: repeat_call(driver_, driver_.state().get("USAGE_RETRY_CALL")),
+                     "test-launch": rule_test_launch, "old-usage-prompt": rule_old_usage_prompt,
                      "saved-result": rule_saved_result, "fallback": rule_fallback, "message": rule_message})
 
 

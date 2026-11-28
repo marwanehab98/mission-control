@@ -299,9 +299,30 @@ class Driver:
         runbox.emit(self.run_dir, "PROMPT", str(path), *words)  # not self.emit, which drops DRIVER_PROMPT
         raise Stop("needs-user")
 
-    def settled(self):
-        """A step settled: a loop or a Flight Director call returned a status other than ERROR."""
-        self.state().set(DRIVER_CRASHES=0)
+    def settled(self, limited=False):
+        """A step settled: a loop or a Flight Director call returned a status other than ERROR. Unless that status is
+        a usage limit (limited), the step completed, so the retries counted against it are done with."""
+        self.state().set(DRIVER_CRASHES=0, **({} if limited else {"USAGE_AUTO_RETRIES": 0}))
+
+    def wait_out(self):
+        """Wait until USAGE_WAIT_UNTIL, then retry the call a usage limit interrupted (USAGE_RETRY_CALL), on the same
+        pair. It returns early when a stop was asked for. A driver that is paused or killed here leaves
+        USAGE_WAIT_UNTIL, and the next one waits out the rest."""
+        while True:
+            left = _number(self.state().get("USAGE_WAIT_UNTIL")) - self.clock()
+            if left <= 0:
+                break
+            time.sleep(min(1.0, left))  # short ticks, so that a request is read soon after it is written
+            self.read_inbox()
+            if self.stop_requested:
+                return
+        r = self.state()
+        # In one write: a driver killed before it still waits, and one killed after it lets one worker start (row 2 of
+        # launch_decision), which is the retry.
+        r.set(USAGE_WAIT_UNTIL=None, USAGE_AUTO_RETRIES=_number(r.get("USAGE_AUTO_RETRIES")) + 1,
+              LIMIT_RETRY="launch")
+        r.log(f"usage limit on {r.get('USAGE_PAIR', '')}: retrying")
+        self._rule("limit-retry")
 
     # -- the requests
 
@@ -355,6 +376,12 @@ class Driver:
             raise common.Halt(stop.reason) from None
         if self.stop_requested and not self.reporting:
             raise common.Halt("stop")
+        r = self.state()
+        if r.get("LIMIT_RETRY") == "launch":
+            # The retry of the step a usage limit interrupted starts whether or not a session is listening. With the
+            # switch off (AFTER_LIMIT, "stop" unless the user set "continue") no worker is to follow it.
+            r.set(LIMIT_RETRY=None if r.get("AFTER_LIMIT") == "continue" else "stop")
+            return
         beat = runbox.read_listener(self.run_dir)["beat"]
         grace = runbox.setting("LISTEN_GRACE", self.state().s)
         silent = self.clock() - beat
@@ -399,6 +426,9 @@ class Driver:
         if self._rule("old-usage-prompt"):
             return
         self._show_open_relay()
+        if self.state().get("USAGE_WAIT_UNTIL"):
+            self.wait_out()
+            return
         if self._rule("saved-result") or self._rule("fallback") or self._rule("message"):
             return
         step = str(self.state().get("STEP", ""))
