@@ -589,7 +589,7 @@ class Questions(DriverBase):
         self.assertEqual((self.answered(), self.stopped()), ("yes\n", ("stopped", "done")), self.output)
 
     def test_an_answer_no_route_takes_is_an_error(self):
-        # Answers to what the Flight Director and the loops ask have no route yet.
+        # Without stations.py, which routes them, answers to what the Flight Director and the loops ask have no route.
         for kind, request, args in (("RELAY", "reply-file", ["/r/001-from-user.md"]),
                                     ("LANDING", "landed", ["kept"]), ("PROMPT", "reply-word", ["retry"])):
             with self.subTest(kind=kind):

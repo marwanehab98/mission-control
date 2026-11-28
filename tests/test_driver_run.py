@@ -17,7 +17,9 @@ from driver_helpers import SCRIPTS, DriverBase
 from helpers import CATALOG, META, SKILL, sh
 
 sys.path.insert(0, str(SCRIPTS))
+sys.path.insert(0, str(SKILL / "animation"))
 import common  # noqa: E402
+import cues  # noqa: E402
 import driver  # noqa: E402
 import probe  # noqa: E402
 import run_design  # noqa: E402
@@ -54,6 +56,7 @@ class RunBase(DriverBase):
                        INITIAL_BASE_SHA=self.base, PR_TARGET="main", DESIGN_FILE=str(design),
                        DECISIONS_LOG=str(decisions))
         self.relay = self.run_dir / "relay"
+        self.output = ""  # what the last drive in this process printed, shown by a failing assert
 
     # -- the fake's script
 
@@ -68,6 +71,16 @@ class RunBase(DriverBase):
         return {"do": "response", "text": f"{text}\n", **extra}
 
     # -- the run
+
+    def move_to_a_spaced_folder(self):
+        """Move the run into a folder whose path has a space, and point its state there."""
+        spaced = self.tmp / "my runs" / "run"
+        spaced.parent.mkdir()
+        old = str(self.run_dir)
+        shutil.move(old, spaced)
+        self.run_dir, self.state, self.relay = spaced, spaced / "state.json", spaced / "relay"
+        s = {k: v.replace(old, str(spaced)) if isinstance(v, str) else v for k, v in self.st().items()}
+        self.state.write_text(json.dumps(s), encoding="utf-8")
 
     def commit(self, repo, name):
         (Path(repo) / name).write_text(f"{name}\n", encoding="utf-8")
@@ -173,7 +186,7 @@ class RunBase(DriverBase):
 class TaskLoop(RunBase):
     def setUp(self):
         super().setUp()
-        patcher = unittest.mock.patch.object(stations, "finish_advance", self.final_checks, create=True)
+        patcher = unittest.mock.patch.object(stations, "finish_advance", self.final_checks)
         patcher.start()
         self.addCleanup(patcher.stop)
         self.final = []
@@ -194,7 +207,8 @@ class TaskLoop(RunBase):
         self.assertEqual((self.run_dir / "queue.txt").read_text(encoding="utf-8").split(), [])
         for line in (f"Merged task 02 at {self.feature()}.", "Merged task 01 at "):
             self.assertIn(f" {line}", self.mission_log())
-        self.assertIn(f"[progress] Merged task 02 at {self.feature()}.\n", self.progress())
+        said = [line for line in self.progress().splitlines() if "[progress] Merged task " in line]
+        self.assertEqual((len(said), [cues.parse_line(line) for line in said]), (2, [None, None]))  # no second merge
 
     def test_escalate_and_fix_meta_round_trips(self):
         note = self.tmp / "note.md"
@@ -330,14 +344,22 @@ class TaskLoop(RunBase):
         self.assert_stopped("unattended")
         self.assertEqual((self.merged(), len(self.calls())), (["01"], 3), self.output)
 
+    def test_a_loop_prompt_file_that_cannot_be_read_is_still_asked(self):
+        half, gone = self.run_dir / "results" / "prompt-8.md", self.run_dir / "results" / "prompt-9.md"
+        half.write_text("", encoding="utf-8")  # half written: nothing of it yet
+        self.set_state(USAGE_DETAIL="5-hour limit reached")
+        for line in (f"PROMPT {half} retry switch pause stop", f"PROMPT {gone} retry stop"):
+            with self.subTest(line=line):
+                with self.assertRaises(driver.Stop) as stop:
+                    stations.route(driver.Driver(self.state), "task", common.PROMPT, line)
+                self.assertEqual(stop.exception.reason, "needs-user")
+                if str(half) in line:
+                    self.usage_asked("A worker", "5-hour limit reached")
+                else:
+                    self.assertEqual(self.items()[-1], ("PROMPT", [str(gone), "retry", "stop"]))
+
     def test_a_prompt_file_in_a_run_folder_with_a_space_keeps_its_path(self):
-        spaced = self.tmp / "my runs" / "run"
-        spaced.parent.mkdir()
-        old = str(self.run_dir)
-        shutil.move(old, spaced)
-        self.run_dir, self.state, self.relay = spaced, spaced / "state.json", spaced / "relay"
-        s = {k: v.replace(old, str(spaced)) if isinstance(v, str) else v for k, v in self.st().items()}
-        self.state.write_text(json.dumps(s), encoding="utf-8")
+        self.move_to_a_spaced_folder()
         void = {"do": "response", "text": "VERDICT: PASS\n", "edit": "stray.txt"}
         self.behave("commit", void, void, void)
         self.drive()
@@ -405,6 +427,29 @@ class FinalChecks(RunBase):
         self.assert_stopped("needs-user")
         self.assertIn("Task F1", self.calls()[0]["prompt"])  # the fix's Crew first, then the review
         self.assertEqual(self.merged(), ["F1"], self.output)
+
+    def test_a_run_folder_with_a_space_is_landed_and_reported(self):
+        self.move_to_a_spaced_folder()
+        self.at_final_checks()
+        answer = self.run_dir / "my answer.md"
+        answer.write_text("Read it strictly.\n", encoding="utf-8")
+        reply, _ = self.pr_ready()
+        self.behave("ask", self.fd(f"RESULT: ANSWER {answer}"), {"do": "response", "text": "VERDICT: PASS\n"}, reply)
+        self.drive()
+        self.assert_stopped("needs-user")
+        ask = next((self.run_dir / "asks").glob("finish-final-review-*.md"))
+        self.assertEqual(self.director_calls()[0], ("consult", str(ask)), self.output)
+        self.assertEqual(self.landing_file()["VERIFY_LOG"], str(self.run_dir / "verify-1.log"))
+        _, last, lines = self.autopilot("wait")
+        self.assertEqual(last, f'LANDING "{self.run_dir / "landing.txt"}"', lines)
+        self.answer("landed", "kept")
+        closing, report = self.report_reply()
+        self.behave(closing)
+        self.drive()
+        self.assert_stopped("done")
+        self.assertEqual(self.items()[-1], ("DONE", [report]), self.output)
+        self.assertEqual(self.director_calls()[-1], ("report", f"{self.run_dir / 'mission-log.md'} "
+                                                              f"{self.run_dir / 'costs.md'}"))
 
     def test_consult_verification_failure_and_the_final_checks_prompt_round_trip(self):
         self.at_final_checks()
@@ -588,25 +633,21 @@ class Landing(RunBase):
 
     def test_a_run_stopped_in_landing_with_no_answer_on_record_carries_on(self):
         # 1.6.0 kept no record of the session's answer: its jira-close job names the links, and no branch is deleted.
-        for name, values, jobs in (
-                ("at item 5, its job sent", {"STEP": "5 5", "LAST_JOB": "jira-close",
-                                             "LAST_JOB_INPUT": "https://example.test/pr/3"}, ["jira-close", "report"]),
-                ("at item 5, its job not sent", {"STEP": "5 5", "LAST_JOB": "pr", "LAST_JOB_INPUT": "x"}, ["report"]),
-                ("at item 6", {"STEP": "5 6"}, ["report"])):
+        self.at_landing(REQUIREMENTS_SOURCE="jira", JIRA_KEY="PAY-1")
+        link = "https://example.test/pr/3"
+        for name, step, last_job, sent in (("at item 5, its job sent", "5 5", "jira-close", [("jira-close", link)]),
+                                           ("at item 5, its job not sent", "5 5", "pr", []),
+                                           ("at item 6", "5 6", "pr", [])):
             with self.subTest(name):
                 self.reset_records()
-                if name != "at item 5, its job sent":
-                    self.world.write_text(json.dumps({"seq": 0, "behaviors": [], "calls": []}))
-                else:
-                    self.at_landing(REQUIREMENTS_SOURCE="jira", JIRA_KEY="PAY-1")
-                self.set_state(PHASE="finish", **values)
-                reply, report = self.report_reply()
-                self.behave(*([self.fd("RESULT: JIRA_DONE done")] if len(jobs) == 2 else []), reply)
+                self.world.write_text(json.dumps({"seq": 0, "behaviors": [], "calls": []}), encoding="utf-8")
+                self.set_state(PHASE="finish", STEP=step, LAST_JOB=last_job, LAST_JOB_INPUT=link)
+                closing, report = self.report_reply()
+                self.behave(*[self.fd("RESULT: JIRA_DONE done") for _ in sent], closing)
                 self.drive()
                 self.assert_done(report)
-                self.assertEqual(self.jobs(), jobs, self.output)
-                if len(jobs) == 2:
-                    self.assertEqual(self.director_calls()[0], ("jira-close", "https://example.test/pr/3"))
+                self.assertEqual(self.director_calls()[:-1], sent, self.output)
+                self.assertEqual(self.jobs()[-1], "report")
                 self.assertTrue(self.branch_exists(self.main, "feature"))
 
     def test_a_branch_git_will_not_delete_is_shown_and_one_already_deleted_is_left_be(self):
@@ -614,24 +655,21 @@ class Landing(RunBase):
         sh("bash", str(SCRIPTS / "merge-local.sh"), str(self.main), "main", "feature")
         sh("git", "-C", str(self.main), "checkout", "-q", "-b", "elsewhere", self.base)  # the branch is not in HEAD
         self.answer("landed", "merged-local")
-        reply, report = self.report_reply()
-        self.behave(reply)
+        closing, report = self.report_reply()
+        self.behave(closing)
         self.drive()
         self.assert_done(report)
-        self.assertTrue(any(s.startswith("git branch -d feature: error: ") for s in self.says()), self.says())
+        refused = [text for text in self.says() if text.startswith("git branch -d feature: error: ")]
+        self.assertEqual(len(refused), 1, self.says())
         # A driver that comes back to item 6 once the branch is gone says nothing about it.
         sh("git", "-C", str(self.main), "branch", "-q", "-D", "feature")
+        (self.run_dir / "outbox" / f"{self.outbox()[-1]['n']:04d}.json").unlink()  # the DONE: the run is not over
         self.set_state(PHASE="finish", STEP="5 6")
-        n = len(self.outbox())
-        shutil.rmtree(self.run_dir / "outbox")
-        runbox.emit(self.run_dir, "LANDING", str(self.run_dir / "landing.txt"))
-        runbox.request(self.run_dir, "landed", ["merged-local"], answers=1)
-        self.set_state(DELIVERED_ANSWER=1, INBOX_POS=len(self.inbox()))
-        reply, report = self.report_reply()
-        self.behave(reply)
+        closing, report = self.report_reply()
+        self.behave(closing)
         self.drive()
         self.assert_done(report)
-        self.assertEqual([s for s in self.says() if "branch" in s], [], f"{n} {self.items()}")
+        self.assertEqual([text for text in self.says() if "branch" in text], refused)
 
     def test_a_failed_check_script_in_landing_is_shown(self):
         real = common.tool
