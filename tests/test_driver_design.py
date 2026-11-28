@@ -9,11 +9,13 @@ import unittest.mock
 from pathlib import Path
 
 from driver_helpers import SCRIPTS, DriverBase
+from helpers import sh
 
 sys.path.insert(0, str(SCRIPTS))
 import driver  # noqa: E402
 import runbox  # noqa: E402
 import stations  # noqa: E402
+from run_director import quote_path  # noqa: E402
 
 DIRECTOR = "antigravity:big@high"
 GROUND = "antigravity:small@high"
@@ -258,6 +260,163 @@ class Intake(DesignBase):
         self.assertEqual(self.stopped(), ("stopped", "fatal"), self.output)
         self.assertEqual([kind for kind, _ in self.items()], ["FATAL"])
         self.assertEqual(self.routed, [])
+
+
+
+class DesignLoop(DesignBase):
+    def setUp(self):
+        super().setUp()
+        self.concepts = self.tmp / "concepts.md"
+        self.concepts.write_text("concepts\n", encoding="utf-8")
+        self.set_state(DIRECTOR_CONVERSATION_ID="dir_1", DIRECTOR_KEEP_OPEN="yes")
+
+    def reply(self, text, conv="dir_1"):
+        return {"do": "response", "text": text, "conv_id": conv}
+
+    def stop_with_a_relay(self, conv="dir_1"):
+        """The Flight Director's reply that ends the test's drive: a relay, which stops the driver."""
+        return self.reply(f"RESULT: RELAY {self.relay_file()}\n", conv)
+
+    def jobs(self):
+        """The first line of every prompt the Flight Director was sent after its start, and the conversation."""
+        return [(c["prompt"].splitlines()[0], c["conversation"]) for c in self.calls()
+                if c["prompt"].startswith("mission-control Flight Director job")]
+
+    def test_need_runs_the_design_worker_and_sends_the_done_job(self):
+        self.behave(self.reply(f"RESULT: NEED lens {self.concepts}\n"), "write-output", self.stop_with_a_relay())
+        self.calling(lambda d: stations.director(d, "start", job="start", input="none", keep_open=True))
+        self.drive()
+        self.assertEqual(self.stopped(), ("stopped", "needs-user"), self.output)
+        lens = self.calls()[1]
+        self.assertEqual((lens["model"], lens["conversation"]), ("g-high", ""))
+        out = self.run_dir / "lens-1.md"
+        self.assertEqual(self.jobs(), [("mission-control Flight Director job: lens-done", "dir_1")])
+        self.assertEqual((self.st("LAST_JOB"), self.st("LAST_JOB_INPUT")), ("lens-done", str(out)))
+        self.assertEqual([kind for kind, _ in self.items()], ["RELAY"])
+
+    def test_consult_round_trip(self):
+        answer = self.tmp / "answer.md"
+        answer.write_text("Use the strict reading.\n", encoding="utf-8")
+        # The resumed worker is sent only the answer, so the fake is told where its output goes.
+        self.behave(self.reply(f"RESULT: NEED lens {self.concepts}\n"), "ask",
+                    self.reply(f"RESULT: ANSWER {answer}\n"),
+                    {"do": "response", "text": "written\n", "edit": str(self.run_dir / "lens-1.md")},
+                    self.stop_with_a_relay())
+        self.calling(lambda d: stations.director(d, "start", job="start", input="none", keep_open=True))
+        self.drive()
+        self.assertEqual(self.stopped(), ("stopped", "needs-user"), self.output)
+        ask = next((self.run_dir / "asks").glob("design-*.md"))
+        self.assertEqual(self.jobs(), [("mission-control Flight Director job: consult", "dir_1"),
+                                       ("mission-control Flight Director job: lens-done", "dir_1")])
+        self.assertIn(f"Input: {ask}", self.calls()[2]["prompt"])
+        resumed = self.calls()[3]
+        self.assertEqual(resumed["conversation"], "conv_2")
+        self.assertIn("Use the strict reading.", resumed["prompt"])
+        self.assertEqual((self.st("LAST_JOB"), self.st("LAST_JOB_INPUT")),
+                         ("lens-done", str(self.run_dir / "lens-1.md")))
+
+    def test_user_message_noted_sets_docs_moved(self):
+        message = self.relay_file("002-from-user.md", "Also cover the empty case.\n")
+        later = self.relay_file("003-from-user.md", "And the long one.\n")
+        self.set_state(PENDING_MESSAGES=driver.join_messages([message, later]))
+        self.behave(self.reply("RESULT: NOTED\n"))
+        self.calling(lambda d: stations.send_job(d, "user-message", str(message)))
+        self.drive()
+        self.assertEqual(self.stopped(), ("stopped", "done"), self.output)
+        self.assertEqual(driver.pending_messages(self.st()), [str(later)])
+        self.assertEqual(self.st("DOCS_MOVED"), "yes")
+        # The next design call is told the docs moved: the job committed in the docs worktree.
+        (self.docs_wt / "noted.md").write_text("noted\n", encoding="utf-8")
+        sh("git", "-C", str(self.docs_wt), "add", "noted.md")
+        sh("git", "-C", str(self.docs_wt), "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "noted")
+        head = sh("git", "-C", str(self.docs_wt), "rev-parse", "HEAD")
+        self.set_state(STEP="run_design job", DESIGN_PHASE="job", DESIGN_LINE=f"DIRECTOR_JOB lens-done {self.concepts}",
+                       DOCS_HEAD=self.base)
+        self.behave(self.stop_with_a_relay())
+        self.drive()
+        self.assertEqual(self.stopped(), ("stopped", "needs-user"), self.output)
+        self.assertEqual((self.st("DOCS_HEAD"), self.st("DOCS_MOVED")), (head, None))
+        self.assertEqual(self.jobs()[-1], ("mission-control Flight Director job: lens-done", "dir_1"))
+
+    def test_flight_director_lost_starts_a_fallback_and_resends_the_job(self):
+        w = json.loads(self.world.read_text())
+        w["expired_conversations"] = ["dir_1"]
+        self.world.write_text(json.dumps(w))
+        self.behave(self.reply("RESULT: RESUMED\n", "dir_2"), self.stop_with_a_relay("dir_2"))
+        self.calling(lambda d: stations.send_job(d, "lens-done", "/r/lens-1.md"))
+        self.drive()
+        self.assertEqual(self.stopped(), ("stopped", "needs-user"), self.output)
+        lost, fallback, again = self.calls()
+        self.assertEqual(lost["conversation"], "dir_1")
+        self.assertIn("JOB: resume", fallback["prompt"])
+        self.assertEqual(fallback["conversation"], "")
+        self.assertEqual(again["conversation"], "dir_2")
+        self.assertIn("Input: /r/lens-1.md", again["prompt"])
+        self.assertEqual((self.st("LAST_JOB"), self.st("DIRECTOR_CONVERSATION_ID")), ("lens-done", "dir_2"))
+
+    def test_a_design_step_without_a_saved_result_starts_a_fallback(self):
+        self.set_state(STEP="2 design", LAST_JOB="lens-done", LAST_JOB_INPUT="/r/lens-1.md")
+        self.behave(self.reply("RESULT: RESUMED\n", "dir_2"), self.stop_with_a_relay("dir_2"))
+        self.drive()
+        self.assertEqual(self.stopped(), ("stopped", "needs-user"), self.output)
+        self.assertIn("JOB: resume", self.calls()[0]["prompt"])
+        self.assertEqual(self.jobs(), [("mission-control Flight Director job: lens-done", "dir_2")])
+
+    def test_a_saved_result_is_routed_at_the_next_start(self):
+        saved = self.run_dir / "results" / "director-1.md"
+        saved.write_text(f"RESULT: NEED lens {self.concepts}\n", encoding="utf-8")
+        self.set_state(STEP="2 design", LAST_DIRECTOR_RESULT=f"RESULT {saved}")
+        self.behave("write-output", self.stop_with_a_relay())
+        self.drive()
+        self.assertEqual(self.stopped(), ("stopped", "needs-user"), self.output)
+        self.assertEqual(self.jobs(), [("mission-control Flight Director job: lens-done", "dir_1")])
+
+    def test_a_saved_notice_is_shown_once_and_acknowledged_at_the_next_start(self):
+        notice = self.relay_file("notify-001.md", "Starting.\n")
+        saved = self.run_dir / "results" / "director-1.md"
+        saved.write_text(f"RESULT: NOTIFY {notice}\n", encoding="utf-8")
+        for shown_before in (False, True):
+            with self.subTest(shown_before=shown_before):
+                n = len(self.outbox())
+                if shown_before:
+                    runbox.emit(self.run_dir, "NOTIFY", str(notice))
+                self.set_state(STEP="2 design",
+                               LAST_DIRECTOR_RESULT=f"NOTIFY {quote_path(str(notice))} {saved}")
+                self.behave(self.stop_with_a_relay())
+                self.drive()
+                self.assertEqual(self.stopped(), ("stopped", "needs-user"), self.output)
+                self.assertEqual([kind for kind, _ in self.items()[n:]], ["NOTIFY", "RELAY"])
+                self.assertIn("SHOWN.", self.calls()[-1]["prompt"])
+                self.set_state(DELIVERED_ANSWER=self.outbox()[-1]["n"])  # the relay is answered elsewhere
+
+    def test_two_failures_after_plan_approval_ask(self):
+        self.set_state(PHASE="execution", STEP3_PROBED="yes")
+        self.behave("ok", "ok")  # no RESULT line: a failed Flight Director, twice
+        self.calling(lambda d: stations.send_job(d, "escalate", "/r/esc.md"))
+        self.drive()
+        self.assertEqual(self.stopped(), ("stopped", "needs-user"), self.output)
+        (kind, (path, *words)), = self.items()
+        self.assertEqual((kind, words), ("PROMPT", ["retry", "stop"]))
+        self.assertEqual(Path(path).read_text(encoding="utf-8"),
+                         'The Flight Director failed twice on job escalate. Reply "retry" to try again, or "stop" to '
+                         'stop the run.\n')
+        self.assertEqual(len(self.calls()), 2)
+        self.answer("reply-word", "retry")
+        self.behave(self.stop_with_a_relay("dir_9"))
+        self.drive()
+        self.assertEqual(len(self.calls()), 3, self.output)
+        self.assertIn("JOB: escalate", self.calls()[2]["prompt"])
+        self.assertEqual((self.st("JOB_RETRIES"), self.items()[-1][0]), ("0", "RELAY"))
+
+    def test_stop_at_the_failed_twice_prompt_asks_for_the_report(self):
+        self.set_state(PHASE="execution")
+        self.behave("ok", "ok")
+        self.calling(lambda d: stations.send_job(d, "escalate", "/r/esc.md"))
+        self.drive()
+        self.answer("reply-word", "stop")
+        self.drive()
+        self.assertTrue((self.run_dir / "reported").exists(), self.output)  # the test seam's report station ran
+        self.assertEqual(len(self.calls()), 2)
 
 
 if __name__ == "__main__":

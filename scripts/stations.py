@@ -28,6 +28,8 @@ sys.path.insert(0, str(HERE))  # -I drops the script dir from sys.path
 import common  # noqa: E402
 import driver  # noqa: E402
 import probe as probe_loop  # noqa: E402
+import run_design  # noqa: E402
+import runbox  # noqa: E402
 import run_director  # noqa: E402
 from common import result_words, rest_path  # noqa: E402
 
@@ -141,14 +143,133 @@ def _director_lost(driver_, line):
     director_failed(driver_)
 
 
+def _design(r):
+    return r.get("PHASE") == "design"
+
+
+def _step_starts(name):
+    return lambda r: str(r.get("STEP") or "").split()[:1] == [name]
+
+
+def _noted(driver_, saved, words):
+    r = driver_.state()
+    r.set(PENDING_MESSAGES=driver.join_messages(driver.pending_messages(r)[1:]), DOCS_MOVED="yes")
+
+
+def _resumed(driver_, saved, words):
+    r = driver_.state()
+    send_job(driver_, r.need("LAST_JOB"), r.get("LAST_JOB_INPUT") or "none")
+
+
+# The rows of director_result: (word after RESULT:, where the run must be, action(driver, saved, words)). The first
+# row whose word and place match acts; Task 10 adds the rows of the task loop, the final checks and landing.
+RESULT_ROWS = [
+    ("NOTED", lambda r: r.get("LAST_JOB") == "user-message", _noted),
+    ("RESUMED", _design, _resumed),
+    ("NEED", _design, lambda driver_, saved, words: design_advance(driver_, result_path=saved)),
+    ("COMMITTED", _design, lambda driver_, saved, words: design_advance(driver_, result_path=saved)),
+    ("ANSWER", _step_starts("run_design"),
+     lambda driver_, saved, words: design_advance(driver_, answer_path=rest_path(words, 2))),
+]
+
+
 def director_result(driver_, saved):
-    """Act on a settled Flight Director result by its first line and where the run is."""
-    driver_._unrouted(f"result {' '.join(common.first_words(saved))}")
+    """Act on a settled Flight Director result by its first line, RESULT: <WORD> ..., and where the run is. A result
+    no row takes is a failed Flight Director call."""
+    words = common.first_words(saved)
+    word = words[1] if len(words) > 1 and words[0] == "RESULT:" else ""
+    r = driver_.state()
+    for row_word, where, action in RESULT_ROWS:
+        if row_word == word and where(r):
+            action(driver_, saved, words)
+            return
+    r.log(f"Flight Director result not taken here (STEP={r.get('STEP', '')}): {' '.join(words)[:200]}")
+    director_failed(driver_)
+
+
+FAILED_TWICE = 'The Flight Director failed twice on job {job}. Reply "retry" to try again, or "stop" to stop the run.'
 
 
 def director_failed(driver_):
-    """A Flight Director call that was lost, failed, or returned a result no route takes."""
-    driver_._unrouted("director failed")
+    """A Flight Director call that was lost, failed, or returned a result no route takes. In the design phase a
+    fallback Flight Director takes over the conversation ("Flight Director lost"); after plan approval the job is
+    sent once more, and a second failure asks the user ("A fresh Flight Director fails")."""
+    r = driver_.state()
+    if _design(r):
+        # run_director.py leaves LAST_JOB and LAST_JOB_INPUT as they are for job resume: RESUMED sends that job again.
+        director(driver_, "start", job="resume", input="none", keep_open=True)
+        return
+    job = r.need("LAST_JOB")
+    if r.incr("JOB_RETRIES") < 2:
+        send_job(driver_, job, r.get("LAST_JOB_INPUT") or "none")
+        return
+    driver_.ask("director-failed", FAILED_TWICE.format(job=job), ["retry", "stop"])
+
+
+def _failed_twice_answered(driver_, word):
+    if word == "retry":
+        r = driver_.state()
+        r.set(JOB_RETRIES=0)
+        send_job(driver_, r.need("LAST_JOB"), r.get("LAST_JOB_INPUT") or "none")
+    elif word == "stop":
+        driver_.stop_requested = True
+    else:
+        driver_._unrouted(f"prompt director-failed {word}")
+
+
+# -- the design phase
+
+def design_advance(driver_, result_path=None, answer_path=None):
+    """One run_design.py call (Design.advance) and the routing of its status."""
+    moved = driver_.state().get("DOCS_MOVED") == "yes"
+    code, line, _ = common.call(
+        lambda events: run_design.Design(driver_.state_path).advance(result_path, answer_path, moved))
+    if moved:
+        driver_.state().set(DOCS_MOVED=None)  # after the call: moving the heads again is harmless, missing it is not
+    route(driver_, "design", code, line, again=lambda: design_advance(driver_))
+
+
+def _design_job(driver_, line):
+    job = result_words(line)[1]
+    # The input is everything after the job name, unchanged: it may be "failed: <file>", or a path with spaces.
+    send_job(driver_, job, _after(line, f"DIRECTOR_JOB {job}") or "none")
+
+
+def _design_consult(driver_, line):
+    send_job(driver_, "consult", rest_path(result_words(line), 1))
+
+
+def _design_usage(driver_, line):
+    pair = result_words(line)[1]
+    usage(driver_, f"The test launch of {pair}", _after(line, pair), retry="design")
+
+
+def station_design(driver_):
+    """STEP 2 design, entered when a driver starts and the Flight Director's job had no saved result."""
+    director_failed(driver_)
+
+
+def station_design_loop(driver_):
+    """STEP run_design ...: the design loop again, which re-prints a pending job or consult."""
+    design_advance(driver_)
+
+
+def rule_saved_result(driver_):
+    """Rule 8: a Flight Director result was saved and not routed (the driver stopped in between)."""
+    r = driver_.state()
+    saved = str(r.get("LAST_DIRECTOR_RESULT") or "")
+    words = result_words(saved)
+    if words[:1] == ["RESULT"] and Path(rest_path(words, 1)).is_file():
+        r.set(LAST_DIRECTOR_RESULT=None, OPEN_USAGE_PROMPT=None, LAST_DIRECTOR_OP=None, LAST_DIRECTOR_ARG=None)
+        director_result(driver_, rest_path(words, 1))
+        return True
+    if words[:1] == ["NOTIFY"] and len(words) > 2:
+        if not any(item["kind"] == "NOTIFY" and item.get("args") == [words[1]]
+                   for item in runbox.outbox_after(driver_.run_dir, 0)):
+            driver_.emit("NOTIFY", words[1])
+        director(driver_, "notify-ack")
+        return True
+    return False
 
 
 def _repeat_director(driver_, rest):
@@ -262,9 +383,16 @@ ROUTES.update({
     ("probe", "USAGE_LIMIT"): _probe_usage,
     ("probe", "FIX_META"): _probe_fix_meta,
     ("probe", "ERROR"): _error,
+    ("design", "DIRECTOR_JOB"): _design_job,
+    ("design", "CONSULT"): _design_consult,
+    ("design", "USAGE_LIMIT"): _design_usage,
+    ("design", "ERROR"): _error,
 })
-RETRY_CALLS.update({"director": _repeat_director, "probe": _repeat_probe})
-driver.STATIONS.update({"1": station_intake})
+RETRY_CALLS.update({"director": _repeat_director, "probe": _repeat_probe,
+                    "design": lambda driver_, rest: design_advance(driver_)})
+driver.STATIONS.update({"1": station_intake, "2": station_design, "run_design": station_design_loop})
+driver.PROMPTS.update({"director-failed": _failed_twice_answered})
+driver.RULES.update({"saved-result": rule_saved_result})
 
 
 def _deliver_relay(driver_, question, answer):

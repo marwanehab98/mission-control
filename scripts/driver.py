@@ -74,6 +74,9 @@ PROMPTS = {}
 # (kind of the question, kind of the inbox item that answers it) -> handler(driver, question, answer): where an answer
 # to what the Flight Director or a loop asked goes (stations.py fills it).
 DELIVERIES = {}
+# A rule of "where the run is" whose work is a station's (stations.py fills it): name -> rule(driver), which returns
+# true when it applied and did its work. Without one, the rule does not apply.
+RULES = {}
 
 
 def plugin_root():
@@ -362,12 +365,18 @@ class Driver:
                 raise Stop("needs-user")  # nothing is emitted again: attach shows it to a session that continues
             self._hand_on(question, answer)
             return
+        if self._rule("saved-result"):
+            return
         step = str(self.state().get("STEP", ""))
         words = step.split()
         station = STATIONS.get(words[0]) if words else None
         if station is None:
             self._unrouted(f"state STEP={step}")
         station(self)
+
+    def _rule(self, name):
+        rule = RULES.get(name)
+        return bool(rule and rule(self))
 
     def _waiting_question(self):
         """The question the run waits on (see "Questions" above), or None."""
