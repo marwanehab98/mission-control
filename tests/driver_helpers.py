@@ -28,6 +28,7 @@ import runbox  # noqa: E402
 from pairs import Pair, pair_key, parse_pair  # noqa: E402
 
 AUTOPILOT = SCRIPTS / "autopilot.py"
+DECK = SKILL / "animation" / "play.py"
 STATIONS = SKILL / "tests" / "stations_for_tests.py"
 
 # Stands in for a command that only looks at the lock, or a driver on its way out: it takes the run's lock file, says
@@ -150,7 +151,9 @@ class DriverBase(helpers.Base):
         found = []
         for line in out.splitlines():
             pid, _, command = line.strip().partition(" ")
-            if ("autopilot.py" in command or "play.py" in command) and any(f in command for f in folders):
+            # By the scripts' whole paths: the run folder's own path may hold their names (run_all.sh's temp folders
+            # are named after the test modules).
+            if any(str(s) in command for s in (AUTOPILOT, DECK)) and any(f in command for f in folders):
                 found.append((int(pid), command.strip()))
         return found
 

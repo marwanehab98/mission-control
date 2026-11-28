@@ -111,7 +111,7 @@ class Start(AutopilotBase):
         self.assertEqual([p.returncode for p in procs], [0, 0], lines)
         pid = runbox.driver_pid(self.run_dir)
         self.assertEqual(lines, [f"RUNNING {pid}", f"STARTED {pid}"], self.driver_log())
-        self.wait_until(lambda: [p for p, c in self.run_processes() if "autopilot.py" in c] == [pid],
+        self.wait_until(lambda: [p for p, c in self.run_processes() if str(AUTOPILOT) in c] == [pid],
                         "the other driver to give up")
 
     def test_a_driver_that_stops_at_once_was_still_started(self):
