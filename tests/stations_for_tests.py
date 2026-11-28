@@ -11,7 +11,11 @@ one has got to its sleep.
   report   writes <RUN_DIR>/reported; then the driver stops, done. With TEST_REPORT_WORKS set it runs one worker
            first; with TEST_REPORT_TURNS=<n> it returns n-1 times before it stops
   read     waits for a new request, reads the inbox and sleeps, so a test can kill a driver that has read a request
-           and not yet acted on it
+           and not yet acted on it. With TEST_ASK set it first asks the question "test"
+  logs     writes a [progress] line, as a driver at work does, then sleeps as idle does
+  settles  records that a step settled, then sleeps as idle does
+
+The prompt "test" writes the word it was answered with to <RUN_DIR>/answered; then the driver stops, done.
   done     the driver stops, done
 """
 import json
@@ -48,6 +52,7 @@ def work(d, label):
     if code != 0:
         d.emit("ERROR", line.removeprefix("ERROR "))
         raise driver.Stop("error")
+    d.settled()
 
 
 def station_t(d):
@@ -97,6 +102,10 @@ def report(d):
 
 
 def read_then_sleep(d):
+    if d.state().get("TEST_ASK"):
+        d.state().set(TEST_ASK=None)
+        d.emit("PROMPT", str(d.run_dir / "question.md"), "yes", "no")
+        d.state().set(DRIVER_PROMPT="test")
     deadline = time.monotonic() + 20
     while not runbox.inbox_after(d.run_dir, int(d.state().get("INBOX_POS", "0"))):
         if time.monotonic() > deadline:
@@ -107,5 +116,24 @@ def read_then_sleep(d):
     time.sleep(sleep_seconds(d))
 
 
+def logs_then_sleep(d):
+    d.state().log("the test station is at work")
+    trace(d, "logs")
+    time.sleep(sleep_seconds(d))
+
+
+def settles_then_sleeps(d):
+    d.settled()
+    trace(d, "settles")
+    time.sleep(sleep_seconds(d))
+
+
+def answered(d, word):
+    (d.run_dir / "answered").write_text(f"{word}\n", encoding="utf-8")
+    raise driver.Stop("done")
+
+
 driver.STATIONS.update({"t": station_t, "t2": station_t2, "sleep": sleeping_worker, "idle": idle, "report": report,
-                        "done": done, "read": read_then_sleep})
+                        "done": done, "read": read_then_sleep, "logs": logs_then_sleep,
+                        "settles": settles_then_sleeps})
+driver.PROMPTS.update({"test": answered})

@@ -410,6 +410,201 @@ class StopRequests(DriverBase):
         self.assertEqual(self.calls(), [])
 
 
+class Crashes(DriverBase):
+    def setUp(self):
+        super().setUp()
+        self.log = self.run_dir / "logs" / "driver.log"
+
+    def kill_once_it_reaches(self, proc, station, times=1):
+        self.wait_until(lambda: self.trace().count(station) == times, f"the {station} station, time {times}")
+        proc.kill()
+        proc.wait(timeout=10)
+
+    def crash_prompts(self):
+        return [item for item in self.outbox() if item["kind"] == "PROMPT"]
+
+    def test_a_killed_driver_is_counted_and_the_second_crash_asks(self):
+        self.set_state(STEP="sleep")
+        first = self.drive_process()
+        self.wait_until(lambda: len(self.calls()) == 1, "the first worker")
+        first.kill()
+        first.wait(timeout=10)
+        self.assertEqual(self.stopped(), ("running", ""))
+        orphan = int(self.st("WORKER_PID"))
+        second = self.drive_process()
+        self.wait_until(lambda: len(self.calls()) == 2, "the second driver's worker")
+        self.assertEqual(self.st("DRIVER_CRASHES"), "1")
+        self.assertEqual(self.stopped(), ("running", ""))
+        self.assertEqual(self.crash_prompts(), [])
+        self.assertFalse(common._group_alive(orphan), "the killed driver's worker still runs")
+        second.kill()
+        second.wait(timeout=10)
+        third = self.drive_process()
+        self.assertEqual(third.wait(timeout=30), 0, third.output.read_text())
+        self.assertEqual(self.stopped(), ("stopped", "needs-user"))
+        [prompt] = self.crash_prompts()
+        self.assertEqual(prompt["args"][1:], ["retry", "stop"])
+        self.assertEqual(Path(prompt["args"][0]).read_text(encoding="utf-8"),
+                         "The run's driver stopped unexpectedly twice in a row, so it was not started a third time. "
+                         f"Its log is {self.log}. If this follows every start, your harness may be stopping background "
+                         'processes. Reply "retry" to start it again, or "stop" to end the run.\n')
+        self.assertEqual((self.st("DRIVER_PROMPT"), self.st("DRIVER_CRASHES"), len(self.calls())), ("crash", "2", 2))
+
+    def asked_after_two_crashes(self):
+        """A driver that asked the crash prompt, as after a second crash in a row."""
+        self.set_state(STEP="done", DRIVER_CRASHES=1)
+        runbox.write_driver(self.run_dir, pid=1, state="running")
+        self.drive()
+        self.assertEqual(self.stopped(), ("stopped", "needs-user"), self.output)
+        self.assertEqual([p["args"][1:] for p in self.crash_prompts()], [["retry", "stop"]])
+        self.assertEqual(self.trace(), [])
+
+    def test_retry_at_the_crash_prompt_resets_the_count(self):
+        self.asked_after_two_crashes()
+        self.answer("reply-word", "retry")
+        self.drive()
+        self.assertEqual((self.st("DRIVER_CRASHES"), self.st("DRIVER_PROMPT")), ("0", None), self.output)
+        self.assertEqual((self.trace(), self.stopped()), (["done"], ("stopped", "done")))
+        self.assertEqual(len(self.crash_prompts()), 1)
+
+    def test_stop_at_the_crash_prompt_goes_to_the_report(self):
+        self.asked_after_two_crashes()
+        self.answer("reply-word", "stop")
+        self.drive()
+        self.assertEqual((self.trace(), self.stopped()), (["report"], ("stopped", "done")), self.output)
+
+    def test_a_word_the_crash_prompt_does_not_take_is_an_error(self):
+        self.asked_after_two_crashes()
+        self.answer("reply-word", "later")
+        self.drive()
+        self.assertEqual(self.items()[-1], ("ERROR", ["UNROUTED prompt crash later"]), self.output)
+        self.assertEqual((self.trace(), self.stopped()), ([], ("stopped", "error")))
+
+    def test_a_question_that_is_open_keeps_the_crash_prompt_back(self):
+        self.set_state(STEP="done", DRIVER_CRASHES=1)
+        runbox.write_driver(self.run_dir, pid=1, state="running")
+        runbox.emit(self.run_dir, "RELAY", "/r/001-to-user.md")
+        self.drive()
+        self.assertEqual((self.stopped(), self.st("DRIVER_CRASHES")), (("stopped", "needs-user"), "2"), self.output)
+        self.assertEqual([r["kind"] for r in self.outbox()], ["RELAY"])
+
+    def test_a_crash_is_counted_only_after_a_driver_that_gave_no_reason(self):
+        self.set_state(STEP="done")
+        for previous, crashes in (("stopped", None), ("running", "1"), ("stopped", "1")):
+            with self.subTest(previous=previous):
+                runbox.write_driver(self.run_dir, pid=1, state=previous)
+                self.drive()
+                self.assertEqual(self.st("DRIVER_CRASHES"), crashes, self.output)
+
+    def test_progress_lines_at_start_up_do_not_reset_the_count(self):
+        self.set_state(STEP="logs")
+        self.kill_once_it_reaches(self.drive_process(), "logs", 1)
+        self.kill_once_it_reaches(self.drive_process(), "logs", 2)
+        self.assertEqual(self.progress().count("the test station is at work"), 2)
+        third = self.drive_process()
+        self.assertEqual(third.wait(timeout=30), 0, third.output.read_text())
+        self.assertEqual((self.stopped(), len(self.crash_prompts())), (("stopped", "needs-user"), 1))
+
+    def test_a_settled_step_resets_the_count(self):
+        self.set_state(STEP="settles")
+        for times in (1, 2, 3):
+            self.kill_once_it_reaches(self.drive_process(), "settles", times)
+        self.assertEqual((self.st("DRIVER_CRASHES"), self.crash_prompts()), ("0", []))
+
+    def test_a_worker_that_returns_its_result_settles_the_step(self):
+        self.set_state(DRIVER_CRASHES=1)
+        self.drive()
+        self.assertEqual((self.st("DRIVER_CRASHES"), self.stopped()), ("0", ("stopped", "done")), self.output)
+
+
+class Questions(DriverBase):
+    """The question a run waits on, and handing its answer to what asked it."""
+
+    def setUp(self):
+        super().setUp()
+        self.set_state(STEP="done")
+
+    def answered(self):
+        mark = self.run_dir / "answered"
+        text = mark.read_text(encoding="utf-8") if mark.exists() else None
+        mark.unlink(missing_ok=True)
+        return text
+
+    def ask_test(self, d, text="Pick one.", words=("yes", "no")):
+        with self.assertRaises(driver.Stop) as got:
+            d.ask("test", text, list(words))
+        self.assertEqual(got.exception.reason, "needs-user")
+
+    def test_the_driver_can_say_and_ask(self):
+        d = driver.Driver(self.state)
+        d.say("Merged task 01.")
+        self.ask_test(d, "Go on?\n\n")
+        say, prompt = self.outbox()
+        self.assertEqual((say["kind"], say["args"], say["awaits"]), ("SAY", ["Merged task 01."], False))
+        self.assertEqual((prompt["kind"], prompt["args"][1:], prompt["awaits"]), ("PROMPT", ["yes", "no"], True))
+        self.assertEqual(Path(prompt["args"][0]).read_text(encoding="utf-8"), "Go on?\n")
+        self.assertEqual(self.st("DRIVER_PROMPT"), "test")
+
+    def test_an_answer_is_handed_to_the_prompt_that_asked_once(self):
+        runbox.emit(self.run_dir, "RELAY", "/r/an-older-question-given-up.md")
+        self.ask_test(driver.Driver(self.state))
+        self.answer("reply-word", "no")
+        self.drive()
+        self.assertEqual((self.answered(), self.st("DRIVER_PROMPT")), ("no\n", None), self.output)
+        self.drive()
+        self.assertEqual((self.answered(), self.trace(), self.stopped()), (None, ["done"], ("stopped", "done")),
+                         self.output)
+
+    def test_an_answer_not_read_yet_leaves_the_question_waiting_for_the_next_driver(self):
+        self.ask_test(driver.Driver(self.state))
+        self.answer("reply-word", "yes")
+        with self.assertRaises(driver.Stop) as got:
+            driver.Driver(self.state).where()  # it has not read the inbox since the answer was written
+        self.assertEqual((got.exception.reason, self.st("INBOX_POS")), ("needs-user", None))
+        self.drive()
+        self.assertEqual(self.answered(), "yes\n", self.output)
+
+    def test_an_answer_read_by_a_driver_that_was_killed_is_handed_on_by_the_next(self):
+        self.set_state(STEP="read", TEST_ASK="yes")
+        proc = self.drive_process()
+        self.wait_until(lambda: self.outbox(), "the question")
+        self.answer("reply-word", "yes")
+        self.wait_until(lambda: "read" in self.trace(), "the driver to read the answer")
+        proc.kill()
+        proc.wait(timeout=10)
+        self.assertEqual(self.answered(), None)
+        self.drive()
+        self.assertEqual((self.answered(), self.stopped()), ("yes\n", ("stopped", "done")), self.output)
+
+    def test_an_answer_no_route_takes_is_an_error(self):
+        # Answers to what the Flight Director and the loops ask have no route yet.
+        for kind, request, args in (("RELAY", "reply-file", ["/r/001-from-user.md"]),
+                                    ("LANDING", "landed", ["kept"]), ("PROMPT", "reply-word", ["retry"])):
+            with self.subTest(kind=kind):
+                n = len(self.outbox())
+                runbox.emit(self.run_dir, kind, "/r/x.md", "retry")
+                self.answer(request, *args)
+                self.drive()
+                self.assertEqual(self.items()[n + 1:], [("ERROR", [f"UNROUTED answer {kind}"])], self.output)
+                self.assertEqual(self.stopped(), ("stopped", "error"))
+
+    def test_a_loops_prompt_is_not_answered_by_a_prompt_the_driver_once_asked(self):
+        self.set_state(DRIVER_PROMPT="crash")  # asked, and given up: a stop came instead of an answer
+
+        def loop_prompt(d):
+            d.emit("PROMPT", "/r/loop.md", "retry", "stop")
+            raise driver.Stop("needs-user")
+
+        driver.STATIONS["loop"] = loop_prompt
+        self.set_state(STEP="loop")
+        self.drive()
+        self.assertIsNone(self.st("DRIVER_PROMPT"))
+        self.answer("reply-word", "stop")
+        self.drive()
+        self.assertEqual(self.items()[-1], ("ERROR", ["UNROUTED answer PROMPT"]), self.output)
+        self.assertEqual(self.trace(), [])
+
+
 class PluginVersion(unittest.TestCase):
     def test_version_comes_from_the_manifest_then_the_version_file(self):
         cases = [

@@ -21,10 +21,22 @@ pairs with a recorded launch style (common.strict_launch).
 Output: `ERROR RUN_BUSY ...` or `ERROR MISSING_FILE <state>` when it cannot hold the run, and then it writes nothing.
 Driver.run always returns 0; everything else is in driver.json and the outbox.
 
+Crashes: a driver that ends without recording why (killed, or the machine stopped) leaves driver.json saying
+"running". The next one adds 1 to DRIVER_CRASHES; Driver.settled puts it back to 0. At 2, with no question waiting,
+the driver asks whether to carry on (the prompt "crash") instead of running on.
+
+Questions: the newest outbox item that awaits an answer is the question the run waits on until a driver has handed its
+answer on (DELIVERED_ANSWER); an older one still unanswered was given up, since a driver stops at every question it
+asks. runbox.open_question is not enough here: it leaves out a question as soon as the inbox answers it, which is just
+when the answer is to be handed on. An answer goes to PROMPTS[DRIVER_PROMPT] when the driver asked the question itself
+(Driver.ask), else to Driver.deliver.
+
 State keys it writes: STATE_VERSION; INBOX_POS; PENDING_MESSAGES (the paths of messages not yet sent, separated by
 spaces and quoted as shell words, since a run folder's path may contain a space: pending_messages reads them);
-AFTER_LIMIT; LISTENER_LABEL (the label of the session that last attached); and STOP_REQUESTED and FALLBACK_REQUESTED
-(a request read from the inbox that a driver killed before it acted on it must leave to the next one).
+AFTER_LIMIT; DRIVER_CRASHES; and, for its own bookkeeping, LISTENER_LABEL (the label of the session that last
+attached), DRIVER_PROMPT (the name of a prompt it asked itself), DELIVERED_ANSWER (the number of the last question
+whose answer it handed on), and STOP_REQUESTED and FALLBACK_REQUESTED (a request read from the inbox that a driver
+killed before it acted on it must leave to the next one).
 
 For tests only: when MISSION_CONTROL_TEST_STATIONS names a Python file, Driver.run runs it with runpy.run_path before
 it first looks where the run is, with this module as the global `driver`, so that a test can register stations in a
@@ -50,6 +62,10 @@ from run_director import quote_path  # noqa: E402
 STATE_VERSION = 2  # the state of a run a driver has started; a state without it is a 1.6.0 run
 TEST_STATIONS = "MISSION_CONTROL_TEST_STATIONS"
 BUSY_RETRY = 0.5  # seconds the run may look held before a driver gives up (runbox.driver_pid takes the lock briefly)
+CRASH_LIMIT = 2  # crashes in a row, with no settled step between them, at which the user is asked before running on
+CRASH_PROMPT = ("The run's driver stopped unexpectedly twice in a row, so it was not started a third time. Its log is "
+                "{log}. If this follows every start, your harness may be stopping background processes. Reply "
+                '"retry" to start it again, or "stop" to end the run.')
 
 # The first word of STEP, or "report" -> station(driver). A station does one piece of work and returns, or raises Stop.
 STATIONS = {}
@@ -84,6 +100,11 @@ class Stop(Exception):
             raise ValueError(f"unknown stop reason {reason!r}")
         super().__init__(reason, detail)
         self.reason, self.detail = reason, detail
+
+
+def newest_question(run_dir):
+    """The newest outbox item that awaits an answer, answered or not, or None."""
+    return next((item for item in reversed(runbox.outbox_after(run_dir, 0)) if item.get("awaits")), None)
 
 
 def pending_messages(state):
@@ -206,6 +227,9 @@ class Driver:
             runbox.check_settings(self.state().s)
         except runbox.BadSetting as bad:
             raise Stop(*self._failed(str(bad)[len("ERROR "):])) from None
+        previous = runbox.read_driver(self.run_dir)
+        if previous is not None and previous.get("state") == "running":  # it ended without saying why
+            self.state().incr("DRIVER_CRASHES")
         if self.state().get("STATE_VERSION") is None:
             self.adopted = True
             self.state().set(STATE_VERSION=STATE_VERSION)
@@ -213,6 +237,8 @@ class Driver:
         common.launch_hook, common.strict_launch = self.launch_decision, True
         common.yield_hook = lambda: bool(pending_messages(self.state()))
         self.read_inbox()
+        if _number(self.state().get("DRIVER_CRASHES")) >= CRASH_LIMIT and self._waiting_question() is None:
+            self.ask("crash", CRASH_PROMPT.format(log=self.run_dir / "logs" / "driver.log"), ["retry", "stop"])
         seam = os.environ.get(TEST_STATIONS)
         if seam:
             runpy.run_path(seam, init_globals={"driver": sys.modules[__name__]})
@@ -225,7 +251,26 @@ class Driver:
 
     def emit(self, kind, *args):
         """Write the next outbox item and return its number."""
+        if kind in runbox.AWAITING_KINDS and self.state().get("DRIVER_PROMPT"):
+            # This question is not one the driver asked itself: a prompt of its own, given up, takes no answer to it.
+            self.state().set(DRIVER_PROMPT=None)
         return runbox.emit(self.run_dir, kind, *args)
+
+    def say(self, text):
+        """A line for the user that asks nothing."""
+        self.emit("SAY", text)
+
+    def ask(self, name, text, words):
+        """Ask a question of the driver's own and stop: PROMPTS[name] gets the word the user replies."""
+        r = self.state()
+        path = common.write_prompt(r, text)
+        r.set(DRIVER_PROMPT=name)  # before the question: a driver killed between the two asks it again
+        runbox.emit(self.run_dir, "PROMPT", str(path), *words)  # not self.emit, which drops DRIVER_PROMPT
+        raise Stop("needs-user")
+
+    def settled(self):
+        """A step settled: a loop or a Flight Director call returned a status other than ERROR."""
+        self.state().set(DRIVER_CRASHES=0)
 
     # -- the requests
 
@@ -294,14 +339,53 @@ class Driver:
         if self.stop_requested:
             self._report()
             return
-        if runbox.open_question(self.run_dir) is not None:
-            raise Stop("needs-user")  # the session that follows the run has it (attach sees to that)
+        question = self._waiting_question()
+        if question is not None:
+            answer = self._answer_to(question)
+            if answer is None:
+                raise Stop("needs-user")  # nothing is emitted again: attach shows it to a session that continues
+            self._hand_on(question, answer)
+            return
         step = str(self.state().get("STEP", ""))
         words = step.split()
         station = STATIONS.get(words[0]) if words else None
         if station is None:
             self._unrouted(f"state STEP={step}")
         station(self)
+
+    def _waiting_question(self):
+        """The question the run waits on (see "Questions" above), or None."""
+        question = newest_question(self.run_dir)
+        if question is None or question["n"] <= _number(self.state().get("DELIVERED_ANSWER")):
+            return None
+        return question
+
+    def _answer_to(self, question):
+        """The answer to hand on: one this driver read, or one a driver before it read (INBOX_POS is past it) and was
+        stopped or killed before it handed on. One no driver has read yet waits for the next read: the session is told
+        STOPPED pending and starts a driver again."""
+        answer = self.answers.get(question["n"])
+        if answer is None:
+            answer = runbox.answer_for(self.run_dir, question["n"])
+            if answer is not None and answer["n"] > _number(self.state().get("INBOX_POS")):
+                return None
+        return answer
+
+    def _hand_on(self, question, answer):
+        r = self.state()
+        name = r.get("DRIVER_PROMPT") if question["kind"] == "PROMPT" else None
+        r.set(DELIVERED_ANSWER=question["n"], **({"DRIVER_PROMPT": None} if name else {}))
+        if not name:
+            self.deliver(question, answer)
+            return
+        handler = PROMPTS.get(name)
+        if handler is None:
+            self._unrouted(f"prompt {name}")
+        handler(self, (answer.get("args") or [""])[0])
+
+    def deliver(self, question, answer):
+        """Hand an answer to what the Flight Director or a loop asked. No route takes one yet."""
+        self._unrouted(f"answer {question['kind']}")
 
     def _report(self):
         """The report station, for a run that was asked to stop. While it runs, its own workers may start: the report
@@ -323,3 +407,16 @@ class Driver:
     def _unrouted(self, what):
         """Nothing is guessed: a status or a state with no route stops the driver."""
         raise Stop(*self._failed(_one_line(f"UNROUTED {what}")))
+
+
+def _crash_answered(d, word):
+    """The answer to the prompt "crash": run on, or end the run."""
+    if word == "retry":
+        d.state().set(DRIVER_CRASHES=0)
+    elif word == "stop":
+        d.stop_requested = True
+    else:
+        d._unrouted(f"prompt crash {word}")
+
+
+PROMPTS["crash"] = _crash_answered
