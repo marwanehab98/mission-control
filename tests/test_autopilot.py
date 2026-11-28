@@ -1,5 +1,6 @@
-"""Tests for scripts/autopilot.py, every command run as a subprocess, as a session runs it. Two tests of what two
-commands do at the same moment call into the module, to hold one of them in the window the other could slip into.
+"""Tests for scripts/autopilot.py, every command run as a subprocess, as a session runs it. A few call into the module:
+to hold one command in the window another could slip into, when two run at the same moment, and to label a session no
+harness is found for.
 Run: bash tests/run_all.sh"""
 import argparse
 import json
