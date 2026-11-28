@@ -805,6 +805,16 @@ class TheOwedTestLaunch(UsageBase):
             self.drive()
             self.assertEqual(len(self.calls()) + len(self.claude_calls()), after, self.output)
 
+    def start_alone(self, d):
+        """Driver._start by itself, which Driver.run would also undo: its hooks are put back after the test."""
+        hooks = common.launch_hook, common.strict_launch, common.yield_hook
+
+        def restore():
+            common.launch_hook, common.strict_launch, common.yield_hook = hooks
+
+        self.addCleanup(restore)
+        d._start({"pid": os.getpid(), "plugin": "x", "skill_dir": "x", "started": "x"})
+
     def test_it_is_recorded_with_the_request_that_owes_it(self):
         # In one write: a driver killed at any moment after it read the attach still leaves the launch owed.
         class Killed(BaseException):
@@ -820,8 +830,16 @@ class TheOwedTestLaunch(UsageBase):
 
         d = driver.Driver(self.state)
         with unittest.mock.patch.object(common.Run, "set", set_), self.assertRaises(Killed):
-            d._start({"pid": os.getpid(), "plugin": "x", "skill_dir": "x", "started": "x"})
+            self.start_alone(d)
         self.assertEqual(self.st("RESUME_PROBE_OWED"), "yes")
+
+    def test_a_start_that_cannot_read_the_inbox_is_over_all_the_same(self):
+        (self.run_dir / "inbox").mkdir(exist_ok=True)
+        (self.run_dir / "inbox" / "0001.json").write_text('{"v": 1, "ki', encoding="utf-8")
+        d = driver.Driver(self.state)
+        with unittest.mock.patch.object(runbox, "READ_GRACE", 0.2), self.assertRaises(driver.Stop):
+            self.start_alone(d)
+        self.assertFalse(d.starting)  # an attach read after this is not a start's, and owes no test launch
 
 
 if __name__ == "__main__":

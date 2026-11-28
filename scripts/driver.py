@@ -274,8 +274,10 @@ class Driver:
         common.launch_hook, common.strict_launch = self.launch_decision, True
         common.yield_hook = self.message_waits
         self.starting = True
-        self.read_inbox()
-        self.starting = False
+        try:
+            self.read_inbox()
+        finally:
+            self.starting = False
         if _number(self.state().get("DRIVER_CRASHES")) >= CRASH_LIMIT and self._waiting_question() is None:
             self.ask("crash", CRASH_PROMPT.format(log=self.run_dir / "logs" / "driver.log"), ["retry", "stop"])
         seam = os.environ.get(TEST_STATIONS)
