@@ -77,6 +77,14 @@ class UsageBase(test_driver_run.RunBase):
                  for line in meta.read_text(encoding="utf-8").splitlines()]
         meta.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
+    def one_pair(self):
+        """Every pick and reviewer on PAIR, with the Crew's top effort the same pair: the resume set is that one pair,
+        so a single test launch pays what a run owes."""
+        for tid in ("01", "02"):
+            self.on_claude(tid, "REVIEW_1")
+            self.on_claude(tid, "REVIEW_2")
+        self.set_state(ROLE_DIRECTOR=PAIR, ROLE_SAFETY=PAIR, CREW_TOP="high", GROUND_CREW_PAIR=PAIR)
+
     def one_task(self):
         (self.run_dir / "queue.txt").write_text("01\n", encoding="utf-8")
 
@@ -781,6 +789,28 @@ class TheOwedTestLaunch(UsageBase):
         self.assert_stopped("limit")
         self.assertEqual((len(self.claude_calls()), self.calls()), (2, []), self.output)
         self.assert_owed_launch_comes_first()
+
+    def test_a_limit_at_it_is_paid_by_its_one_repeat(self):
+        # Limited and waited out, the resume set's launch is repeated as it was made: with --if-changed and without
+        # settling a step. That one call pays what the run owes, so no other follows it.
+        self.one_pair()
+        self.set_state(STEP="done", PHASE="done", DRIVER_CRASHES=1)
+        self.attach_after_an_update()
+        self.claude(OVERLOADED, "ok")
+        calls, real = [], probe.run_advance
+
+        def run_advance(r, set_name, one, moved=False, if_changed=False):
+            calls.append((set_name, if_changed))
+            return real(r, set_name, one, moved, if_changed)
+
+        done = {"done": lambda d: (_ for _ in ()).throw(driver.Stop("done"))}
+        with unittest.mock.patch.object(probe, "run_advance", run_advance), \
+                unittest.mock.patch.dict(driver.STATIONS, done):
+            self.drive()
+        self.assert_stopped("done")
+        self.assertEqual(calls, [("resume", True), ("resume", True)], self.output)
+        self.assertEqual((len(self.claude_calls()), self.calls()), (2, []), self.output)  # one after the wait
+        self.assertEqual((self.st("DRIVER_CRASHES"), self.st("RESUME_PROBE_OWED")), ("1", None), self.output)
 
     def test_it_is_owed_until_it_has_passed_and_no_longer(self):
         self.set_state(STEP="done", PHASE="done")

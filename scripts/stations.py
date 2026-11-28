@@ -399,6 +399,9 @@ def _probe_fix_meta(driver_, line):
 
 def _repeat_probe(driver_, rest):
     set_name, _, one = rest.partition(" ")
+    if set_name == "resume":
+        _resume_probe(driver_)  # the same call again, so that this one pays what the run owes
+        return
     after_switch = set_name == "step1" and driver_.state().get("SWITCH_PROBE") == "yes"
     probe(driver_, set_name, one or None, failed=SWITCH_FAILED if after_switch else INTAKE_FAILED)
 
@@ -428,12 +431,20 @@ def rule_test_launch(driver_):
     r = driver_.state()
     if r.get("RESUME_PROBE_OWED") != "yes" or _limit_pending(r):
         return False
-    # Part of starting up, so it does not settle a step: a driver killed soon after every start must still be caught
-    # by its second crash. Then the run carries on from where it is.
-    if probe(driver_, "resume", if_changed=True, settle=False) != "PROBED":
-        return True  # a usage limit that was waited out: the rules are tried again, since a stop may have ended it
-    driver_.state().set(RESUME_PROBE_OWED=None)
-    return False
+    # Passed, the run carries on from where it is. Any other return is from a usage limit that was waited out (whose
+    # retry pays the debt when it passes): the rules are tried again, since a stop may have ended that wait.
+    return _resume_probe(driver_) != "PROBED"
+
+
+def _resume_probe(driver_):
+    """The resume set's test launch, which pays what RESUME_PROBE_OWED records once it passes. It is made with
+    --if-changed, and it is part of starting up, so it does not settle a step: a driver killed soon after every start
+    must still be caught by its second crash. A usage limit's retry makes it again just so (_repeat_probe). Returns the
+    first word of its status."""
+    status = probe(driver_, "resume", if_changed=True, settle=False)
+    if status == "PROBED":
+        driver_.state().set(RESUME_PROBE_OWED=None)
+    return status
 
 
 def rule_message(driver_):
