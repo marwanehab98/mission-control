@@ -592,9 +592,18 @@ class Attaching(AutopilotBase):
         self.stopped_for()
         self.hold_lock(3, name=".watch.lock")  # an earlier wait of the same session, on its way out
         queued = self.background("wait")
-        time.sleep(1)  # it has started, and waits for the lock
+        self.wait_until(lambda: self.has_open(queued.pid, self.run_dir / ".watch.lock"), "the wait to wait its turn")
         self.expect("attach", "ATTACHED")
         self.assertEqual(self.lines_of(queued), ["TAKEN_OVER"])
+
+    @staticmethod
+    def has_open(pid, path):
+        """Whether the process has the file open; where /proc cannot say, a second is given for it to open it."""
+        fds = Path(f"/proc/{pid}/fd")
+        if not fds.is_dir():
+            time.sleep(1)
+            return True
+        return any(os.readlink(fd) == str(path.resolve()) for fd in fds.iterdir())
 
     def test_attach_moves_delivery_back_to_the_open_question(self):
         self.set_state(STEP="done")
