@@ -54,10 +54,9 @@ class CostRoles(unittest.TestCase):
 
 class Templates(unittest.TestCase):
     def test_every_template_is_a_kinds_template_or_a_fragment(self):
-        unwritten = {"handoff.txt"}  # listed as a fragment before the file exists
-        found = {p.name for p in TEMPLATES.iterdir()} - unwritten
+        found = {p.name for p in TEMPLATES.iterdir()}
         listed = {name for k in kinds.KINDS for name in k.templates} | set(kinds.FRAGMENTS)
-        self.assertEqual(found, listed - unwritten)
+        self.assertEqual(found, listed)
 
     def test_every_kinds_template_exists(self):
         for k in kinds.KINDS:

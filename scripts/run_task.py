@@ -157,6 +157,69 @@ def gate_summary(log):
     return "".join(parts)
 
 
+# ---------------------------------------------------------------- an interrupted Crew round
+
+HANDOFF_CHARS = 4000
+HANDOFF_COMMITS, HANDOFF_CHANGES, HANDOFF_SEEN = 30, 50, 15
+
+
+def round_tags(tag):
+    """The worker tags of the round whose spec has the stem `tag`: its worker's, and a resumed worker's."""
+    return tag, f"{tag}-resume"
+
+
+def progress_lines(run):
+    """progress.log's lines; none when it cannot be read. A killed writer may leave its last line half written."""
+    try:
+        return (run.run_dir / "progress.log").read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+
+
+def handoff_note(run, t, why, tag):
+    """What a new worker is told about an interrupted round of task t, whose spec has the stem `tag` and whose worker
+    stopped because `why`; None when there is nothing to hand over (no worker of the round had started, and the
+    worktree is clean). It is built from git and progress.log only, and cut to HANDOFF_CHARS characters."""
+    meta = read_meta(run.task_file(t, ".meta"))
+    wt = run.repo_impl(meta.get("REPO") if run.is_multi_repo else None)
+    names = "|".join(re.escape(x) for x in round_tags(tag))
+    # Only the lines the runner writes about a worker, by the name they start with: what a worker says may quote
+    # another's.
+    named = re.compile(rf"\d\d:\d\d:\d\d \[worker(?: \+\d+s\]|\] start) (?:{names})[ :]")
+    started = re.compile(rf"\d\d:\d\d:\d\d \[worker\] start (?:{names}) \(")
+    lines = progress_lines(run)
+    dirty = git_lines(wt, "status", "--porcelain")
+    if not dirty and not any(started.match(line) for line in lines):
+        return None
+    base = run.get(f"BASE_SHA_{t}")
+
+    def listed(found):
+        return "\n".join(found) or "none"
+
+    commits = git_lines(wt, "log", "--oneline", f"-{HANDOFF_COMMITS}", f"{base}..HEAD") if base else []
+    text = "\n".join([
+        f"Task {t}: {meta.get('TITLE', '')}",
+        f"The previous worker on this round stopped because {why}.",
+        f"Commits since the task began (git log --oneline {base}..HEAD, at most {HANDOFF_COMMITS}):",
+        listed(commits),
+        f"Uncommitted changes (git status --short, at most {HANDOFF_CHANGES}):",
+        listed(git_lines(wt, "status", "--short")[:HANDOFF_CHANGES]),
+        f"What the previous worker was last seen doing (the last {HANDOFF_SEEN} lines in progress.log that name one "
+        "of the round's tags):",
+        listed([line for line in lines if named.match(line)][-HANDOFF_SEEN:]),
+    ]) + "\n"
+    return text[:HANDOFF_CHARS]
+
+
+def git_lines(wt, *args):
+    """A git command's output lines as they are (common.git strips the whole output, and with it the first line's
+    leading space, which `status --short` means something by)."""
+    done = run(["git", "-C", wt, *args])
+    if done.returncode:
+        raise Done(ERROR, f"ERROR GIT {' '.join(args)}: {' '.join(done.stderr.split())[:500]}")
+    return done.stdout.splitlines()
+
+
 # ---------------------------------------------------------------- the loop
 
 class Loop:

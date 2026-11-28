@@ -1,0 +1,3 @@
+
+A previous worker on this task was interrupted. Its work is still in this worktree. Do not redo what is committed. Look at the uncommitted changes first (git status, git diff), keep what is right, discard what is not, and then carry on with the task above.
+{{FILE:HANDOFF}}
