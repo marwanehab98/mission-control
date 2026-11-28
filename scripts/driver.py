@@ -71,6 +71,9 @@ CRASH_PROMPT = ("The run's driver stopped unexpectedly twice in a row, so it was
 STATIONS = {}
 # The name of a prompt the driver opened itself -> handler(driver, word).
 PROMPTS = {}
+# (kind of the question, kind of the inbox item that answers it) -> handler(driver, question, answer): where an answer
+# to what the Flight Director or a loop asked goes (stations.py fills it).
+DELIVERIES = {}
 
 
 def plugin_root():
@@ -397,8 +400,11 @@ class Driver:
         handler(self, (answer.get("args") or [""])[0])
 
     def deliver(self, question, answer):
-        """Hand an answer to what the Flight Director or a loop asked. No route takes one yet."""
-        self._unrouted(f"answer {question['kind']}")
+        """Hand an answer to what the Flight Director or a loop asked (DELIVERIES)."""
+        handler = DELIVERIES.get((question["kind"], answer["kind"]))
+        if handler is None:
+            self._unrouted(f"answer {question['kind']}")
+        handler(self, question, answer)
 
     def _report(self):
         """The report station, for a run that was asked to stop. While it runs, its own workers may start: the report

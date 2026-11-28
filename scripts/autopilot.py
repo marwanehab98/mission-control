@@ -85,6 +85,7 @@ import deck  # noqa: E402
 import driver  # noqa: E402
 import harnesses  # noqa: E402
 import runbox  # noqa: E402
+import stations  # noqa: E402,F401 - its routes and stations register themselves in driver.py on import
 import switch  # noqa: E402
 import watch  # noqa: E402
 from run_director import quote_path  # noqa: E402
