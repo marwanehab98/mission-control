@@ -378,6 +378,9 @@ class Driver:
                 raise Stop("needs-user")  # nothing is emitted again: attach shows it to a session that continues
             self._hand_on(question, answer)
             return
+        if self._rule("old-usage-prompt"):
+            return
+        self._show_open_relay()
         if self._rule("saved-result") or self._rule("fallback") or self._rule("message"):
             return
         step = str(self.state().get("STEP", ""))
@@ -390,6 +393,14 @@ class Driver:
     def _rule(self, name):
         rule = RULES.get(name)
         return bool(rule and rule(self))
+
+    def _show_open_relay(self):
+        """A relay the state holds open that no outbox item carries, one a 1.6.0 session was showing, is shown."""
+        relay = self.state().get("OPEN_RELAY")
+        if relay and not any(item["kind"] == "RELAY" and item.get("args") == [relay]
+                             for item in runbox.outbox_after(self.run_dir, 0)):
+            self.emit("RELAY", relay)
+            raise Stop("needs-user")
 
     def _waiting_question(self):
         """The question the run waits on (see "Questions" above), or None."""

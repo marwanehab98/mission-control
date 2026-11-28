@@ -14,7 +14,7 @@ from pathlib import Path
 
 import test_driver_design  # for the expression that finds a docstring's status words
 from driver_helpers import SCRIPTS, DriverBase
-from helpers import META, sh
+from helpers import CATALOG, META, SKILL, sh
 
 sys.path.insert(0, str(SCRIPTS))
 import common  # noqa: E402
@@ -28,6 +28,7 @@ import runbox  # noqa: E402
 import stations  # noqa: E402
 
 DIRECTOR = "antigravity:big@high"
+FIXTURES = SKILL / "tests" / "fixtures" / "state-1.6.0"
 GROUND = "antigravity:small@high"
 REPLIES = ["retry", "switch", "pause", "stop"]
 # Two stage 1 FIX verdicts with a fix round after each, then a third: the task is escalated.
@@ -1213,6 +1214,188 @@ class Killed(RunBase):
                     self.stop_processes()
                     self.setUp()  # a run of its own
                 self.kill_and_finish(point, calls)
+
+
+class Adopted(RunBase):
+    """Runs 1.6.0 stopped, which the driver carries on. Each state in tests/fixtures/state-1.6.0 was recorded from a
+    run of the 1.6.0 scripts; a test fills its paths from a scratch run."""
+
+    def adopt(self, name, **more):
+        """Make this 1.6.0 state the run's own, its @KEY@ placeholders filled in, and return it."""
+        values = {"RUN_DIR": self.run_dir, "RELAY_DIR": self.relay, "DOCS_DIR": self.docs,
+                  "DOCS_WORKTREE": self.docs_wt, "MAIN_CHECKOUT": self.main, "BASE_SHA": self.base,
+                  "CATALOG": CATALOG, "AGY": self.st("AGY"), "SKILL_DIR": SKILL,
+                  "ROLES_FILE": self.tmp / "roles.json", "SETUP_CATALOG": self.tmp / "setup-catalog.json", **more}
+        text = (FIXTURES / f"{name}.json").read_text(encoding="utf-8")
+        for key, value in values.items():
+            text = text.replace(f"@{key}@", json.dumps(str(value))[1:-1])
+        self.assertNotRegex(text, r"@[A-Z_]+@")
+        self.state.write_text(text, encoding="utf-8")
+        self.assertNotIn("STATE_VERSION", self.st())
+        return json.loads(text)
+
+    def adopt_design(self, name):
+        """A run in the design phase, which has no task queue yet."""
+        (self.run_dir / "queue.txt").unlink()
+        return self.adopt(name)
+
+    def test_adopted_relay_is_shown_and_answered(self):
+        state = self.adopt_design("relay-open")
+        relay = Path(state["OPEN_RELAY"])
+        relay.write_text("Which approach?\n", encoding="utf-8")
+        self.drive()
+        self.assert_stopped("needs-user")
+        self.assertEqual((self.items(), self.calls()), ([("RELAY", [str(relay)])], []), self.output)
+        self.assertEqual(self.st("STATE_VERSION"), "2")
+        reply, following = self.relay / "001-from-user.md", self.relay / "002-to-user.md"
+        reply.write_text("Approach A\n", encoding="utf-8")
+        following.write_text("And the second question?\n", encoding="utf-8")
+        self.answer("reply-file", str(reply))
+        self.behave(self.fd(f"RESULT: RELAY {following}", conv_id="dir_1"))
+        self.drive()
+        self.assert_stopped("needs-user")
+        (call,) = self.calls()
+        self.assertEqual(call["conversation"], "dir_1", self.output)
+        self.assertIn("Approach A", call["prompt"])
+        self.assertEqual((self.items()[-1], self.st("OPEN_RELAY")), (("RELAY", [str(following)]), str(following)))
+
+    def test_a_relay_the_outbox_already_carries_is_not_shown_again(self):
+        # A driver that showed the relay and was killed before it recorded the answer it handed on: nothing is shown
+        # twice, and the run goes on from its step.
+        state = self.adopt_design("relay-open")
+        n = runbox.emit(self.run_dir, "RELAY", state["OPEN_RELAY"])
+        self.set_state(DELIVERED_ANSWER=n, STEP="2 design")
+        following = self.relay / "002-to-user.md"
+        following.write_text("Again?\n", encoding="utf-8")
+        self.behave(self.fd("RESULT: RESUMED", conv_id="dir_2"), self.fd(f"RESULT: RELAY {following}",
+                                                                          conv_id="dir_2"))
+        self.drive()
+        self.assertEqual(self.items(), [("RELAY", [state["OPEN_RELAY"]]), ("RELAY", [str(following)])], self.output)
+
+    def test_adopted_task_loop_continues_and_probes_the_unrecorded_pair(self):
+        head = self.commit(self.impl, "work.txt")  # the Crew's commit, which 1.6.0 had not checked yet
+        sh("git", "-C", str(self.main), "branch", "mission-feature", self.base)
+        self.adopt("task-loop", HEAD_SHA=head, IMPL_WORKTREE=self.impl,
+                   DOCS_HEAD_SHA=sh("git", "-C", str(self.docs_wt), "rev-parse", "HEAD"))
+        (self.docs / "flight-manifest.txt").write_text("FEATURE_BRANCH=mission-feature\nVERIFY_1=test ! -e BROKEN\n",
+                                                        encoding="utf-8")
+        (self.run_dir / "queue.txt").write_text("01\n", encoding="utf-8")
+        self.assertIsNone(self.st("LAUNCH_STYLE_antigravity_g_high"))
+        reply, _ = self.pr_ready()
+        self.behave("ok", "pass", "pass", "pass", reply)
+        self.drive()
+        self.assert_stopped("needs-user")
+        self.assertEqual(self.items()[-1][0], "LANDING", self.output)
+        self.assertEqual((self.merged(), self.st("STATE_VERSION")), (["01"], "2"))
+        launch, stage1, stage2 = self.calls()[:3]
+        self.assertTrue(launch["prompt"].startswith("This is a launch test."), launch["prompt"])
+        self.assertEqual(launch["model"], "g-high")
+        self.assertEqual(self.st("LAUNCH_STYLE_antigravity_g_high"), "slug")
+        self.assertIn("Check that every requirement", stage1["prompt"])
+        progress = self.progress()
+        steps = [progress.index(line) for line in ("probe antigravity:g@high: launch style slug works",
+                                                    "01 gate exit=0", "01 stage1 reviewer dispatched",
+                                                    "01 stage2 reviewer dispatched", f"01 merged {head}")]
+        self.assertEqual(steps, sorted(steps), progress)
+
+    def usage_prompt_asked(self):
+        self.assert_stopped("needs-user")
+        kind, (path, *words) = self.items()[-1]
+        self.assertEqual((kind, words, self.st("DRIVER_PROMPT"), self.st("USAGE_RETRY_CALL")),
+                         ("PROMPT", REPLIES, "usage", "director"), self.output)
+        text = Path(path).read_text(encoding="utf-8")
+        self.assertTrue(text.startswith("The Flight Director hit its model's usage limit: the limit this run was "
+                                        "paused on\n"), text)
+
+    def adopt_usage_prompt(self):
+        """The usage-prompt state, with the spec its send repeats."""
+        state = self.adopt_design("usage-prompt")
+        spec = Path(state["LAST_DIRECTOR_ARG"])
+        spec.write_text("mission-control Flight Director job: lens-done\nInput: lens-1.md\n", encoding="utf-8")
+        return spec
+
+    def retry_sends(self, spec):
+        """retry at the usage prompt repeats the send into the design conversation."""
+        following = self.relay / "002-to-user.md"
+        following.write_text("Next?\n", encoding="utf-8")
+        n = len(self.calls())
+        self.answer("reply-word", "retry")
+        self.behave(self.fd(f"RESULT: RELAY {following}", conv_id="dir_1"))
+        self.drive()
+        self.assert_stopped("needs-user")
+        (call,) = self.calls()[n:]
+        self.assertEqual((call["prompt"], call["conversation"], call["model"]),
+                         (spec.read_text(encoding="utf-8"), "dir_1", "big-high"), self.output)
+        self.assertEqual((self.items()[-1], self.st("LAST_DIRECTOR_OP")), (("RELAY", [str(following)]), None))
+
+    def test_adopted_usage_prompt_is_asked_again(self):
+        spec = self.adopt_usage_prompt()
+        self.drive()
+        self.usage_prompt_asked()
+        self.assertEqual((self.calls(), self.st("STATE_VERSION"), self.st("OPEN_USAGE_PROMPT")), ([], "2", None))
+        self.retry_sends(spec)
+
+    def test_switch_and_pause_at_the_flight_directors_usage_prompt_keep_the_call_to_ask_about_again(self):
+        spec = self.adopt_usage_prompt()
+        self.drive()
+        for word, reason in (("pause", "paused"), ("switch", "needs-user")):
+            with self.subTest(word):
+                self.usage_prompt_asked()
+                self.answer("reply-word", word)
+                self.drive()
+                self.assert_stopped(reason)
+                if word == "switch":
+                    self.assertEqual(self.items()[-1], ("SWITCH", []), self.output)
+                self.drive()  # no pick was switched, so the same limit is asked about again
+        self.usage_prompt_asked()
+        self.assertEqual(self.calls(), [])
+        self.retry_sends(spec)
+
+    def test_stop_at_the_flight_directors_usage_prompt_goes_to_the_report(self):
+        self.adopt_usage_prompt()
+        self.drive()
+        self.answer("reply-word", "stop")
+        closing, report = self.report_reply()
+        self.behave(closing)
+        self.drive()
+        self.assert_stopped("done")
+        self.assertEqual((self.items()[-1], self.jobs()), (("DONE", [report]), ["report"]), self.output)
+
+    def test_a_retry_after_a_switch_dropped_the_call_leaves_it_to_the_step(self):
+        # switch.py apply with a new Flight Director pick drops the conversation and the call the prompt was about: a
+        # retry then has nothing to repeat, and the step sends its job to a Flight Director on the new pick.
+        self.adopt_usage_prompt()
+        self.drive()
+        self.set_state(DIRECTOR_CONVERSATION_ID=None, LAST_DIRECTOR_OP=None, LAST_DIRECTOR_ARG=None)
+        self.answer("reply-word", "retry")
+        following = self.relay / "002-to-user.md"
+        following.write_text("Next?\n", encoding="utf-8")
+        self.behave(self.fd(f"RESULT: RELAY {following}", conv_id="dir_9"))
+        self.drive()
+        self.assert_stopped("needs-user")
+        self.assertEqual((self.jobs(), self.items()[-1]), (["lens-done"], ("RELAY", [str(following)])), self.output)
+
+    def test_another_calls_usage_prompt_takes_switch_pause_and_stop_too(self):
+        self.clear_styles(DIRECTOR)
+        self.set_state(PHASE="design", STEP="1 probe")
+        self.behave("usage", "usage", "usage")
+        self.drive()
+        for word, reason in (("pause", "paused"), ("switch", "needs-user")):
+            with self.subTest(word):
+                self.assertEqual(self.st("USAGE_RETRY_CALL"), "probe step1", self.output)
+                self.answer("reply-word", word)
+                self.drive()
+                self.assert_stopped(reason)
+                if word == "switch":
+                    self.assertEqual(self.items()[-1], ("SWITCH", []))
+                self.assertIsNone(self.st("OPEN_USAGE_PROMPT"))
+                self.drive()  # the intake station runs the test launch again
+                self.assert_stopped("needs-user")
+        self.answer("reply-word", "stop")
+        closing, report = self.report_reply()
+        self.behave("ok", closing)  # the report runs on the pair intake never got to test-launch
+        self.drive()
+        self.assertEqual(self.items()[-1], ("DONE", [report]), self.output)
 
 
 class RouteCompleteness(unittest.TestCase):

@@ -980,13 +980,38 @@ def usage(driver_, who, detail, retry):
 def _usage_answered(driver_, word):
     """The reply to the driver's usage-limit prompt."""
     retry = str(driver_.state().get("USAGE_RETRY_CALL") or "")
+    if retry == "director" and word == "retry" and not driver_.state().get("LAST_DIRECTOR_OP"):
+        return  # a switch of the Flight Director pick dropped the call: the step sends its job again
     if word == "retry":
         repeat_call(driver_, retry)
     elif retry in ("task", "finish"):
         # The loop's own prompt is still open: switch, pause and stop are its replies too, and it acts on them.
         (task_advance if retry == "task" else finish_advance)(driver_, reply_word=word)
+    elif word == "stop":
+        driver_.stop_requested = True
+    elif word in ("switch", "pause"):
+        if retry == "director":
+            # Nothing was done: the call stays to be asked about again (rule 5), unless a switch of the Flight
+            # Director pick drops it. A test launch or the design loop is made again by its step.
+            driver_.state().set(OPEN_USAGE_PROMPT="yes")
+        if word == "switch":
+            _switch_asked(driver_, word)
+        raise driver.Stop("paused")
     else:
         driver_._unrouted(f"prompt usage {word}")
+
+
+def rule_old_usage_prompt(driver_):
+    """Rule 5: the Flight Director's usage-limit prompt a 1.6.0 session was paused at (OPEN_USAGE_PROMPT). It recorded
+    the call in LAST_DIRECTOR_OP and LAST_DIRECTOR_ARG as the driver does, so the prompt is asked again, and retry
+    makes that call. The driver keeps the key too when a switch or a pause leaves its own prompt unanswered."""
+    if driver_.state().get("OPEN_USAGE_PROMPT") != "yes":
+        return False
+    try:
+        usage(driver_, "The Flight Director", "the limit this run was paused on", retry="director")
+    except driver.Stop:
+        driver_.state().set(OPEN_USAGE_PROMPT=None)  # only once the question is out
+        raise
 
 
 def repeat_call(driver_, retry):
@@ -1044,8 +1069,8 @@ driver.STATIONS.update({"1": station_intake, "2": station_design, "run_design": 
                         "5": station_landing, "report": report})
 driver.PROMPTS.update({"director-failed": _failed_twice_answered, "usage": _usage_answered,
                        "base-drift": _base_moved_answered})
-driver.RULES.update({"test-launch": rule_test_launch, "saved-result": rule_saved_result, "fallback": rule_fallback,
-                     "message": rule_message})
+driver.RULES.update({"test-launch": rule_test_launch, "old-usage-prompt": rule_old_usage_prompt,
+                     "saved-result": rule_saved_result, "fallback": rule_fallback, "message": rule_message})
 
 
 def _deliver_relay(driver_, question, answer):
