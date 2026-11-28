@@ -9,7 +9,7 @@ The session never runs a loop script or `run_director.py` itself while a driver 
 Every time a station returns, the driver reads the inbox and then does the first of these that holds:
 
 1. A stop was asked for: the report station.
-2. `SWITCH_PROBE` is `yes` (`switch.py apply` changed the picks): test-launch the picks (`probe` set `step1`) before any other worker. On `PROBED` the key is cleared. A failed launch is `FATAL`, with the failure file's contents and the line "The test launch of <pair> failed. Say "capcom: switch" to pick again, or "capcom: stop" to end the run.", and the key stays set. Otherwise, once at a start that read an `attach` item or adopted a 1.6.0 run (a state without `STATE_VERSION`): test-launch the `resume` set with `--if-changed`, which launches nothing when the harness versions are unchanged and every pair has a launch style, and carry on. A failed launch there is `FATAL` with the intake line (below). This launch is part of starting up: it does not count as a settled step, so a driver killed soon after every start is still caught by its second crash. An `attach` read while the driver runs does not test-launch: its pairs already launch under the harness versions it started with.
+2. `SWITCH_PROBE` is `yes` (`switch.py apply` changed the picks): test-launch the picks (`probe` set `step1`) before any other worker. On `PROBED` the key is cleared. A test launch of this rule that met a usage limit and waited it out ("Usage limits") has the driver try the rules again. A failed launch is `FATAL`, with the failure file's contents and the line "The test launch of <pair> failed. Say "capcom: switch" to pick again, or "capcom: stop" to end the run.", and the key stays set. Otherwise, once at a start that read an `attach` item or adopted a 1.6.0 run (a state without `STATE_VERSION`): test-launch the `resume` set with `--if-changed`, which launches nothing when the harness versions are unchanged and every pair has a launch style, and carry on. A failed launch there is `FATAL` with the intake line (below). This launch is part of starting up: it does not count as a settled step, so a driver killed soon after every start is still caught by its second crash. An `attach` read while the driver runs does not test-launch: its pairs already launch under the harness versions it started with.
 3. A question is open and an inbox item answers it: the answer goes to what asked.
    - A relay answered with a file goes back to the Flight Director's conversation (`run_director reply --file`, after `OPEN_RELAY` and `LAST_DIRECTOR_RESULT` are cleared and `WAITING_ON` is `director`).
    - A prompt the driver asked itself goes to that prompt's handler.
@@ -18,12 +18,27 @@ Every time a station returns, the driver reads the inbox and then does the first
 4. A question is open and nothing answers it: stop with `needs-user`. Nothing is emitted again.
 5. `OPEN_USAGE_PROMPT` is `yes`: a 1.6.0 run paused at the Flight Director's usage-limit prompt (or the driver's own prompt, left by a `pause` or `switch` there). Ask the driver's usage prompt, "The Flight Director hit its model's usage limit: the limit this run was paused on", whose retry makes the call `LAST_DIRECTOR_OP` and `LAST_DIRECTOR_ARG` record. The key is cleared once the question is out.
 6. `OPEN_RELAY` is set and no outbox item carries it (a relay a 1.6.0 session was showing, or one a driver was killed before it showed): emit `RELAY <OPEN_RELAY>` and stop with `needs-user`.
-7. `LAST_DIRECTOR_RESULT` is `RESULT <saved>` and the file exists (a driver stopped between the Flight Director's answer and its routing): clear `WAITING_ON` and route `<saved>` as in "The Flight Director's result". `NOTIFY <path> <saved>`: emit `NOTIFY <path>` unless an outbox item already carries it, then `notify-ack`.
-8. A `fallback` item was read: in the design phase, start a fallback Flight Director ("A failed Flight Director call" below). The request stays recorded until that fallback's own call has returned a status other than `ERROR`, so a driver killed before then, or a call that ends in an error, leaves it to the next one; what the fallback's result leads to afterwards is the run going on, and never starts a second fallback. After plan approval it is logged and skipped.
-9. A message waits (`PENDING_MESSAGES`) and no Flight Director job is open (`WAITING_ON` is not `director`): send job `user-message` with the first one. Not at `STEP` `2 design`: the design job there has led nowhere yet and the station resends it through a fallback, which would then resend the message over and over.
-10. By `STEP`, the station below. A `STEP` with no station is `ERROR UNROUTED state STEP=<STEP>`.
+7. `USAGE_WAIT_UNTIL` is set (a usage wait whose driver did not see it out): wait out the rest and retry ("Usage limits"). A driver that starts after that time retries at once.
+8. `LAST_DIRECTOR_RESULT` is `RESULT <saved>` and the file exists (a driver stopped between the Flight Director's answer and its routing): clear `WAITING_ON` and route `<saved>` as in "The Flight Director's result". `NOTIFY <path> <saved>`: emit `NOTIFY <path>` unless an outbox item already carries it, then `notify-ack`.
+9. A `fallback` item was read: in the design phase, start a fallback Flight Director ("A failed Flight Director call" below). The request stays recorded until that fallback's own call has returned a status other than `ERROR`, so a driver killed before then, or a call that ends in an error, leaves it to the next one; what the fallback's result leads to afterwards is the run going on, and never starts a second fallback. After plan approval it is logged and skipped.
+10. A message waits (`PENDING_MESSAGES`) and no Flight Director job is open (`WAITING_ON` is not `director`): send job `user-message` with the first one. Not at `STEP` `2 design`: the design job there has led nowhere yet and the station resends it through a fallback, which would then resend the message over and over.
+11. By `STEP`, the station below. A `STEP` with no station is `ERROR UNROUTED state STEP=<STEP>`.
 
 A route that goes on into the task loop or the final checks (a result the loop asked for, `QUEUE_EMPTY`, `RUN_QUEUE`) hands that call over (`Driver.then`) instead of making it. The driver makes it as soon as everything that led there has returned, before it reads the inbox or looks where the run is again. So however many Flight Director round trips a run takes, its loop calls never pile up on Python's stack.
+
+## Before a worker starts
+
+Before any worker starts, the driver reads the inbox and takes the first of these that holds (`Driver.launch_decision`). A worker already running is never stopped by this.
+
+| Order | Condition | Decision |
+| --- | --- | --- |
+| 1 | A stop was asked for, and the report is not being written for it | Do not start it. The report station is next. |
+| 2 | `LIMIT_RETRY` is `launch`: this is the retry of the step a usage limit interrupted | Start it, whether or not a session is listening. Then set `LIMIT_RETRY=stop` when `AFTER_LIMIT` is `stop` or unset, else clear it. |
+| 3 | `LIMIT_RETRY` is `stop` | Do not start it. Clear the key and stop with `limit`: continuing the run starts this worker, and the finished step is not done again. |
+| 4 | No session has listened for `LISTEN_GRACE` seconds | Do not start it. Stop with `unattended`. |
+| 5 | Otherwise | Start it. |
+
+When the run needs the user before another worker starts, that stop comes first: the driver clears `LIMIT_RETRY` before it emits a `RELAY`, `PROMPT` or `LANDING`. A `stop` request read while the report is not yet being written for one clears it too.
 
 ## Messages
 
@@ -31,9 +46,9 @@ A message the user sends while no relay is open (`autopilot.py message`) is queu
 
 A message waits while the task in progress finishes its rounds:
 
-- The task loop asks before it starts a task (`common.yield_hook`, which reads the inbox first). While a message waits it ends with `YIELD` instead of starting it. The driver then clears `WAITING_ON` (a loop that yields has no job open), and rule 9 sends the message before any worker of the next task.
-- Once the queue is empty, once the final checks have passed (`VERIFIED`), and between landing and the report, the driver goes back to where the run is while a message waits (or a stop was asked for), so rule 9 sends it before the next step. `STEP` already names that step.
-- With no loop running, rule 9 sends it when the driver next starts.
+- The task loop asks before it starts a task (`common.yield_hook`, which reads the inbox first). While a message waits it ends with `YIELD` instead of starting it. The driver then clears `WAITING_ON` (a loop that yields has no job open), and rule 10 sends the message before any worker of the next task.
+- Once the queue is empty, once the final checks have passed (`VERIFIED`), and between landing and the report, the driver goes back to where the run is while a message waits (or a stop was asked for), so rule 10 sends it before the next step. `STEP` already names that step.
+- With no loop running, rule 10 sends it when the driver next starts.
 
 A message that arrives while the report is being written stays in `PENDING_MESSAGES`: the run ends with that report.
 
@@ -52,7 +67,7 @@ A message that arrives while the report is being written stays in `PENDING_MESSA
 
 ### Test launch at intake (`1 probe`)
 
-Test-launch the picks (`probe` set `step1`: the Flight Director, Range Safety, the Crew and the Crew's model at `CREW_TOP`). On `PROBED`, set `STEP="2 design"` and start the Flight Director on `FIRST_JOB` (default `start`) with `FIRST_JOB_INPUT` (default `none`), kept open. `PROBE_FAILED <pair> <file>`: emit `FATAL` with a file that holds `<file>`'s contents and the line "The test launch of <pair> failed, so the run stops here." A usage limit asks the usage-limit prompt; its retry runs the test launch again.
+Test-launch the picks (`probe` set `step1`: the Flight Director, Range Safety, the Crew and the Crew's model at `CREW_TOP`). On `PROBED`, set `STEP="2 design"` and start the Flight Director on `FIRST_JOB` (default `start`) with `FIRST_JOB_INPUT` (default `none`), kept open. `PROBE_FAILED <pair> <file>`: emit `FATAL` with a file that holds `<file>`'s contents and the line "The test launch of <pair> failed, so the run stops here." A usage limit is handled as "Usage limits" says; the retry runs the test launch again, and once it has passed the station comes again.
 
 ### Design (`2 design`)
 
@@ -144,7 +159,7 @@ The pair: in the design phase, `ROLE_DIRECTOR`. After plan approval, `ROLE_DIREC
 | `RELAY <path> <saved>` | `WAITING_ON=user`; emit `RELAY <path>` and stop with `needs-user`. The user's answer goes back to the conversation (rule 3). |
 | `NOTIFY <path> <saved>` | Emit `NOTIFY <path>`, then `notify-ack` at once. |
 | `LOST ...`, `FAILED ...` | A failed Flight Director call (below). |
-| `USAGE_LIMIT <detail>` | Record the call (`LAST_DIRECTOR_OP`; `LAST_DIRECTOR_ARG`: the spec for `start` and `send`, the user's file for `reply`), then the usage-limit prompt; its retry repeats that call. |
+| `USAGE_LIMIT <detail>` | Record the call (`LAST_DIRECTOR_OP`; `LAST_DIRECTOR_ARG`: the spec for `start` and `send`, the user's file for `reply`), then "Usage limits"; the retry repeats that call. |
 | `ERROR ...` | Emit it; stop with `error`. |
 
 Relay and notice files reach the session as their paths, never rewritten. A path with a space is in double quotes on `run_director`'s line; the outbox item holds it as it is, and `wait` quotes it again.
@@ -157,7 +172,7 @@ Relay and notice files reach the session as their paths, never rewritten. A path
 | --- | --- |
 | `PROBED` | Go on. |
 | `PROBE_FAILED <pair> <file>` | Emit `FATAL` with a file holding `<file>`'s contents and the station's line; stop with `fatal`. |
-| `USAGE_LIMIT <pair> <detail>` | The usage-limit prompt, "The test launch of <pair> hit its model's usage limit: ..."; its retry runs the same test launch. |
+| `USAGE_LIMIT <pair> <detail>` | "Usage limits", as "The test launch of <pair>"; the retry runs the same test launch. |
 | `FIX_META <file>` | Only from set `step3`: set-up item 6's failure path with that file. |
 | `ERROR ...` | Emit it; stop with `error`. |
 
@@ -167,19 +182,19 @@ Relay and notice files reach the session as their paths, never rewritten. A path
 | --- | --- |
 | `DIRECTOR_JOB <job> <input>` | Send that job; the input is everything after the job name, unchanged. |
 | `CONSULT <ask file>` | Send job `consult` with the ask file; its `RESULT: ANSWER <file>` goes back to the design loop. |
-| `USAGE_LIMIT <pair> <detail>` | The usage-limit prompt for the test launch of `<pair>`; its retry calls the design loop again. |
+| `USAGE_LIMIT <pair> <detail>` | "Usage limits", for the test launch of `<pair>`; the retry calls the design loop again. |
 | `ERROR ...` | Emit it; stop with `error`. |
 
 ## The task loop's statuses
 
 | Status (`run_task.py`) | The driver |
 | --- | --- |
-| `QUEUE_EMPTY` | The final checks (or, while a message waits, rule 9 first). In `PHASE=finish` the queue held a final fix: back to the final checks. |
+| `QUEUE_EMPTY` | The final checks (or, while a message waits, rule 10 first). In `PHASE=finish` the queue held a final fix: back to the final checks. |
 | `ESCALATE <input>` | Send job `escalate` with everything after the word. |
 | `FIX_META <file>` | Send job `fix-meta` with the file. |
 | `CONSULT <ask file>` | Send job `consult` with the ask file; its `RESULT: ANSWER <file>` goes back to the loop. |
-| `YIELD` | Clear `WAITING_ON` and go back to where the run is, whose rule 9 sends the waiting message. |
-| `PROMPT <file> <word>...` | With the usage-limit words (`retry switch pause stop`): the driver's usage prompt (below). Otherwise emit it as the loop wrote it and stop with `needs-user`; the reply goes back to the loop (rule 3). |
+| `YIELD` | Clear `WAITING_ON` and go back to where the run is, whose rule 10 sends the waiting message. |
+| `PROMPT <file> <word>...` | With the usage-limit words (`retry switch pause stop`): "Usage limits" (below). Otherwise emit it as the loop wrote it and stop with `needs-user`; the reply goes back to the loop (rule 3). |
 | `PAUSED <file>` | Stop with `paused`. |
 | `SWITCH <file>` | Emit `SWITCH`; stop with `needs-user`. |
 | `STOP <reason>` | A stop is asked for: the report station. |
@@ -191,7 +206,7 @@ The file of a `PROMPT` is printed unquoted, so a run folder with a space in its 
 
 | Status (`run_finish.py`) | The driver |
 | --- | --- |
-| `VERIFIED <log>` | Set `STEP="5 4"` and `VERIFY_LOG=<log>`, then landing (or, while a message waits, rule 9 first). |
+| `VERIFIED <log>` | Set `STEP="5 4"` and `VERIFY_LOG=<log>`, then landing (or, while a message waits, rule 10 first). |
 | `DIRECTOR_JOB <job> <input>` | Send that job. |
 | `RUN_QUEUE <id>` | The task loop, which builds the final fix. |
 | `CONSULT`, `PROMPT`, `PAUSED`, `SWITCH`, `STOP`, `ERROR` | As for the task loop, with the final checks in its place. |
@@ -200,19 +215,46 @@ The file of a `PROMPT` is printed unquoted, so a run folder with a space in its 
 
 Two lines are handled before any table. A line that starts `bad usage` (exit 64) means the driver built a wrong call: it is emitted as `ERROR BAD_USAGE <source>: <line>`. `ERROR NOT_PROBED <pair>` means a pair had no recorded launch style (a run adopted from 1.6.0 that borrowed one, for example): the driver test-launches that pair (`probe` set `pair`) and makes the call again; a failed launch is `FATAL` with the intake line. A loop is called again with nothing: it comes to a worker only after it has taken what it was given, and carries on from its phase. Any other status no table lists is `ERROR UNROUTED <source> <line>`: nothing is guessed.
 
-A status other than `ERROR` settles the step: `DRIVER_CRASHES` goes back to 0.
+A status other than `ERROR` settles the step: `DRIVER_CRASHES` goes back to 0, and so does `USAGE_AUTO_RETRIES` unless the status is a usage limit.
 
 ## Usage limits
 
-The usage-limit prompt is today's fixed text ("<who> hit its model's usage limit: <detail>", then the `retry`, `switch`, `pause`, `stop` sentence), asked as the driver's own prompt `usage` with those four words. `USAGE_RETRY_CALL` names the call a retry repeats: `director`, `probe <set>`, `probe pair <pair>`, `design`, `task` or `finish`.
+A limit comes from five places: a Flight Director call, a test launch, a design worker's test launch, a task-loop prompt and a final-checks prompt. All five go to one function (`stations.usage`) with the call a retry repeats, kept as `USAGE_RETRY_CALL`: `director`, `probe <set>`, `probe pair <pair>`, `design`, `task` or `finish`. The worker runner has recorded the limit in `USAGE_PAIR`, `USAGE_DETAIL`, `USAGE_RESET` (epoch seconds, empty when unknown) and `USAGE_STEP` (the worker's label). A service that reports it is overloaded counts as a limit that resets `OVERLOAD_RETRY_SECONDS` later. A wait or a retry never changes a pair.
 
-For a loop's usage-limit prompt, `<who>` is taken from the loop's prompt file, and `<detail>` is `USAGE_DETAIL` (the file's own detail when a 1.6.0 run recorded none). The loop's prompt stays open in the loop's state, and every reply goes to it. `retry` runs the call again; `switch` prints `SWITCH` and `pause` stops with `paused`, both leaving the prompt open; `stop` goes to the report.
+`USAGE_AUTO_RETRIES` counts the retries the driver made by itself for one step. The step is `USAGE_STEP` without the number at its end, since a reviewer's label gets a new number each time its review is started; it is kept as `USAGE_LAST_STEP`, and a limit of another step starts the count at 0. It also goes back to 0 whenever a loop or a Flight Director call returns a status other than `ERROR` and other than a usage limit.
 
-For the other calls:
+### The driver waits
 
-- `retry` repeats the call. When a switch of the Flight Director pick has dropped the call a Flight Director prompt was about (`LAST_DIRECTOR_OP`), there is nothing to repeat: the step sends its job again.
-- `switch` prints `SWITCH`; `pause` stops with `paused`. Both keep a Flight Director call to be asked about again (`OPEN_USAGE_PROMPT`, rule 5), unless the switch drops it; a test launch or the design loop is made again by its station.
-- `stop` goes to the report.
+When the reset time is known, is at most `USAGE_WAIT_MAX` seconds away and the step has been retried fewer than 3 times in a row, the driver does not ask. It says "Usage limit on <pair>. The run waits until <HH:MM> and then finishes the interrupted step. Say "capcom: switch" to change the picks instead.", logs `usage limit on <pair>: waiting until <HH:MM>, then retrying`, and sets `USAGE_WAIT_UNTIL` to the reset time plus `USAGE_RESET_MARGIN` seconds. It sleeps in ticks of at most 1 second and reads the inbox on each:
+
+- `pause` (a signal) ends the driver and leaves `USAGE_WAIT_UNTIL`; the next driver waits out the rest (rule 7), or retries at once when the time has passed.
+- A `stop` request ends the wait for good (`USAGE_WAIT_UNTIL` and `LIMIT_RETRY` are cleared), and the report is next.
+- A limit met while the report is written for a stop is waited out like any other. A driver started during that wait finishes it before it writes the report.
+- `switch.py apply` clears `USAGE_WAIT_UNTIL`, `USAGE_AUTO_RETRIES` and `LIMIT_RETRY`.
+
+At the deadline it clears `USAGE_WAIT_UNTIL`, adds 1 to `USAGE_AUTO_RETRIES`, sets `LIMIT_RETRY=launch`, logs `usage limit on <pair>: retrying` and makes the call again.
+
+### After the limit
+
+The step is the one worker call the limit interrupted. It is finished with or without a listener (row 2 of "Before a worker starts"). The steps that need no worker, such as the tree check, the gate and a merge, still run. `AFTER_LIMIT` says what follows:
+
+| | A session is listening | Nobody is listening |
+| --- | --- | --- |
+| `AFTER_LIMIT=stop` (the default, also when unset) | The run stops with `limit` before the next worker. | The same. |
+| `AFTER_LIMIT=continue` | The run carries on. | The run stops with `unattended` before the next worker. |
+
+### The driver asks
+
+When the reset time is unknown or further away than `USAGE_WAIT_MAX`, or the step has been retried 3 times in a row, the driver asks its own prompt `usage`: the fixed text ("<who> hit its model's usage limit: <detail>", then the `retry`, `switch`, `pause`, `stop` sentence) and, when the reset time is known, "The limit resets at <YYYY-MM-DD HH:MM>." The words are `retry`, `wait` (only when the reset time is known), `switch`, `pause` and `stop`.
+
+For a loop's usage-limit prompt, `<who>` is taken from the loop's prompt file, and `<detail>` is `USAGE_DETAIL` (the file's own detail when a 1.6.0 run recorded none). The loop's prompt stays open in the loop's state.
+
+- `retry` sets `USAGE_AUTO_RETRIES=0` and repeats the call. When a switch of the Flight Director pick has dropped the call a Flight Director prompt was about (`LAST_DIRECTOR_OP`), there is nothing to repeat: the step sends its job again.
+- `wait` sets `USAGE_AUTO_RETRIES=0` and waits for the reset time as above, then retries.
+- For a loop's prompt, `switch`, `pause` and `stop` go to the loop: `switch` prints `SWITCH` and `pause` stops with `paused`, both leaving the prompt open; `stop` goes to the report.
+- For the other calls, `switch` prints `SWITCH` and `pause` stops with `paused`. Both keep a Flight Director call to be asked about again (`OPEN_USAGE_PROMPT`, rule 5), unless the switch drops it; a test launch or the design loop is made again by its station. `stop` goes to the report.
+
+A 1.6.0 run's open prompt (rule 5) comes with no reset time, so it is always asked.
 
 ## Runs started on 1.6.0
 

@@ -5,11 +5,11 @@ life. It holds the run (common.hold_run), then goes where the run is (Driver.whe
 records why in driver.json. It talks to the session only through the run folder's records (runbox.py).
 
 Driver.where does the first of these that holds (references/driver.md): a stop; the test launch after a switch, an
-attach or an adoption; an open question; a 1.6.0 run's usage-limit prompt, or a relay no outbox item carries; a saved
-Flight Director result; a fallback; a waiting message; else the station of STEP. Before the task loop starts a task,
-Driver.message_waits (common.yield_hook) reads the inbox, and the loop yields while a message waits. A route that goes
-on into the task loop or the final checks hands that call to Driver.then, which makes it once the calls that led there
-have returned, so that a run's loop calls never pile up on Python's stack.
+attach or an adoption; an open question; a 1.6.0 run's usage-limit prompt, or a relay no outbox item carries; a usage
+wait; a saved Flight Director result; a fallback; a waiting message; else the station of STEP. Before the task loop
+starts a task, Driver.message_waits (common.yield_hook) reads the inbox, and the loop yields while a message waits. A
+route that goes on into the task loop or the final checks hands that call to Driver.then, which makes it once the calls
+that led there have returned, so that a run's loop calls never pile up on Python's stack.
 
 Stop reasons (runbox.STOP_REASONS), recorded in driver.json:
   needs-user  it asked the user something, or a question is still unanswered
@@ -21,9 +21,14 @@ Stop reasons (runbox.STOP_REASONS), recorded in driver.json:
   fatal       it emitted FATAL
 
 Before any worker starts, Driver.launch_decision (common.launch_hook) reads the inbox and then, in this order: a stop
-was asked for, so the report station is next; no session has listened for LISTEN_GRACE seconds, so it stops as
-unattended; otherwise the worker starts. A worker already running is never stopped by this. A driver also launches only
-pairs with a recorded launch style (common.strict_launch).
+was asked for, so the report station is next; LIMIT_RETRY is "launch", so the worker, the retry of the step a usage
+limit interrupted, starts whether or not anyone listens; LIMIT_RETRY is "stop", so it stops as limit; no session has
+listened for LISTEN_GRACE seconds, so it stops as unattended; otherwise the worker starts. A worker already running is
+never stopped by this. A driver also launches only pairs with a recorded launch style (common.strict_launch).
+
+A usage wait (Driver.wait_out) lasts until USAGE_WAIT_UNTIL, reading the inbox each second, and then retries the call
+the limit interrupted (stations.usage decides whether the run waits or asks). A stop request ends it; a signal ends
+the driver and leaves it to the next one.
 
 Output: `ERROR RUN_BUSY ...` or `ERROR MISSING_FILE <state>` when it cannot hold the run, and then it writes nothing.
 Driver.run always returns 0; everything else is in driver.json and the outbox.
@@ -40,10 +45,12 @@ when the answer is to be handed on. An answer goes to PROMPTS[DRIVER_PROMPT] whe
 
 State keys it writes: STATE_VERSION; INBOX_POS; PENDING_MESSAGES (the paths of messages not yet sent, separated by
 spaces and quoted as shell words, since a run folder's path may contain a space: pending_messages reads them);
-AFTER_LIMIT; DRIVER_CRASHES; and, for its own bookkeeping, LISTENER_LABEL (the label of the session that last
-attached), DRIVER_PROMPT (the name of a prompt it asked itself), DELIVERED_ANSWER (the number of the last question
-whose answer it handed on), and STOP_REQUESTED and FALLBACK_REQUESTED (a request read from the inbox that a driver
-killed before it acted on it must leave to the next one).
+AFTER_LIMIT; DRIVER_CRASHES; USAGE_WAIT_UNTIL (cleared when a wait ends or a stop is read), USAGE_AUTO_RETRIES (the
+retries after a usage limit that the driver made by itself) and LIMIT_RETRY ("launch": let the next worker start, it is
+the retry; "stop": stop before the one after it); and, for its own bookkeeping, LISTENER_LABEL (the label of the
+session that last attached), DRIVER_PROMPT (the name of a prompt it asked itself), DELIVERED_ANSWER (the number of the
+last question whose answer it handed on), and STOP_REQUESTED and FALLBACK_REQUESTED (a request read from the inbox that
+a driver killed before it acted on it must leave to the next one).
 
 For tests only: when MISSION_CONTROL_TEST_STATIONS names a Python file, Driver.run runs it with runpy.run_path before
 it first looks where the run is, with this module as the global `driver`, so that a test can register stations in a

@@ -962,7 +962,7 @@ class Messages(RunBase):
         self.assertEqual(self.items()[-1], ("DONE", [report]))
 
     def test_a_message_that_comes_during_the_pr_job_is_sent_before_the_report(self):
-        # It comes before the LANDING is answered; the answer is delivered first, as rule 3 comes before rule 9.
+        # It comes before the LANDING is answered; the answer is delivered first, as rule 3 comes before rule 10.
         self.message_during_landing("director-pr-")
 
     def test_a_message_that_comes_during_jira_close_is_sent_before_the_report(self):
