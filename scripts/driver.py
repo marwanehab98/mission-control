@@ -309,14 +309,15 @@ class Driver:
     def wait_out(self):
         """Wait until USAGE_WAIT_UNTIL, then retry the call a usage limit interrupted (USAGE_RETRY_CALL), on the same
         pair. It returns early when a stop was asked for. A driver that is paused or killed here leaves
-        USAGE_WAIT_UNTIL, and the next one waits out the rest."""
+        USAGE_WAIT_UNTIL, and the next one waits out the rest. A stop read while the report is already being written
+        for one does not end the report's own wait."""
         while True:
             left = _number(self.state().get("USAGE_WAIT_UNTIL")) - self.clock()
             if left <= 0:
                 break
             time.sleep(min(1.0, left))  # short ticks, so that a request is read soon after it is written
             self.read_inbox()
-            if self.stop_requested:
+            if self.stop_requested and not self.reporting:
                 return
         r = self.state()
         # In one write: a driver killed before it still waits, and one killed after it lets one worker start (row 2 of
@@ -357,6 +358,9 @@ class Driver:
             changes["AFTER_LIMIT"] = args[0]
         elif kind == "stop":
             changes["STOP_REQUESTED"] = "yes"
+            if not self.reporting:
+                # A usage wait, and what its retry left for the next worker, are over: the report is next.
+                changes.update(USAGE_WAIT_UNTIL=None, LIMIT_RETRY=None)
         elif kind == "fallback":
             changes["FALLBACK_REQUESTED"] = "yes"
         r.set(**changes)
@@ -501,7 +505,10 @@ class Driver:
             self._unrouted("state report")
         self.reporting = True
         try:
-            station(self)
+            if self.state().get("USAGE_WAIT_UNTIL"):  # the report met a limit, and its driver did not see the wait out
+                self.wait_out()
+            else:
+                station(self)
         except Stop as stop:
             if stop.reason in ("done", "needs-user"):
                 self.stop_requested = False

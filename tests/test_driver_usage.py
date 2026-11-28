@@ -4,6 +4,7 @@ outlive their driver. A known reset time comes from the fake Claude CLI: an over
 OVERLOAD_RETRY_SECONDS after the worker ran, or a rate_limit_event. Run: bash tests/run_all.sh"""
 import json
 import os
+import signal
 import sys
 import time
 import unittest
@@ -373,6 +374,151 @@ class Asking(UsageBase):
         self.assert_stopped("limit")
         self.assertEqual(len(self.claude_calls()), 2, self.output)
         self.assertNotIn("PROMPT", self.kinds())
+
+
+class StoppedWaits(UsageBase):
+    def setUp(self):
+        super().setUp()
+        self.one_task()
+
+    def waiting_driver(self, seconds):
+        """A driver in a process of its own, once its wait for the Crew's limit is on: (it, when the wait ends)."""
+        self.overload_seconds(seconds)
+        self.claude(OVERLOADED)
+        proc = self.drive_process()
+        self.wait_until(lambda: self.waits() and self.st("USAGE_WAIT_UNTIL"), "the driver to wait")
+        return proc, int(self.st("USAGE_WAIT_UNTIL"))
+
+    def end(self, proc, sig):
+        proc.send_signal(sig)
+        proc.wait(timeout=20)
+
+    def test_driver_restarted_during_a_wait_resumes_it(self):
+        for sig in (signal.SIGTERM, signal.SIGKILL):  # paused, or killed without a word
+            with self.subTest(sig.name):
+                if sig == signal.SIGKILL:
+                    self.doCleanups()
+                    self.setUp()
+                proc, until = self.waiting_driver(5)
+                self.end(proc, sig)
+                self.assertEqual((self.st("USAGE_WAIT_UNTIL"), len(self.claude_calls())), (str(until), 1))
+                self.claude("commit")
+                self.drive()
+                self.assertGreaterEqual(time.time(), until)
+                self.assert_stopped("limit")
+                self.assertEqual((len(self.claude_calls()), len(self.waits()), self.st("USAGE_WAIT_UNTIL")),
+                                 (2, 1, None), self.output)
+                self.assertNotIn("PROMPT", self.kinds())
+
+    def test_driver_restarted_after_the_deadline_retries_at_once(self):
+        proc, until = self.waiting_driver(3)
+        self.end(proc, signal.SIGTERM)
+        time.sleep(max(0.0, until - time.time()) + 0.1)
+        self.claude("commit")
+        sleeps = unittest.mock.patch.object(driver.time, "sleep", side_effect=AssertionError("the driver slept"))
+        with sleeps as slept:
+            real = driver.Driver.launch_decision
+
+            def launch_decision(d, label):
+                slept.side_effect = None  # a worker's own run may sleep
+                return real(d, label)
+
+            with unittest.mock.patch.object(driver.Driver, "launch_decision", launch_decision):
+                self.drive()
+        self.assert_stopped("limit")
+        self.assertEqual((len(self.claude_calls()), len(self.waits())), (2, 1), self.output)
+
+    def test_pause_ends_a_wait_within_two_seconds(self):
+        self.overload_seconds(60)
+        self.claude(OVERLOADED)
+        self.autopilot("start")
+        self.wait_until(lambda: self.waits() and self.st("USAGE_WAIT_UNTIL"), "the driver to wait")
+        until = self.st("USAGE_WAIT_UNTIL")
+        began = time.monotonic()
+        rc, last, lines = self.autopilot("pause")
+        self.assertLess(time.monotonic() - began, 2, lines)
+        self.assertEqual((rc, last.split()[0]), (0, "STOPPED"), lines)
+        self.wait_until(lambda: self.stopped() == ("stopped", "paused"), "the driver to record its stop")
+        self.assertEqual((self.st("USAGE_WAIT_UNTIL"), len(self.claude_calls())), (until, 1))
+
+    def request_during_the_wait(self, kind):
+        """Write this request once the driver in this process has begun to wait."""
+        real = driver.Driver.wait_out
+
+        def wait_out(d):
+            if not any(item["kind"] == kind for item in self.inbox()):
+                runbox.request(self.run_dir, kind, session="test")
+            real(d)
+
+        patcher = unittest.mock.patch.object(driver.Driver, "wait_out", wait_out)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_stop_item_ends_a_wait(self):
+        report = self.stop_at_the_report()
+        self.overload_seconds(60)
+        self.claude(OVERLOADED)
+        self.request_during_the_wait("stop")
+        began = time.monotonic()
+        self.drive()
+        self.assertLess(time.monotonic() - began, 30)
+        self.assert_stopped("done")
+        self.assertEqual((len(report), len(self.claude_calls()), self.kinds()), (1, 1, ["SAY"]), self.output)
+        # The wait is over for good: no later wait or driver is to take it up again.
+        self.assertEqual((self.st("USAGE_WAIT_UNTIL"), self.st("LIMIT_RETRY")), (None, None))
+
+    def test_a_stop_after_a_pause_in_a_wait_reaches_the_report(self):
+        # autopilot.py stop: a stop item, then pause, then a new driver.
+        self.set_state(USAGE_WAIT_UNTIL=int(time.time()) + 60, USAGE_RETRY_CALL="task", LIMIT_RETRY="stop")
+        runbox.request(self.run_dir, "stop", session="test")
+        report = self.stop_at_the_report()
+        self.drive()
+        self.assert_stopped("done")
+        self.assertEqual((len(report), self.st("USAGE_WAIT_UNTIL"), self.st("LIMIT_RETRY")), (1, None, None))
+
+    def report_on_claude(self):
+        """A stop was asked for, and the closing report's Flight Director runs on the Claude fake."""
+        self.set_state(STEP="5 7", STOP_REQUESTED="yes", GROUND_CREW_PAIR=PAIR)
+        return self.report_reply()
+
+    def test_a_limit_met_by_the_report_a_stop_asked_for_is_waited_out(self):
+        reply, report = self.report_on_claude()
+        self.overload_seconds(3)
+        self.claude(OVERLOADED, reply)
+        began = time.time()
+        self.drive()
+        self.assert_stopped("done")
+        self.assertGreaterEqual(time.time(), int(began) + 3)
+        self.assertEqual((len(self.claude_calls()), len(self.waits()), self.items()[-1]),
+                         (2, 1, ("DONE", [report])), self.output)
+
+    def test_a_driver_restarted_during_the_reports_wait_waits_before_it_calls_again(self):
+        reply, report = self.report_on_claude()
+        proc, until = self.waiting_driver(5)
+        self.end(proc, signal.SIGTERM)
+        self.claude(reply)
+        self.drive()
+        self.assertGreaterEqual(time.time(), until)
+        self.assert_stopped("done")
+        self.assertEqual((len(self.claude_calls()), len(self.waits()), self.items()[-1]),
+                         (2, 1, ("DONE", [report])), self.output)
+
+    def test_a_half_written_request_during_a_wait_stops_the_driver_and_the_wait_stays(self):
+        self.overload_seconds(60)
+        self.claude(OVERLOADED)
+        real = driver.Driver.wait_out
+
+        def wait_out(d):
+            (self.run_dir / "inbox").mkdir(exist_ok=True)
+            (self.run_dir / "inbox" / "0001.json").write_text('{"v": 1, "ki', encoding="utf-8")
+            real(d)
+
+        with unittest.mock.patch.object(driver.Driver, "wait_out", wait_out), \
+                unittest.mock.patch.object(runbox, "READ_GRACE", 0.2):
+            self.drive()
+        self.assert_stopped("error")
+        self.assertEqual(self.items()[-1], ("ERROR", [f"BAD_RECORD {self.run_dir / 'inbox' / '0001.json'}"]))
+        self.assertTrue(self.st("USAGE_WAIT_UNTIL"))
 
 
 if __name__ == "__main__":
