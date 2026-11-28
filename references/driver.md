@@ -23,6 +23,8 @@ Every time a station returns, the driver reads the inbox and then does the first
 9. A message waits (`PENDING_MESSAGES`) and no Flight Director job is open (`WAITING_ON` is not `director`): send job `user-message` with the first one. Not at `STEP` `2 design`: the design job there has led nowhere yet and the station resends it through a fallback, which would then resend the message over and over.
 10. By `STEP`, the station below. A `STEP` with no station is `ERROR UNROUTED state STEP=<STEP>`.
 
+A route that goes on into the task loop or the final checks (a result the loop asked for, `QUEUE_EMPTY`, `RUN_QUEUE`) hands that call over (`Driver.then`) instead of making it. The driver makes it as soon as everything that led there has returned, before it reads the inbox or looks where the run is again. So however many Flight Director round trips a run takes, its loop calls never pile up on Python's stack.
+
 ## Messages
 
 A message the user sends while no relay is open (`autopilot.py message`) is queued in the inbox; it never starts a driver. The driver reads the inbox when it starts, before each worker starts, each time the task loop or the final checks return, and when the task loop is about to start a task. It reaches the Flight Director as job `user-message`, which ends `RESULT: NOTED`; the driver then drops that message, sets `DOCS_MOVED=yes`, and tells the next loop or design call that the docs moved.

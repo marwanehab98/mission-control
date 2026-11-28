@@ -7,7 +7,9 @@ records why in driver.json. It talks to the session only through the run folder'
 Driver.where does the first of these that holds (references/driver.md): a stop; the test launch after a switch, an
 attach or an adoption; an open question; a 1.6.0 run's usage-limit prompt, or a relay no outbox item carries; a saved
 Flight Director result; a fallback; a waiting message; else the station of STEP. Before the task loop starts a task,
-Driver.message_waits (common.yield_hook) reads the inbox, and the loop yields while a message waits.
+Driver.message_waits (common.yield_hook) reads the inbox, and the loop yields while a message waits. A route that goes
+on into the task loop or the final checks hands that call to Driver.then, which makes it once the calls that led there
+have returned, so that a run's loop calls never pile up on Python's stack.
 
 Stop reasons (runbox.STOP_REASONS), recorded in driver.json:
   needs-user  it asked the user something, or a question is still unanswered
@@ -182,6 +184,7 @@ class Driver:
         self.reporting = False  # the report station is running because a stop was asked for
         self.launches_checked = False  # the test launch a start owes an attach or an adoption has run, or was not due
         self.answers = {}  # an outbox number -> the inbox item that answers it, as read_inbox met them
+        self.next_call = None  # (call, its keyword arguments), left to be made once the calls under way return (then)
 
     # -- the driver's life
 
@@ -221,6 +224,9 @@ class Driver:
             while True:
                 try:
                     self.where()
+                    while self.next_call is not None:
+                        (call, kwargs), self.next_call = self.next_call, None
+                        call(self, **kwargs)
                 except common.Halt as halt:
                     if halt.reason != "stop":
                         raise
@@ -368,6 +374,13 @@ class Driver:
         return bool(pending_messages(self.state()))
 
     # -- where the run is
+
+    def then(self, call, **kwargs):
+        """Make call(self, **kwargs) once the calls under way have returned (_drive), before the driver reads the inbox
+        or looks where the run is again. A route that goes on into a loop hands that call over here, as the last thing
+        it does (there is room for one): made from inside the calls that led to it, each loop call would start deeper in
+        the stack, until a long run's reached Python's limit."""
+        self.next_call = (call, kwargs)
 
     def where(self):
         """Do the first thing the run is waiting for. The rules are tried in this order."""

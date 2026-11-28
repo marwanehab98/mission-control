@@ -1,6 +1,7 @@
 """Tests for the driver's routes for the task loop, the final checks, landing and the report, the user's messages,
 runs started on 1.6.0 and a whole run, against the fake CLI. Most drive a run in this process (DriverBase.drive); those
 that kill a driver run it as a process of its own. Run: bash tests/run_all.sh"""
+import inspect
 import json
 import os
 import re
@@ -1142,6 +1143,63 @@ class WholeRun(DriverBase):
         says = [args[0] for kind, args in self.items() if kind == "SAY"]
         self.assertEqual([x.split(" at ")[0] for x in says if x.startswith("Merged task ")],
                          ["Merged task 01", "Merged task 02"])
+
+
+class LongRun(RunBase):
+    """One driver takes however many Flight Director round trips a run has: its loop calls do not pile up on Python's
+    stack."""
+
+    def consult(self):
+        """A worker that asks, and the Flight Director's answer to it."""
+        answer = self.tmp / "answer.md"
+        answer.write_text("Use the strict reading.\n", encoding="utf-8")
+        return ["ask", self.fd(f"RESULT: ANSWER {answer}")]
+
+    def loop_calls_and_depths(self):
+        """(class name, depth of Python's stack) of each call of the task loop and of the final checks."""
+        calls = []
+        for loop in (run_task.Loop, run_finish.Finish):
+            def advance(this, *args, _real=loop.advance):
+                calls.append((type(this).__name__, len(inspect.stack(0))))
+                return _real(this, *args)
+
+            patcher = unittest.mock.patch.object(loop, "advance", advance)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        return calls
+
+    def test_two_hundred_consults_in_one_driver(self):
+        reply, _ = self.pr_ready()
+        self.behave(*self.consult() * 200, *self.passes(2), "pass", reply)
+        self.drive()
+        self.assertNotIn("ERROR", self.kinds(), f"{self.items()}\n{self.output[-3000:]}")
+        self.assert_stopped("needs-user")
+        self.assertEqual(self.items()[-1][0], "LANDING", self.items())
+        self.assertEqual((self.merged(), self.jobs()), (["01", "02"], ["consult"] * 200 + ["pr"]))
+
+    def test_every_way_into_a_loop_call_starts_it_as_high_up_the_stack_as_the_station_does(self):
+        calls = self.loop_calls_and_depths()
+        self.task("F1", "none")
+        note = self.tmp / "note.md"
+        note.write_text("steps 1-2 done\n", encoding="utf-8")
+        reply, _ = self.pr_ready()
+        # Task 01's Crew asks; task 02 is escalated; the final review queues the fix F1, and its re-review asks.
+        self.behave(*self.consult(), *self.passes(), *ESCALATED,
+                    self.fd(f"RESULT: ESCALATE HEAD {note} antigravity:g@xhigh"), *self.passes(),
+                    "fix", self.fd("RESULT: FINAL_FIX F1"), *self.passes(),
+                    *self.consult(), self.fd("VERDICT: PASS"), reply)
+        self.drive()
+        self.assert_stopped("needs-user")
+        self.assertEqual((self.items()[-1][0], self.merged(), self.jobs()),
+                         ("LANDING", ["01", "02", "F1"], ["consult", "escalate", "final-review", "consult", "pr"]),
+                         self.output[-3000:])
+        # The station's call, the consult's answer, the escalation's answer; the empty queue, the final review's
+        # result; the queued fix, the empty queue again and the re-review's answer.
+        self.assertEqual([name for name, _ in calls],
+                         ["Loop", "Loop", "Loop", "Finish", "Finish", "Loop", "Finish", "Finish"])
+        # Their ways there differ by a call or two. One made from inside the call before it is at least four deeper.
+        depths = [depth for _, depth in calls]
+        self.assertLessEqual(max(depths) - min(depths), 3, depths)
 
 
 # A reference-transaction hook of the test's repo: while the hold file exists, an update of the feature branch waits,

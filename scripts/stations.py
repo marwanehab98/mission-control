@@ -12,7 +12,8 @@ path at the end of a line that is not quoted (probe.py's, a saved result's) is r
 as the rest of the line, and the file of a loop's PROMPT is told from its reply words by what is there.
 
 Every loop and Flight Director call goes through common.call, with a new Run, Design, Prober, Loop or Finish object
-each time.
+each time. A route that goes on into the task loop or the final checks (a result the loop asked for, QUEUE_EMPTY,
+RUN_QUEUE) hands that call to Driver.then instead of making it.
 
 Status lines it emits (outbox items, through the driver):
   SAY <text>                       a task merged, the plan approved and where to follow it, or what a script said that
@@ -211,11 +212,12 @@ RESULT_ROWS = [
      lambda driver_, saved, words: _meta_fixed(driver_, saved, words)),
     ("STOP", lambda r: r.get("STEP") == "3 setup", lambda driver_, saved, words: _stop_asked(driver_, saved, words)),
     ("ANSWER", _step_starts("run_task"),
-     lambda driver_, saved, words: task_advance(driver_, answer_path=rest_path(words, 2))),
-    (ANY, _step_starts("run_task"), lambda driver_, saved, words: task_advance(driver_, director_result=saved)),
+     lambda driver_, saved, words: driver_.then(task_advance, answer_path=rest_path(words, 2))),
+    (ANY, _step_starts("run_task"), lambda driver_, saved, words: driver_.then(task_advance, director_result=saved)),
     ("ANSWER", _step_starts("run_finish"),
-     lambda driver_, saved, words: finish_advance(driver_, answer_path=rest_path(words, 2))),
-    (ANY, _step_starts("run_finish"), lambda driver_, saved, words: finish_advance(driver_, director_result=saved)),
+     lambda driver_, saved, words: driver_.then(finish_advance, answer_path=rest_path(words, 2))),
+    (ANY, _step_starts("run_finish"),
+     lambda driver_, saved, words: driver_.then(finish_advance, director_result=saved)),
     ("PR_READY", _at("5 4"), lambda driver_, saved, words: _emit_landing(driver_, pr_ready=words[2:])),
     ("JIRA_DONE", _at("5 5"), lambda driver_, saved, words: _jira_done(driver_, saved)),
     ("REPORT", _at("5 7"), lambda driver_, saved, words: _reported(driver_, words)),
@@ -685,7 +687,7 @@ def _comes_first(driver_):
 def _queue_empty(driver_, line):
     # The final checks come next, after the plan's tasks and again after a final-fix task's (PHASE finish).
     if not _comes_first(driver_):
-        finish_advance(driver_)
+        driver_.then(finish_advance)
 
 
 def _escalate(driver_, line):
@@ -769,7 +771,7 @@ def _verified(driver_, line):
 
 
 def _run_queue(driver_, line):
-    task_advance(driver_)  # queue.txt holds the final fix alone
+    driver_.then(task_advance)  # queue.txt holds the final fix alone
 
 
 def station_finish_loop(driver_):
