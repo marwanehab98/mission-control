@@ -40,7 +40,8 @@ What `apply` changes besides ROLE_DIRECTOR, ROLE_SAFETY, ROLE_CREW and CREW_TOP:
 
 `pause` stops the call running on the run (run_design.py, run_task.py, run_finish.py, probe.py or
 run_director.py) with SIGTERM: the call stops its worker and ends with `ERROR INTERRUPTED`, and the same command
-run again resumes it. State is left as the call left it.
+run again resumes it. State is left as the call left it. A run's driver (autopilot.py drive) is stopped the same
+way: it stops its worker and records reason `paused`, and autopilot.py start carries the run on.
 Exit 0  STOPPED <pid>     the call was stopped
 Exit 0  IDLE              no call is running on this run
 Exit 2  ERROR STILL_RUNNING <pid>   the call did not end within the wait
@@ -61,7 +62,8 @@ from pairs import parse_pair  # noqa: E402
 from roles import ROLES, check, save_selection  # noqa: E402
 
 REJECTED = 1
-SCRIPTS = ("run_design.py", "run_task.py", "run_finish.py", "run_director.py", "probe.py", "switch.py")
+SCRIPTS = ("run_design.py", "run_task.py", "run_finish.py", "run_director.py", "probe.py", "switch.py",
+           "autopilot.py")
 PAUSE_WAIT = 60  # seconds a stopped call gets to stop its worker and release the run
 
 

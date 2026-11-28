@@ -107,6 +107,14 @@ def newest_question(run_dir):
     return next((item for item in reversed(runbox.outbox_after(run_dir, 0)) if item.get("awaits")), None)
 
 
+def open_question(run_dir):
+    """What a session command may answer: the newest question while nothing in the inbox answers it, else None."""
+    question = newest_question(run_dir)
+    if question is None or runbox.answer_for(run_dir, question["n"]) is not None:
+        return None
+    return question
+
+
 def pending_messages(state):
     """The paths in PENDING_MESSAGES, the oldest first."""
     return shlex.split(str(state.get("PENDING_MESSAGES") or ""))
