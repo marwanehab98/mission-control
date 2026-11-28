@@ -9,6 +9,7 @@ one has got to its sleep.
   sleep    one fake worker that sleeps TEST_SLEEP seconds (default 60); then the driver stops, done
   idle     sleeps TEST_SLEEP seconds with no worker, changing nothing; then the driver stops, done
   report   writes <RUN_DIR>/reported; then the driver stops, done
+  done     the driver stops, done
 """
 import json
 import os
@@ -74,10 +75,16 @@ def idle(d):
     raise driver.Stop("done")
 
 
+def done(d):
+    trace(d, "done")
+    raise driver.Stop("done")
+
+
 def report(d):
     trace(d, "report")
     (d.run_dir / "reported").write_text("reported\n", encoding="utf-8")
     raise driver.Stop("done")
 
 
-driver.STATIONS.update({"t": station_t, "t2": station_t2, "sleep": sleeping_worker, "idle": idle, "report": report})
+driver.STATIONS.update({"t": station_t, "t2": station_t2, "sleep": sleeping_worker, "idle": idle, "report": report,
+                        "done": done})

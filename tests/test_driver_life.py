@@ -154,6 +154,133 @@ class Start(DriverBase):
         self.assertFalse(gone.parent.exists())
 
 
+class Inbox(DriverBase):
+    def setUp(self):
+        super().setUp()
+        self.set_state(STEP="done")
+
+    def request(self, kind, *args, **kw):
+        return runbox.request(self.run_dir, kind, args, **kw)
+
+    def handovers(self):
+        log = self.run_dir / "handovers.md"
+        return log.read_text(encoding="utf-8").splitlines() if log.exists() else []
+
+    def test_inbox_items_take_effect_in_order(self):
+        relay = self.run_dir / "relay"
+        first, second = str(relay / "001-from-user.md"), str(relay / "002-from-user.md")
+        self.request("message", first)
+        self.request("message", second)
+        self.request("after-limit", "continue")
+        self.request("attach", session="x:1")
+        self.drive()
+        self.assertEqual(self.stopped(), ("stopped", "done"), self.output)
+        self.assertEqual(driver.pending_messages(common.Run(self.state)), [first, second])
+        self.assertEqual(self.st("PENDING_MESSAGES"), f"{first} {second}")
+        self.assertEqual((self.st("AFTER_LIMIT"), self.st("LISTENER_LABEL"), self.st("INBOX_POS")),
+                         ("continue", "x:1", "4"))
+        [line] = self.handovers()
+        stamp, rest = line.split(" ", 1)
+        self.assertEqual(datetime.datetime.fromisoformat(stamp).utcoffset(), datetime.timedelta(0))
+        self.assertEqual(rest, "none -> x:1; director=antigravity:big@high safety=antigravity:g@high "
+                               "crew=antigravity:g@high; STEP=done")
+        self.assertRegex(self.progress(), r"(?m)^\d\d:\d\d:\d\d \[progress\] hand-over: none -> x:1$")
+        self.assertIn(" hand-over: none -> x:1\n", (self.run_dir / "mission-log.md").read_text(encoding="utf-8"))
+
+    def test_an_item_is_read_once(self):
+        self.request("attach", session="x:1")
+        self.drive()
+        self.drive()
+        self.assertEqual(len(self.handovers()), 1)
+        self.assertEqual(self.progress().count("hand-over:"), 1)
+
+    def test_a_hand_over_is_recorded_only_when_the_session_changes(self):
+        for label in ("x:1", "x:1", "y:2"):
+            self.request("attach", session=label)
+        self.drive()
+        self.assertEqual([h.split(" ", 1)[1].split(";")[0] for h in self.handovers()], ["none -> x:1", "x:1 -> y:2"])
+
+    def test_answers_and_requests_are_kept_for_where_the_run_is(self):
+        relay = runbox.emit(self.run_dir, "RELAY", "/r/001-to-user.md")
+        self.request("reply-file", "/r/001-from-user.md", answers=relay)
+        self.request("reply-file", "/r/002-from-user.md", answers=relay)
+        self.request("stop")
+        self.request("fallback")
+        d = driver.Driver(self.state)
+        self.assertEqual((d.stop_requested, d.fallback_requested, d.attached, d.answers), (False, False, False, {}))
+        d.read_inbox()
+        self.assertEqual((d.stop_requested, d.fallback_requested, d.attached), (True, True, False))
+        self.assertEqual({n: item["args"] for n, item in d.answers.items()}, {relay: ["/r/001-from-user.md"]})
+        self.assertEqual(self.st("INBOX_POS"), "4")
+        # A driver killed after reading them leaves them for the next one.
+        next_driver = driver.Driver(self.state)
+        self.assertEqual((next_driver.stop_requested, next_driver.fallback_requested), (True, True))
+        next_driver.stop_requested = next_driver.fallback_requested = False
+        self.assertEqual((d.stop_requested, d.fallback_requested), (False, False))
+        self.request("attach", session="x:1")
+        d.read_inbox()
+        self.assertTrue(d.attached)
+
+    def test_message_paths_with_a_space_stay_apart(self):
+        paths = ["/home/u/My Runs/relay/001-from-user.md", "/home/u/o'brien/002-from-user.md", "/plain/003.md"]
+        for path in paths:
+            self.request("message", path)
+        self.drive()
+        self.assertEqual(driver.pending_messages(common.Run(self.state)), paths)
+        self.assertEqual(driver.pending_messages({}), [])
+
+    def test_a_bad_record_stops_the_driver(self):
+        for text in ('{"v": 1, "n": 1, "kind"', '{"v": 9, "n": 1, "kind": "stop"}'):
+            with self.subTest(text=text):
+                bad = self.run_dir / "inbox" / "0001.json"
+                bad.parent.mkdir(exist_ok=True)
+                bad.write_text(text, encoding="utf-8")
+                n = len(self.outbox())
+                self.drive()
+                self.assertEqual(self.stopped(), ("stopped", "error"), self.output)
+                self.assertEqual(self.items()[n:], [("ERROR", [f"BAD_RECORD {bad}"])])
+                self.assertIsNone(self.st("INBOX_POS"))
+                self.assertEqual(self.trace(), [])
+
+    def test_a_bad_outbox_record_is_reported_by_name(self):
+        bad = self.run_dir / "outbox" / "0001.json"
+        bad.parent.mkdir(exist_ok=True)
+        bad.write_text('{"v": 1, "n": 1, "kind": "SHOUT"}', encoding="utf-8")
+        self.drive()
+        self.assertEqual(self.stopped(), ("stopped", "error"), self.output)
+        self.assertEqual(json.loads((self.run_dir / "outbox" / "0002.json").read_text())["args"], [f"BAD_RECORD {bad}"])
+
+    def test_the_inbox_is_read_again_when_a_station_returns(self):
+        seen = []
+
+        def send_then_look(d):
+            seen.append(self.st("PENDING_MESSAGES"))
+            if len(seen) == 2:
+                raise driver.Stop("done")
+            runbox.request(d.run_dir, "message", ["/r/001-from-user.md"])
+
+        driver.STATIONS["send"] = send_then_look
+        self.set_state(STEP="send")
+        self.drive()
+        self.assertEqual(seen, [None, "/r/001-from-user.md"])
+
+    def test_the_task_loop_is_asked_to_yield_while_a_message_waits(self):
+        asked = []
+
+        def look(d):
+            asked.append(common.yield_hook())
+            runbox.request(d.run_dir, "message", ["/r/001-from-user.md"])
+            d.read_inbox()
+            asked.append(common.yield_hook())
+            raise driver.Stop("done")
+
+        driver.STATIONS["look"] = look
+        self.set_state(STEP="look")
+        self.drive()
+        self.assertEqual(asked, [False, True], self.output)
+        self.assertIsNone(common.yield_hook)  # the driver's hooks end with its life
+
+
 class PluginVersion(unittest.TestCase):
     def test_version_comes_from_the_manifest_then_the_version_file(self):
         cases = [
