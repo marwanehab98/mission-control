@@ -65,7 +65,11 @@ class GoldenTests(unittest.TestCase):
     def test_driver_lines_are_notes_and_not_cues(self):
         """The new [progress] lines a driver writes are shown by wait, and wake it; the animation shows nothing."""
         for line in ("12:00:00 [progress] hand-over: none -> x:1",
-                     "12:00:00 [progress] driver stopped: no session has listened for 10 minutes"):
+                     "12:00:00 [progress] driver stopped: no session has listened for 10 minutes",
+                     "12:00:00 [progress] usage limit on claude:opus@high: waiting until 03:00, then retrying",
+                     "12:00:00 [progress] usage limit on claude:opus@high: retrying",
+                     "12:00:00 [progress] usage limit on antigravity:big@high: waiting until 03:00, then retrying",
+                     "12:00:00 [progress] usage limit on antigravity:big@high: retrying"):
             with self.subTest(line=line):
                 self.assertTrue(watch.shows(line))
                 self.assertTrue(watch.wakes(line))

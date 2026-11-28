@@ -259,10 +259,16 @@ class Status(AutopilotBase):
         (self.run_dir / ".driver.lock").touch()
         before = self.snapshot()
         lines = self.expect("status", "STATUS")
-        self.assertEqual(lines[:4], ["DRIVER stopped needs-user", "STEP t", "OPEN RELAY",
-                                     "USAGE_WAIT_UNTIL 1795867200"])
+        until = time.strftime("%Y-%m-%d %H:%M", time.localtime(1795867200))
+        self.assertEqual(lines[:4], ["DRIVER stopped needs-user", "STEP t", "OPEN RELAY", f"USAGE_WAIT_UNTIL {until}"])
         self.assertEqual([line.split(" ", 2)[2] for line in lines[4:-1]], [f"event {i}" for i in range(2, 12)])
         self.assertEqual(self.snapshot(), before)
+
+    def test_status_shows_a_wait_time_it_cannot_read_as_it_is(self):
+        for until in ("soon", "1e30", "nan"):
+            with self.subTest(until=until):
+                self.set_state(USAGE_WAIT_UNTIL=until)
+                self.assertIn(f"USAGE_WAIT_UNTIL {until}", self.expect("status", "STATUS"))
 
     def test_status_names_the_driver_the_step_and_the_open_question(self):
         record = self.run_dir / "driver.json"
@@ -439,15 +445,42 @@ class Waiting(AutopilotBase):
         self.assertRegex(header, r"^\*\*Still running \([0-9.]+m check-in\)\*\*$")
         self.assertTrue(said.endswith("`01-impl` (+5s): half way through"), said)
 
-    def test_a_usage_wait_holds_wait_until_wait_hold(self):
+    def test_wait_does_not_end_for_quiet_during_a_usage_wait(self):
         self.alive()
         until = int(time.time()) - 3600  # a reset time already past is shown all the same
         self.set_state(USAGE_WAIT_UNTIL=until, WAIT_HOLD=3)
-        began = time.monotonic()
-        lines = self.wait("--wait", "1")
-        self.assertGreaterEqual(time.monotonic() - began, 3)
-        self.assertEqual(lines, [f"Waiting for the usage limit to reset at "
-                                 f"{time.strftime('%H:%M', time.localtime(until))}.", "RUNNING"])
+        note = f"Waiting for the usage limit to reset at {time.strftime('%H:%M', time.localtime(until))}."
+        with self.subTest("quiet"):
+            proc = self.listening("--wait", "1")
+            began = time.monotonic()
+            time.sleep(2)
+            self.assertIsNone(proc.poll(), "the wait ended for quiet")
+            self.assertEqual(self.lines_of(proc), [note, "RUNNING"])
+            self.assertGreaterEqual(time.monotonic() - began, 2.5)
+        with self.subTest("an outbox item"):
+            self.set_state(WAIT_HOLD=60)
+            proc = self.listening("--wait", "1")
+            began = time.monotonic()
+            runbox.emit(self.run_dir, "SWITCH")
+            self.assertEqual(self.lines_of(proc)[-1], "SWITCH")
+            self.assertLess(time.monotonic() - began, 10)
+
+    def test_a_killed_wait_changes_nothing(self):
+        self.alive()
+        self.set_state(USAGE_WAIT_UNTIL=int(time.time()) + 600, WAIT_HOLD=60)
+        runbox.set_outbox_pos(self.run_dir, runbox.emit(self.run_dir, "SAY", "delivered before"))
+
+        def records():
+            paths = [self.state, self.run_dir / ".outbox.pos", *sorted((self.run_dir / "outbox").iterdir())]
+            return {p.name: p.read_bytes() for p in paths}
+
+        before = records()
+        proc = self.listening("--wait", "1")
+        common.progress(common.Run(self.state), "[progress] a line worth a turn", milestone=True)
+        time.sleep(1)
+        proc.kill()
+        self.assertEqual(proc.wait(timeout=10), -signal.SIGKILL)
+        self.assertEqual(records(), before)
 
     def test_a_reset_time_that_cannot_be_read_holds_nothing(self):
         self.alive()

@@ -59,8 +59,8 @@ The last line of stdout is the status; earlier lines are notes. A path with a sp
   stop    start's lines; or pause's ERROR lines, and then nothing is started
   fallback  REJECTED not in the design phase; otherwise as stop
   status  STATUS; its notes are DRIVER running <pid>|stopped <reason>|crashed|none, STEP <STEP>|none, OPEN <kind of
-          the open question>|none, DECK <port> while a deck serves the run, USAGE_WAIT_UNTIL <value> during a usage
-          wait, and the last 10 lines of the mission log
+          the open question>|none, DECK <port> while a deck serves the run, USAGE_WAIT_UNTIL <YYYY-MM-DD HH:MM>
+          during a usage wait (local time), and the last 10 lines of the mission log
   drive   ERROR RUN_BUSY ... | ERROR MISSING_FILE <state> when it cannot hold the run
 Any of them: ERROR BAD_RECORD <file> when a record in the run folder cannot be read.
 Exit 0 whenever a status line was printed, whatever it says (drive: always, its end is in driver.json and the
@@ -248,13 +248,14 @@ def wait_position(run_dir):
     return (offset, False) if type(offset) is int and offset >= 0 else (0, True)
 
 
-def usage_reset(state):
-    """When the open usage-limit wait ends, as HH:MM; None when none is open or its time cannot be read."""
+def usage_reset(state, form="%H:%M"):
+    """When the open usage-limit wait ends, as local time in this form; None when none is open or its time cannot be
+    read."""
     until = state.get("USAGE_WAIT_UNTIL")
     if not until:
         return None
     try:
-        return time.strftime("%H:%M", time.localtime(float(until)))
+        return time.strftime(form, time.localtime(float(until)))
     except (TypeError, ValueError, OverflowError, OSError):
         return None
 
@@ -512,7 +513,8 @@ def cmd_status(state_path, ns):
     if port is not None:
         lines.append(f"DECK {port}")
     if state.get("USAGE_WAIT_UNTIL"):
-        lines.append(f"USAGE_WAIT_UNTIL {state['USAGE_WAIT_UNTIL']}")
+        until = usage_reset(state, "%Y-%m-%d %H:%M") or one_line(state["USAGE_WAIT_UNTIL"])
+        lines.append(f"USAGE_WAIT_UNTIL {until}")
     mission_log = run_dir / "mission-log.md"
     if mission_log.is_file():
         lines += mission_log.read_text(encoding="utf-8", errors="replace").splitlines()[-10:]
