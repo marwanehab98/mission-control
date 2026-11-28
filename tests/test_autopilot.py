@@ -588,6 +588,14 @@ class Attaching(AutopilotBase):
         self.assertEqual(lines[-2:], ["after", "RUNNING"], lines)
         self.assertIn("Task 01: merged", "\n".join(lines))
 
+    def test_a_wait_still_waiting_its_turn_at_an_attach_is_taken_over_too(self):
+        self.stopped_for()
+        self.hold_lock(3, name=".watch.lock")  # an earlier wait of the same session, on its way out
+        queued = self.background("wait")
+        time.sleep(1)  # it has started, and waits for the lock
+        self.expect("attach", "ATTACHED")
+        self.assertEqual(self.lines_of(queued), ["TAKEN_OVER"])
+
     def test_attach_moves_delivery_back_to_the_open_question(self):
         self.set_state(STEP="done")
         runbox.emit(self.run_dir, "SAY", "a note")
@@ -705,6 +713,15 @@ class Replying(AutopilotBase):
         self.answer("reply-word", "retry")  # answered already: nothing is open, not even the RELAY before it
         for args in (["--word", "stop"], ["--file", good]):
             self.assertEqual(self.rejected(*args), "REJECTED the question is answered already")
+        # A good reply writes one request that answers the open question, and the driver it starts hands it on.
+        self.set_state(DRIVER_PROMPT="test", INBOX_POS=len(self.inbox()), DELIVERED_ANSWER=len(self.outbox()))
+        question = runbox.emit(self.run_dir, "PROMPT", "/r/prompt-2.md", "retry", "stop")
+        before = self.inbox()
+        item = self.started("--word", "retry")
+        self.assertEqual(self.inbox(), [*before, item])
+        self.assertEqual((item["kind"], item["args"], item["answers"], item["session"]),
+                         ("reply-word", ["retry"], question, f"claude:{os.getpid()}"))
+        self.assertEqual((self.run_dir / "answered").read_text(encoding="utf-8"), "retry\n")
 
     def test_landing_results_are_checked_for_the_run_s_repos(self):
         runbox.emit(self.run_dir, "LANDING", "/r/landing.md")
@@ -716,15 +733,6 @@ class Replying(AutopilotBase):
                         ["api:kept", "web:merged"]):
             with self.subTest(multi=results):
                 self.rejected("--landed", *results)
-
-    def test_a_good_word_writes_one_answer_and_starts_a_driver(self):
-        self.set_state(DRIVER_PROMPT="test")
-        n = runbox.emit(self.run_dir, "PROMPT", "/r/prompt-1.md", "retry", "stop")
-        item = self.started("--word", "retry")
-        self.assertEqual((item["kind"], item["args"], item["answers"], item["session"]),
-                         ("reply-word", ["retry"], n, f"claude:{os.getpid()}"))
-        self.assertEqual(len(self.inbox()), 1)
-        self.assertEqual((self.run_dir / "answered").read_text(encoding="utf-8"), "retry\n")
 
     def test_a_good_file_and_landing_name_what_they_answer(self):
         n = runbox.emit(self.run_dir, "RELAY", "/r/001-to-user.md")

@@ -321,21 +321,20 @@ def deliver(run_dir, generation, lines, offset, item=None):
         watch.write_json(run_dir / ".wait.pos", {"offset": offset})
 
 
-def listen(state_path, wait, batch):
-    """Wait until one of wait's endings (see the module text) holds, then print it with its notes."""
+def listen(state_path, generation, wait, batch):
+    """Wait until one of wait's endings (see the module text) holds, then print it with its notes. generation: the
+    listener's when this wait started."""
     run_dir = state_path.parent
-    # Only attach raises the generation. A lower one is an unreadable .listener, which reads as 0: no take-over.
-    generation = runbox.read_listener(run_dir)["gen"]
-    runbox.beat(run_dir)
-    start = beaten = time.monotonic()
+    start, beaten = time.monotonic(), None
     offset, first = wait_position(run_dir)
     lines, woke = [], None
     while True:
+        # Only attach raises the generation. A lower one is an unreadable .listener, which reads as 0: no take-over.
         if runbox.read_listener(run_dir)["gen"] > generation:
             print("TAKEN_OVER", flush=True)
             return
         now = time.monotonic()
-        if now - beaten >= BEAT_EVERY:
+        if beaten is None or now - beaten >= BEAT_EVERY:
             runbox.beat(run_dir)
             beaten = now
         free = driver_free(run_dir)  # looked at first: all that a driver which has ended wrote is there to read then
@@ -432,10 +431,12 @@ def cmd_start(state_path, ns):
 
 def cmd_wait(state_path, ns):
     runbox.check_settings(read_state(state_path))
+    # Read before waiting for the lock: an attach while this wait waits its turn takes it over, as one later does.
+    generation = runbox.read_listener(state_path.parent)["gen"]
     with (state_path.parent / ".watch.lock").open("a+", encoding="utf-8") as lock:
         if not watch.take_lock(lock):
             return ["WATCHING"]
-        listen(state_path, ns.wait, ns.batch)
+        listen(state_path, generation, ns.wait, ns.batch)
     return []  # listen has printed its lines, as it recorded them delivered
 
 
