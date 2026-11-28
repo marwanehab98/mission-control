@@ -100,6 +100,10 @@ def director(driver_, op, job=None, input=None, file=None, keep_open=None, spec=
     ns = argparse.Namespace(op=op, state=str(driver_.state_path), pair=pair, job=None if spec else job,
                             input=None if spec else input, spec=spec, keep_open=bool(keep_open), file=file)
     code, line, _ = common.call(lambda events: run_director.run_cmd(ns))
+    if op == "start" and job == "resume" and _first_word(line) != "ERROR" and driver_.fallback_requested:
+        # The fallback a request asked for has run. What its result leads to (the job sent again, the design
+        # workers after it) is the run going on, and a driver stopped there must not start another fallback.
+        driver_.fallback_requested = False
     driver_.director_call = {"op": op, "spec": spec, "file": file}
     route(driver_, "director", code, line,
           again=lambda: director(driver_, op, job=job, input=input, file=file, keep_open=keep_open, spec=spec))
@@ -381,15 +385,9 @@ def rule_fallback(driver_):
         driver_.fallback_requested = False
         driver_.state().log("fallback asked for after plan approval: skipped (there is no conversation to replace)")
         return False
-    # As a stop request (Driver._report): done with once the fallback ends the run or asks the user something; a
-    # driver that stops for anything else, or is killed, leaves it to the next one.
-    try:
-        director_failed(driver_)
-    except driver.Stop as stop:
-        if stop.reason in ("done", "needs-user"):
-            driver_.fallback_requested = False
-        raise
-    driver_.fallback_requested = False
+    # The request is done with once the fallback's own call has returned a status other than ERROR (director); a
+    # driver killed before that, or a call that ends in an ERROR, leaves it to the next driver.
+    director_failed(driver_)
     return True
 
 

@@ -5,6 +5,7 @@ import json
 import re
 import shutil
 import sys
+import time
 import unittest
 import unittest.mock
 from pathlib import Path
@@ -667,6 +668,31 @@ class SwitchAndAttach(DesignBase):
         self.assertIn("JOB: resume", resume["prompt"])
         self.assertIn("mission-control Flight Director job: lens-done", again["prompt"])
         self.assertIsNone(self.st("FALLBACK_REQUESTED"))
+
+    def test_a_fallback_that_started_is_not_started_again_by_the_next_driver(self):
+        # The fallback answers RESUMED and the resent job asks for a lens pass; nobody has listened by the time its
+        # worker is due, so the driver stops as unattended. The fallback the request asked for has already run.
+        concepts = self.tmp / "concepts.md"
+        concepts.write_text("concepts\n", encoding="utf-8")
+        self.set_state(PHASE="design", STEP="run_design job", LAST_JOB="lens-done", LAST_JOB_INPUT="/r/lens-1.md")
+        runbox.request(self.run_dir, "fallback", session="test")
+        self.behave({"do": "response", "text": "RESULT: RESUMED\n", "conv_id": "dir_2"},
+                    {"do": "response", "text": f"RESULT: NEED lens {concepts}\n", "conv_id": "dir_2"})
+        launches = []
+
+        def clock():
+            launches.append(1)  # the driver reads its clock once per worker it is about to start
+            return time.time() + (0 if len(launches) <= 2 else 10 ** 6)
+
+        self.drive(clock=clock)
+        self.assertEqual(self.stopped(), ("stopped", "unattended"), self.output)
+        self.assertEqual(len(self.calls()), 2)
+        self.assertIsNone(self.st("FALLBACK_REQUESTED"))
+        self.behave("write-output", {"do": "response", "text": f"RESULT: RELAY {self.relay_file()}\n",
+                                     "conv_id": "dir_2"})
+        self.drive()
+        self.assertEqual(self.stopped(), ("stopped", "needs-user"), self.output)
+        self.assertEqual([c for c in self.calls() if "JOB: resume" in c["prompt"]], [self.calls()[0]])
 
     def test_a_fallback_that_ends_in_an_error_is_left_to_the_next_driver(self):
         self.set_state(PHASE="design", STEP="run_design job", TOPIC=None)  # the fallback's spec cannot be filled

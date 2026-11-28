@@ -13,7 +13,7 @@ Every time a station returns, the driver reads the inbox and then does the first
 3. A question is open and an inbox item answers it: the answer goes to what asked. A relay answered with a file goes back to the Flight Director's conversation (`run_director reply --file`, after `OPEN_RELAY` and `LAST_DIRECTOR_RESULT` are cleared and `WAITING_ON` is `director`). A prompt the driver asked itself goes to that prompt's handler.
 4. A question is open and nothing answers it: stop with `needs-user`. Nothing is emitted again.
 5. `LAST_DIRECTOR_RESULT` is `RESULT <saved>` and the file exists (a driver stopped between the Flight Director's answer and its routing): route `<saved>` as below. `NOTIFY <path> <saved>`: emit `NOTIFY <path>` unless an outbox item already carries it, then `notify-ack`.
-6. A `fallback` item was read: in the design phase, start a fallback Flight Director ("Flight Director lost" below). The request stays recorded until that fallback ends the run or asks the user something, so a driver that stops for anything else, or is killed, leaves it to the next one. After plan approval it is logged and skipped.
+6. A `fallback` item was read: in the design phase, start a fallback Flight Director ("Flight Director lost" below). The request stays recorded until that fallback's own call has returned a status other than `ERROR`, so a driver killed before then, or a call that ends in an error, leaves it to the next one; what the fallback's result leads to afterwards is the run going on, and never starts a second fallback. After plan approval it is logged and skipped.
 7. By `STEP`, the station below. A `STEP` with no station is `ERROR UNROUTED state STEP=<STEP>`.
 
 ## The stations
