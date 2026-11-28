@@ -550,14 +550,15 @@ class Landing(RunBase):
         self.assertEqual(self.landing_file()["PUSH_NOW"], "yes")
         self.answer("landed", "pr=https://example.test/pr/1")
         reply, report = self.report_reply()
-        self.behave(self.fd("RESULT: JIRA_DONE moved PAY-1 to In Review"), reply)
+        outcome = 'RESULT: JIRA_DONE Commented on PAY-1. No transition meant "in review" - the status is unchanged.'
+        self.behave(self.fd(outcome), reply)
         self.drive()
         self.assert_done(report)
         self.assertEqual(self.director_calls()[-2:],
                          [("jira-close", "https://example.test/pr/1"),
                           ("report", f"{self.run_dir / 'mission-log.md'} {self.run_dir / 'costs.md'}")])
         self.assertEqual([c["model"] for c in self.calls()[-2:]], ["small-high", "small-high"])
-        for line in ("PR https://example.test/pr/1", "RESULT: JIRA_DONE moved PAY-1 to In Review"):
+        for line in ("PR https://example.test/pr/1", outcome):  # the report reads it: the whole line
             self.assertIn(f" {line}\n", self.mission_log())
         self.assertFalse(self.impl.exists())
         self.assertFalse(self.branch_exists(self.main, "impl"))

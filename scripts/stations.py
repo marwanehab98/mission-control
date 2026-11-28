@@ -217,7 +217,7 @@ RESULT_ROWS = [
      lambda driver_, saved, words: finish_advance(driver_, answer_path=rest_path(words, 2))),
     (ANY, _step_starts("run_finish"), lambda driver_, saved, words: finish_advance(driver_, director_result=saved)),
     ("PR_READY", _at("5 4"), lambda driver_, saved, words: _emit_landing(driver_, pr_ready=words[2:])),
-    ("JIRA_DONE", _at("5 5"), lambda driver_, saved, words: _jira_done(driver_, words)),
+    ("JIRA_DONE", _at("5 5"), lambda driver_, saved, words: _jira_done(driver_, saved)),
     ("REPORT", _at("5 7"), lambda driver_, saved, words: _reported(driver_, words)),
 ]
 
@@ -936,8 +936,9 @@ def _close_jira(driver_):
     return True
 
 
-def _jira_done(driver_, words):
-    driver_.state().log(" ".join(words))
+def _jira_done(driver_, saved):
+    # The line as it was written: what was done to the issue is prose, which result_words would cut short.
+    driver_.state().log(common.first_nonempty_line(Path(saved).read_text(encoding="utf-8")))
     landing(driver_, 6)
 
 
