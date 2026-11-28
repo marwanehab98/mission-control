@@ -12,7 +12,7 @@ import unittest.mock
 from pathlib import Path
 
 from driver_helpers import SCRIPTS, DriverBase
-from helpers import META
+from helpers import META, sh
 
 sys.path.insert(0, str(SCRIPTS))
 import common  # noqa: E402
@@ -58,6 +58,53 @@ class RunBase(DriverBase):
     def fd(text, **extra):
         """A Flight Director reply."""
         return {"do": "response", "text": f"{text}\n", **extra}
+
+    # -- the run
+
+    def commit(self, repo, name):
+        (Path(repo) / name).write_text(f"{name}\n", encoding="utf-8")
+        sh("git", "-C", str(repo), "add", name)
+        sh("git", "-C", str(repo), "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", name)
+        return sh("git", "-C", str(repo), "rev-parse", "HEAD")
+
+    def branch_exists(self, repo, name):
+        return sh("git", "-C", str(repo), "branch", "--list", name) != ""
+
+    def merged_work(self):
+        """A task's commit on the feature branch, as the task loop leaves it: the branch is ahead of main."""
+        head = self.commit(self.impl, "work.txt")
+        sh("git", "-C", str(self.main), "update-ref", "refs/heads/feature", head)
+        self.set_state(LAST_MERGED=head)
+
+    def at_final_checks(self):
+        """Every queued task is merged: the final checks are next."""
+        self.merged_work()
+        (self.run_dir / "queue.txt").write_text("\n", encoding="utf-8")
+        self.set_state(STEP="run_finish start")
+
+    def at_landing(self, **values):
+        """The final checks passed: landing is next, at item 4."""
+        self.merged_work()
+        (self.run_dir / "queue.txt").write_text("\n", encoding="utf-8")
+        log = self.run_dir / "verify-1.log"
+        log.write_text("passed\n", encoding="utf-8")
+        self.set_state(PHASE="finish", STEP="5 4", FIN_PHASE="verified", VERIFY_LOG=str(log),
+                       FIN_VERIFY_LOG=str(log), **values)
+
+    def landing_file(self):
+        """The KEY=VALUE lines of the file the open LANDING names."""
+        kind, (path,) = self.items()[-1]
+        self.assertEqual((kind, path), ("LANDING", str(self.run_dir / "landing.txt")), f"{self.items()}\n{self.output}")
+        return common.read_meta(path)
+
+    def pr_ready(self):
+        title, body = self.tmp / "pr-title.txt", self.tmp / "pr-body.md"
+        return self.fd(f"RESULT: PR_READY {title} {body}"), f"{title} {body}"
+
+    def report_reply(self):
+        report = self.relay / "report.md"
+        report.write_text("The run is done.\n", encoding="utf-8")
+        return self.fd(f"RESULT: REPORT {report}"), str(report)
 
     # -- what happened
 
@@ -290,6 +337,414 @@ class TaskLoop(RunBase):
         path = self.st("PROMPT_FILE_01")
         self.assertIn(" ", path)
         self.assertEqual(self.items()[-1], ("PROMPT", [path, "retry", "stop"]), self.output)
+
+
+class FinalChecks(RunBase):
+    def test_verified_leads_to_landing(self):
+        self.at_final_checks()
+        reply, words = self.pr_ready()
+        self.behave("pass", reply)
+        self.drive()
+        self.assert_stopped("needs-user")
+        log = self.run_dir / "verify-1.log"
+        self.assertEqual(self.landing_file(), {"VERIFY_LOG": str(log), "MODE": "pr", "PUSH_NOW": "no",
+                                               "PR_READY": words})
+        self.assertEqual((self.st("STEP"), self.st("VERIFY_LOG"), self.st("BASE_DRIFT_OK"), self.st("WAITING_ON")),
+                         ("5 4", str(log), "yes", "user"))
+        self.assertEqual(self.director_calls()[-1], ("pr", str(log)))
+        self.assertEqual(self.calls()[-1]["model"], "small-high")  # GROUND_CREW_PAIR
+
+    def test_pr_files_with_spaces_stay_quoted_in_the_landing_file(self):
+        self.at_landing()
+        title, body = self.tmp / "pr files" / "title.txt", self.tmp / "pr files" / "body.md"
+        self.behave(self.fd(f'RESULT: PR_READY "{title}" "{body}"'))
+        self.drive()
+        self.assertEqual(self.landing_file()["PR_READY"], f'"{title}" "{body}"')
+
+    def test_no_remote_written_run_skips_the_pr_job(self):
+        self.at_final_checks()
+        self.set_state(START_HOW="no-remote")
+        self.behave("pass")
+        self.drive()
+        self.assert_stopped("needs-user")
+        self.assertEqual(self.landing_file(), {"VERIFY_LOG": str(self.run_dir / "verify-1.log"), "MODE": "no-remote",
+                                               "PUSH_NOW": "no"})
+        self.assertEqual((self.jobs(), len(self.calls())), ([], 1), self.output)
+
+    def test_final_fix_task_runs_the_queue_and_returns_to_the_final_review(self):
+        self.at_final_checks()
+        self.task("F1", "none")
+        answer, _ = self.pr_ready()
+        self.behave("fix", self.fd("RESULT: FINAL_FIX F1"), *self.passes(), "pass", answer)
+        self.drive()
+        self.assert_stopped("needs-user")
+        self.assertEqual(self.landing_file()["MODE"], "pr")
+        self.assertEqual((self.merged(), self.jobs()), (["F1"], ["final-review", "pr"]), self.output)
+        review = self.calls()[5]["prompt"]
+        self.assertIn("This is a re-review. A final-fix task followed the previous final review.", review)
+        self.assertEqual(self.st("PHASE"), "finish")
+
+    def test_a_driver_that_comes_back_before_a_queued_final_fix_is_built_builds_it_first(self):
+        # The final checks set STEP back to run_finish as they queue the fix: a driver that stops before the task loop
+        # has taken the fix up (a kill, or a message that waits) must not start a new final review without it.
+        self.at_final_checks()
+        self.task("F1", "none")
+        (self.run_dir / "queue.txt").write_text("F1\n", encoding="utf-8")
+        self.set_state(STEP="run_finish review", FIN_PHASE="review", FIN_FIX="F1", PHASE="finish")
+        answer, _ = self.pr_ready()
+        self.behave(*self.passes(), "pass", answer)
+        self.drive()
+        self.assert_stopped("needs-user")
+        self.assertIn("Task F1", self.calls()[0]["prompt"])  # the fix's Crew first, then the review
+        self.assertEqual(self.merged(), ["F1"], self.output)
+
+    def test_consult_verification_failure_and_the_final_checks_prompt_round_trip(self):
+        self.at_final_checks()
+        (self.docs / "flight-manifest.txt").write_text("FEATURE_BRANCH=feature\nVERIFY_1=false\n",
+                                                        encoding="utf-8")
+        answer = self.tmp / "answer.md"
+        answer.write_text("Read it strictly.\n", encoding="utf-8")
+        self.behave("ask", self.fd(f"RESULT: ANSWER {answer}"), "pass", self.fd("RESULT: FINAL_CLEAN"))
+        self.drive()
+        self.assert_stopped("needs-user")
+        self.assertEqual(self.jobs(), ["consult", "verification-failed"], self.output)
+        self.assertIn("Read it strictly.", self.calls()[2]["prompt"])
+        self.assertEqual(self.items()[-1], ("PROMPT", [self.st("FIN_PROMPT_FILE"), "continue", "stop"]))
+        self.answer("reply-word", "continue")
+        reply, _ = self.pr_ready()
+        self.behave(reply)
+        self.drive()
+        self.assert_stopped("needs-user")
+        self.assertEqual(self.landing_file()["VERIFY_LOG"], str(self.run_dir / "verify-1.log"))
+
+    def test_a_usage_limit_in_the_final_checks_is_asked_and_retried(self):
+        self.at_final_checks()
+        self.behave("usage")
+        self.drive()
+        self.assert_stopped("needs-user")
+        kind, (path, *words) = self.items()[-1]
+        self.assertEqual((kind, words, self.st("USAGE_RETRY_CALL")), ("PROMPT", REPLIES, "finish"), self.output)
+        self.assertTrue(Path(path).read_text(encoding="utf-8").startswith(
+            f"The final reviewer hit its model's usage limit: {self.st('USAGE_DETAIL')}\n"))
+        self.answer("reply-word", "retry")
+        reply, _ = self.pr_ready()
+        self.behave("pass", reply)
+        self.drive()
+        self.assert_stopped("needs-user")
+        self.assertEqual(self.items()[-1][0], "LANDING")
+
+
+class Landing(RunBase):
+    BASE_MOVED = ('`main` moved while this run worked. Reply "continue" to land the branch as it is (a PR will show '
+                  'any conflicts), or "keep" to keep the branch without landing it.')
+
+    def offer(self, *behaviors, **values):
+        """A driver that comes to the LANDING."""
+        self.at_landing(**values)
+        self.behave(*behaviors)
+        self.drive()
+        self.assert_stopped("needs-user")
+        self.assertEqual(self.items()[-1][0], "LANDING", self.output)
+
+    def assert_done(self, report):
+        self.assert_stopped("done")
+        self.assertEqual(self.items()[-1], ("DONE", [report]), self.output)
+        self.assertEqual((self.st("PHASE"), self.st("WAITING_ON"), self.st("STEP")), ("done", "", "5 7"))
+        self.assertTrue((self.run_dir / "costs.md").is_file())
+
+    def test_base_ahead_asks_continue_or_keep(self):
+        self.commit(self.main, "moved.txt")  # main has moved on since the run started
+        self.at_landing()
+        self.drive()
+        self.assert_stopped("needs-user")
+        kind, (path, *words) = self.items()[-1]
+        self.assertEqual((kind, words, self.st("DRIVER_PROMPT")), ("PROMPT", ["continue", "keep"], "base-drift"))
+        text = Path(path).read_text(encoding="utf-8")
+        self.assertRegex(text, r"\ABASE_AHEAD 1 [0-9a-f]{40} local\n  [0-9a-f]+ moved.txt\n")
+        self.assertTrue(text.endswith(f"\n\n{self.BASE_MOVED}\n"), text)
+        self.assertEqual((self.calls(), self.st("BASE_DRIFT_OK")), ([], None))
+        reply, _ = self.pr_ready()
+        self.answer("reply-word", "continue")
+        self.behave(reply)
+        self.drive()
+        self.assert_stopped("needs-user")
+        self.assertEqual((self.landing_file()["MODE"], self.st("BASE_DRIFT_OK")), ("pr", "yes"))
+        # The same question answered with keep: no PR and no landing, but the clean-up and the report.
+        shutil.rmtree(self.run_dir / "outbox")
+        shutil.rmtree(self.run_dir / "inbox")
+        self.set_state(STEP="5 4", BASE_DRIFT_OK=None, DELIVERED_ANSWER=None, INBOX_POS=None)
+        self.drive()
+        self.answer("reply-word", "keep")
+        reply, report = self.report_reply()
+        self.behave(reply)
+        self.drive()
+        self.assert_done(report)
+        self.assertNotIn("LANDING", self.kinds())
+        self.assertFalse(self.impl.exists())
+        self.assertTrue(self.branch_exists(self.main, "feature"))
+        self.assertIn("landing: the target moved, and the user kept the feature branch without landing it\n",
+                      self.mission_log())
+
+    def test_a_base_check_that_cannot_run_is_shown_and_landing_goes_on(self):
+        reply, _ = self.pr_ready()
+        self.offer(reply, PR_TARGET="nosuch")
+        self.assertIn("usage: no branch nosuch locally or on origin", self.says())
+        self.assertIsNone(self.st("BASE_DRIFT_OK"))
+
+    def test_landed_with_a_pr_closes_jira_removes_the_worktree_and_reports(self):
+        pr, _ = self.pr_ready()
+        self.offer(pr, REQUIREMENTS_SOURCE="jira", JIRA_KEY="PAY-1")
+        self.assertEqual(self.landing_file()["PUSH_NOW"], "yes")
+        self.answer("landed", "pr=https://example.test/pr/1")
+        reply, report = self.report_reply()
+        self.behave(self.fd("RESULT: JIRA_DONE moved PAY-1 to In Review"), reply)
+        self.drive()
+        self.assert_done(report)
+        self.assertEqual(self.director_calls()[-2:],
+                         [("jira-close", "https://example.test/pr/1"),
+                          ("report", f"{self.run_dir / 'mission-log.md'} {self.run_dir / 'costs.md'}")])
+        self.assertEqual([c["model"] for c in self.calls()[-2:]], ["small-high", "small-high"])
+        for line in ("PR https://example.test/pr/1", "RESULT: JIRA_DONE moved PAY-1 to In Review"):
+            self.assertIn(f" {line}\n", self.mission_log())
+        self.assertFalse(self.impl.exists())
+        self.assertFalse(self.branch_exists(self.main, "impl"))
+        self.assertTrue(self.branch_exists(self.main, "feature"))  # a PR's branch stays
+
+    def test_merged_local_deletes_the_feature_branch(self):
+        self.offer(START_HOW="no-remote")
+        head = self.st("LAST_MERGED")
+        sh("bash", str(SCRIPTS / "merge-local.sh"), str(self.main), "main", "feature")  # the session merges
+        self.answer("landed", "merged-local")
+        reply, report = self.report_reply()
+        self.behave(reply)
+        self.drive()
+        self.assert_done(report)
+        self.assertEqual(self.jobs(), ["report"])
+        self.assertFalse(self.impl.exists())
+        self.assertFalse(self.branch_exists(self.main, "feature"))
+        self.assertEqual(sh("git", "-C", str(self.main), "rev-parse", "main"), head)
+        self.assertIn(" landing: merged locally into main\n", self.mission_log())
+
+    def test_a_failed_removal_of_the_worktree_is_shown_and_the_branch_is_kept(self):
+        self.offer(START_HOW="no-remote")
+        (self.impl / "untracked.txt").write_text("left behind\n", encoding="utf-8")  # git refuses to remove it
+        sh("bash", str(SCRIPTS / "merge-local.sh"), str(self.main), "main", "feature")
+        self.answer("landed", "merged-local")
+        reply, report = self.report_reply()
+        self.behave(reply)
+        self.drive()
+        self.assert_done(report)
+        failure = next(s for s in self.says() if s.startswith("remove-impl: "))
+        self.assertIn("contains modified or untracked files", failure)
+        self.assertTrue(self.branch_exists(self.main, "feature"))
+
+    def test_an_answered_landing_is_not_offered_again(self):
+        # A driver killed after it took the answer and before it came to item 5: the session has landed already.
+        pr, _ = self.pr_ready()
+        self.offer(pr, REQUIREMENTS_SOURCE="jira", JIRA_KEY="PAY-1")
+        self.answer("landed", "pr=https://example.test/pr/2")
+        question = self.outbox()[-1]["n"]
+        self.set_state(DELIVERED_ANSWER=question, INBOX_POS=self.inbox()[-1]["n"])
+        reply, report = self.report_reply()
+        self.behave(self.fd("RESULT: JIRA_DONE nothing to move"), reply)
+        self.drive()
+        self.assert_done(report)
+        self.assertEqual(self.jobs(), ["pr", "jira-close", "report"], self.output)
+        self.assertEqual(self.kinds().count("LANDING"), 1)
+        self.assertIn(" PR https://example.test/pr/2\n", self.mission_log())
+
+    def test_a_half_written_answer_stops_the_driver_and_nothing_is_offered_again(self):
+        self.offer(START_HOW="no-remote")
+        question = self.outbox()[-1]["n"]
+        bad = self.run_dir / "inbox" / "0001.json"
+        bad.parent.mkdir(exist_ok=True)
+        bad.write_text('{"v": 1, "n": 1, "kind": "landed", "args": ["pr=h', encoding="utf-8")
+        self.set_state(DELIVERED_ANSWER=question, INBOX_POS=1)
+        self.drive()
+        self.assert_stopped("error")
+        self.assertEqual(self.items()[-1], ("ERROR", [f"BAD_RECORD {bad}"]), self.output)
+        self.assertEqual((self.kinds().count("LANDING"), self.jobs(), self.impl.exists()), (1, [], True))
+
+    def test_a_report_already_shown_ends_the_run_without_a_second_one(self):
+        self.at_landing()
+        self.set_state(STEP="5 7")
+        runbox.emit(self.run_dir, "DONE", "/r/report.md")
+        self.drive()
+        self.assert_stopped("done")
+        self.assertEqual((self.calls(), self.st("PHASE"), self.kinds()), ([], "done", ["DONE"]), self.output)
+
+    def reset_records(self):
+        for name in ("outbox", "inbox"):
+            shutil.rmtree(self.run_dir / name, ignore_errors=True)
+        self.set_state(DELIVERED_ANSWER=None, INBOX_POS=None)
+
+    def test_a_run_stopped_in_landing_with_no_answer_on_record_carries_on(self):
+        # 1.6.0 kept no record of the session's answer: its jira-close job names the links, and no branch is deleted.
+        for name, values, jobs in (
+                ("at item 5, its job sent", {"STEP": "5 5", "LAST_JOB": "jira-close",
+                                             "LAST_JOB_INPUT": "https://example.test/pr/3"}, ["jira-close", "report"]),
+                ("at item 5, its job not sent", {"STEP": "5 5", "LAST_JOB": "pr", "LAST_JOB_INPUT": "x"}, ["report"]),
+                ("at item 6", {"STEP": "5 6"}, ["report"])):
+            with self.subTest(name):
+                self.reset_records()
+                if name != "at item 5, its job sent":
+                    self.world.write_text(json.dumps({"seq": 0, "behaviors": [], "calls": []}))
+                else:
+                    self.at_landing(REQUIREMENTS_SOURCE="jira", JIRA_KEY="PAY-1")
+                self.set_state(PHASE="finish", **values)
+                reply, report = self.report_reply()
+                self.behave(*([self.fd("RESULT: JIRA_DONE done")] if len(jobs) == 2 else []), reply)
+                self.drive()
+                self.assert_done(report)
+                self.assertEqual(self.jobs(), jobs, self.output)
+                if len(jobs) == 2:
+                    self.assertEqual(self.director_calls()[0], ("jira-close", "https://example.test/pr/3"))
+                self.assertTrue(self.branch_exists(self.main, "feature"))
+
+    def test_a_branch_git_will_not_delete_is_shown_and_one_already_deleted_is_left_be(self):
+        self.offer(START_HOW="no-remote")
+        sh("bash", str(SCRIPTS / "merge-local.sh"), str(self.main), "main", "feature")
+        sh("git", "-C", str(self.main), "checkout", "-q", "-b", "elsewhere", self.base)  # the branch is not in HEAD
+        self.answer("landed", "merged-local")
+        reply, report = self.report_reply()
+        self.behave(reply)
+        self.drive()
+        self.assert_done(report)
+        self.assertTrue(any(s.startswith("git branch -d feature: error: ") for s in self.says()), self.says())
+        # A driver that comes back to item 6 once the branch is gone says nothing about it.
+        sh("git", "-C", str(self.main), "branch", "-q", "-D", "feature")
+        self.set_state(PHASE="finish", STEP="5 6")
+        n = len(self.outbox())
+        shutil.rmtree(self.run_dir / "outbox")
+        runbox.emit(self.run_dir, "LANDING", str(self.run_dir / "landing.txt"))
+        runbox.request(self.run_dir, "landed", ["merged-local"], answers=1)
+        self.set_state(DELIVERED_ANSWER=1, INBOX_POS=len(self.inbox()))
+        reply, report = self.report_reply()
+        self.behave(reply)
+        self.drive()
+        self.assert_done(report)
+        self.assertEqual([s for s in self.says() if "branch" in s], [], f"{n} {self.items()}")
+
+    def test_a_failed_check_script_in_landing_is_shown(self):
+        real = common.tool
+
+        def tool(name, *args):
+            return (3, f"{name} broke") if name in failing else real(name, *args)
+
+        for failing, reason, emitted in ((("base-drift.sh",), "error", ("ERROR", ["base-drift: base-drift.sh broke"])),
+                                         (("costs.py",), "done", ("SAY", ["costs.py: costs.py broke"]))):
+            with self.subTest(failing):
+                self.reset_records()
+                if failing == ("costs.py",):
+                    self.set_state(STEP="5 7")
+                    self.behave(self.report_reply()[0])
+                else:
+                    self.at_landing()
+                with unittest.mock.patch.object(common, "tool", side_effect=tool):
+                    self.drive()
+                self.assert_stopped(reason)
+                self.assertIn(emitted, self.items())
+
+    def test_a_landing_step_or_word_with_no_route_is_an_error(self):
+        for name, values, question, emitted in (
+                ("an unknown item", {"STEP": "5 9"}, None, "UNROUTED state STEP=5 9"),
+                ("an unknown base-drift word", {"STEP": "5 4", "DRIVER_PROMPT": "base-drift"}, ("PROMPT", "later"),
+                 "UNROUTED prompt base-drift later"),
+                ("a loop prompt outside the loops", {"STEP": "5 4"}, ("PROMPT", "retry"),
+                 "UNROUTED answer PROMPT at STEP=5 4")):
+            with self.subTest(name):
+                self.reset_records()
+                self.set_state(**{"PHASE": "finish", "DRIVER_PROMPT": None, **values})
+                if question:
+                    runbox.emit(self.run_dir, question[0], "/r/prompt.md", question[1])
+                    self.answer("reply-word", question[1])
+                self.drive()
+                self.assert_stopped("error")
+                self.assertEqual(self.items()[-1], ("ERROR", [emitted]), self.output)
+
+    def test_a_stop_in_the_design_phase_reports_in_the_design_conversation(self):
+        self.set_state(PHASE="design", STEP="run_design job", DIRECTOR_CONVERSATION_ID="dir_1",
+                       DIRECTOR_KEEP_OPEN="yes")
+        runbox.request(self.run_dir, "stop", session="test")
+        reply, report = self.report_reply()
+        self.behave(reply)
+        self.drive()
+        self.assert_done(report)
+        self.assertEqual((self.calls()[0]["conversation"], self.jobs()), ("dir_1", ["report"]), self.output)
+
+
+class MultiRepoLanding(RunBase):
+    def setUp(self):
+        super().setUp()
+        self.ws = self.tmp / "ws"
+        impl_root = self.tmp / "impl root"
+        values = {"REPOS": "api web-app", "WORKSPACE_DIR": str(self.ws), "IMPL_WORKTREE": str(impl_root),
+                  "FEATURE_BRANCH": "feature"}
+        for name, key in (("api", "api"), ("web-app", "web_app")):
+            repo = self.ws / name
+            repo.mkdir(parents=True)
+            sh("git", "-C", str(repo), "init", "-q", "-b", "main")
+            base = self.commit(repo, "readme.txt")
+            sh("git", "-C", str(repo), "branch", "feature", base)
+            wt = impl_root / name
+            sh("git", "-C", str(repo), "worktree", "add", "-q", "-b", "mission/demo-impl", str(wt), "feature")
+            values.update({f"REPO_PATH_{key}": str(repo), f"PR_TARGET_{key}": "main", f"IMPL_WT_{key}": str(wt),
+                           f"INITIAL_BASE_SHA_{key}": base, f"LAST_MERGED_{key}": base, f"START_HOW_{key}": "branch"})
+        head = self.commit(impl_root / "api", "api.txt")  # a task merged into api; web-app is not touched
+        sh("git", "-C", str(self.ws / "api"), "update-ref", "refs/heads/feature", head)
+        values["LAST_MERGED_api"] = head
+        log = self.run_dir / "verify-1.log"
+        log.write_text("passed\n", encoding="utf-8")
+        (self.run_dir / "queue.txt").write_text("\n", encoding="utf-8")
+        self.set_state(PHASE="finish", STEP="5 4", VERIFY_LOG=str(log), **values)
+
+    def test_a_touched_repo_lands_and_only_its_merged_branch_is_deleted(self):
+        self.commit(self.ws / "web-app", "moved.txt")  # not touched: its target is not checked
+        manifest = self.tmp / "pr-manifest.txt"
+        self.behave(self.fd(f"RESULT: PR_READY {manifest}"))
+        self.drive()
+        self.assert_stopped("needs-user")
+        self.assertEqual(self.landing_file()["PR_READY"], str(manifest))
+        sh("bash", str(SCRIPTS / "merge-local.sh"), str(self.ws / "api"), "main", "feature")
+        self.answer("landed", "api:merged-local")
+        reply, report = self.report_reply()
+        self.behave(reply)
+        self.drive()
+        self.assert_stopped("done")
+        self.assertEqual(self.items()[-1], ("DONE", [report]), self.output)
+        self.assertEqual((self.branch_exists(self.ws / "api", "feature"),
+                          self.branch_exists(self.ws / "web-app", "feature"),
+                          (self.tmp / "impl root").exists()), (False, True, False), self.output)
+        self.assertIn(" landing: api: merged locally into main\n", self.mission_log())
+
+    def test_a_touched_repos_moved_target_is_named_and_its_pr_logged(self):
+        self.commit(self.ws / "api", "moved.txt")
+        self.drive()
+        self.assert_stopped("needs-user")
+        text = Path(self.items()[-1][1][0]).read_text(encoding="utf-8")
+        self.assertTrue(text.startswith("api:\nBASE_AHEAD 1 "), text)
+        self.assertIn("`main` moved while this run worked.", text)
+        self.answer("reply-word", "continue")
+        self.behave(self.fd(f"RESULT: PR_READY {self.tmp / 'pr-manifest.txt'}"))
+        self.drive()
+        self.answer("landed", "api:pr=https://example.test/api/pr/7")
+        reply, _ = self.report_reply()
+        self.behave(reply)
+        self.drive()
+        self.assert_stopped("done")
+        self.assertIn(" PR https://example.test/api/pr/7\n", self.mission_log())
+        self.assertTrue(self.branch_exists(self.ws / "api", "feature"))
+
+    def test_the_pr_job_is_skipped_only_when_no_touched_repo_can_open_a_pr(self):
+        for how, source, mode in (("no-remote", "written", "no-remote"), ("no-remote", "jira", "pr"),
+                                  ("branch", "written", "pr")):
+            with self.subTest(how=how, source=source):
+                self.set_state(STEP="5 4", START_HOW_api=how, REQUIREMENTS_SOURCE=source, JIRA_KEY="PAY-1")
+                self.set_state(DELIVERED_ANSWER=len(self.outbox()))
+                if mode == "pr":
+                    self.behave(self.fd(f"RESULT: PR_READY {self.tmp / 'pr-manifest.txt'}"))
+                self.drive()
+                self.assertEqual(self.landing_file()["MODE"], mode)
 
 
 if __name__ == "__main__":

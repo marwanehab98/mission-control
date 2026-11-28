@@ -35,6 +35,7 @@ import run_director  # noqa: E402
 import run_finish  # noqa: E402
 import run_task  # noqa: E402
 from common import result_words, rest_path  # noqa: E402
+from run_director import quote_path  # noqa: E402
 
 # (source, first word of a status line) -> handler(driver, line). Sources: director, probe, design, task, finish.
 ROUTES = {}
@@ -159,6 +160,10 @@ def _step_starts(name):
     return lambda r: str(r.get("STEP") or "").split()[:1] == [name]
 
 
+def _at(step):
+    return lambda r: r.get("STEP") == step
+
+
 def _noted(driver_, saved, words):
     r = driver_.state()
     r.set(PENDING_MESSAGES=driver.join_messages(driver.pending_messages(r)[1:]), DOCS_MOVED="yes")
@@ -188,6 +193,12 @@ RESULT_ROWS = [
     ("ANSWER", _step_starts("run_task"),
      lambda driver_, saved, words: task_advance(driver_, answer_path=rest_path(words, 2))),
     (ANY, _step_starts("run_task"), lambda driver_, saved, words: task_advance(driver_, director_result=saved)),
+    ("ANSWER", _step_starts("run_finish"),
+     lambda driver_, saved, words: finish_advance(driver_, answer_path=rest_path(words, 2))),
+    (ANY, _step_starts("run_finish"), lambda driver_, saved, words: finish_advance(driver_, director_result=saved)),
+    ("PR_READY", _at("5 4"), lambda driver_, saved, words: _emit_landing(driver_, pr_ready=words[2:])),
+    ("JIRA_DONE", _at("5 5"), lambda driver_, saved, words: _jira_done(driver_, words)),
+    ("REPORT", _at("5 7"), lambda driver_, saved, words: _reported(driver_, words)),
 ]
 
 
@@ -248,6 +259,7 @@ def design_advance(driver_, result_path=None, answer_path=None):
 
 
 def _design_job(driver_, line):
+    """DIRECTOR_JOB <job> <input>, from the design loop or the final checks."""
     job = result_words(line)[1]
     # The input is everything after the job name, unchanged: it may be "failed: <file>", or a path with spaces.
     send_job(driver_, job, _after(line, f"DIRECTOR_JOB {job}") or "none")
@@ -689,6 +701,241 @@ def station_task_loop(driver_):
     task_advance(driver_)
 
 
+def _verified(driver_, line):
+    driver_.state().set(STEP="5 4", VERIFY_LOG=_after(line, "VERIFIED"))
+    landing(driver_)
+
+
+def _run_queue(driver_, line):
+    task_advance(driver_)  # queue.txt holds the final fix alone
+
+
+def station_finish_loop(driver_):
+    """STEP run_finish ...: the final checks, which carry on from their phase. A final fix they queued that is not
+    built yet is built first: they set STEP back to run_finish as they queue it, and a new final review without it
+    would be wrong."""
+    r = driver_.state()
+    queue = r.run_dir / "queue.txt"
+    if r.get("FIN_PHASE") == "review" and queue.is_file() and queue.read_text(encoding="utf-8").split():
+        task_advance(driver_)
+    else:
+        finish_advance(driver_)
+
+
+# -- landing and the report (references/capcom/step-5-finish.md items 4 to 7)
+
+# Item 4's fixed text, with the targets that moved.
+BASE_MOVED = ('{targets} moved while this run worked. Reply "continue" to land the branch as it is (a PR will show any '
+              'conflicts), or "keep" to keep the branch without landing it.')
+
+
+def landing(driver_, from_item=4):
+    """Items 4 to 6 from from_item on, then the report. Item 4 ends with the LANDING the session lands the branch for,
+    or with the pr job whose result leads there; the session's answer carries on at item 5. A driver that comes back to
+    an item does it again, and each is safe to repeat."""
+    if from_item <= 4:
+        answer = _landed_answer(driver_)
+        if answer is None:
+            _offer_landing(driver_)
+        else:
+            _landed(driver_, answer)  # answered already: a driver stopped before it acted on the answer
+        return
+    if from_item <= 5 and _close_jira(driver_):
+        return  # the jira-close job's result carries on with item 6
+    _clean_up(driver_)
+
+
+def _landing_repos(r):
+    """The repos to land: in a multi-repo run each one a task was merged into; else None, for the one repo."""
+    return r.touched_repos() if r.is_multi_repo else [None]
+
+
+def _repo_value(r, key, repo):
+    """The state's <key>, or <key>_<k> for a repo of a multi-repo run."""
+    return r.get(f"{key}_{common.repo_key(repo)}" if repo else key)
+
+
+def _verify_log(r):
+    # A run 1.6.0 stopped in landing recorded the log only where the final checks kept it.
+    return r.get("VERIFY_LOG") or r.get("FIN_VERIFY_LOG") or ""
+
+
+def _offer_landing(driver_):
+    """Item 4: check that no target moved, have the Flight Director write the PR's text unless no repo can open one,
+    and hand the landing to the session."""
+    driver_.state().set(STEP="5 4")
+    _check_base(driver_)
+    r = driver_.state()
+    if all(_repo_value(r, "START_HOW", repo) == "no-remote" and r.get("REQUIREMENTS_SOURCE") == "written"
+           for repo in _landing_repos(r)):
+        _emit_landing(driver_)
+    send_job(driver_, "pr", _verify_log(r))
+
+
+def _check_base(driver_):
+    """Item 4's first check, once per run: did a target move while the run worked? Asks (and stops) when one did."""
+    r = driver_.state()
+    if r.get("BASE_DRIFT_OK") == "yes":
+        return
+    ahead, targets, current = [], [], True
+    for repo in _landing_repos(r):
+        target = _repo_value(r, "PR_TARGET", repo) or ""
+        rc, out = common.tool("base-drift.sh", r.repo_checkout(repo), target, r.repo_feature_branch(repo))
+        if rc == 1:
+            ahead.append(f"{repo}:\n{out}" if repo else out)
+            targets.append(f"`{target}`")
+        elif rc == 64:  # shown, and landing goes on
+            driver_.say(driver._one_line(out))
+            current = False
+        elif rc != 0:
+            driver_.emit("ERROR", driver._one_line(f"base-drift: {out}"))
+            raise driver.Stop("error")
+    if ahead:
+        r.set(WAITING_ON="user")
+        text = "\n\n".join(ahead) + "\n\n" + BASE_MOVED.format(targets=", ".join(dict.fromkeys(targets)))
+        driver_.ask("base-drift", text, ["continue", "keep"])
+    if current:
+        r.set(BASE_DRIFT_OK="yes")
+
+
+def _base_moved_answered(driver_, word):
+    if word == "continue":
+        driver_.state().set(BASE_DRIFT_OK="yes")
+        landing(driver_)
+    elif word == "keep":
+        driver_.state().log("landing: the target moved, and the user kept the feature branch without landing it")
+        landing(driver_, 6)
+    else:
+        driver_._unrouted(f"prompt base-drift {word}")
+
+
+def _emit_landing(driver_, pr_ready=None):
+    """Hand the landing to the session: <RUN_DIR>/landing.txt holds what it needs. pr_ready: the words after PR_READY,
+    when the pr job ran."""
+    r = driver_.state()
+    values = {"VERIFY_LOG": _verify_log(r), "MODE": "no-remote" if pr_ready is None else "pr",
+              "PUSH_NOW": "yes" if r.get("REQUIREMENTS_SOURCE") == "jira" else "no"}
+    if pr_ready is not None:
+        values["PR_READY"] = " ".join(quote_path(w) for w in pr_ready)
+    path = r.run_dir / "landing.txt"
+    common.write_atomic(path, "".join(f"{k}={v}\n" for k, v in values.items()))
+    r.set(WAITING_ON="user")
+    driver_.emit("LANDING", str(path))
+    raise driver.Stop("needs-user")
+
+
+def _landed_answer(driver_):
+    """The session's answer to the newest LANDING (its results), or None while there is none."""
+    asked = next((i for i in reversed(runbox.outbox_after(driver_.run_dir, 0)) if i["kind"] == "LANDING"), None)
+    answer = None if asked is None else runbox.answer_for(driver_.run_dir, asked["n"])
+    return None if answer is None else answer.get("args") or []
+
+
+def _landing_results(r, answer):
+    """(repo, result) for each result of the session's answer: pr=<url>, merged-local or kept, after <repo>: in a
+    multi-repo run (autopilot.py reply checks the form)."""
+    return [tuple(a.partition(":")[::2]) if r.is_multi_repo else (None, a) for a in answer]
+
+
+def _pr_urls(results):
+    return [result.removeprefix("pr=") for _, result in results if result.startswith("pr=")]
+
+
+def _landed(driver_, answer):
+    """The session has landed the branch: the mission log says how, which the report reads; then item 5 on."""
+    r = driver_.state()
+    for repo, result in _landing_results(r, answer):
+        prefix = f"{repo}: " if repo else ""
+        if result.startswith("pr="):
+            r.log(f"PR {result.removeprefix('pr=')}")
+        elif result == "merged-local":
+            r.log(f"landing: {prefix}merged locally into {_repo_value(r, 'PR_TARGET', repo)}")
+        else:
+            r.log(f"landing: {prefix}kept as the feature branch {r.repo_feature_branch(repo)}")
+    landing(driver_, 5)
+
+
+def _close_jira(driver_):
+    """Item 5: a JIRA run with a PR sends jira-close, and its result goes on with item 6. True when it was sent."""
+    r = driver_.state()
+    r.set(STEP="5 5")
+    if r.get("REQUIREMENTS_SOURCE") != "jira":
+        return False
+    answer = _landed_answer(driver_)
+    if answer is not None:
+        urls = _pr_urls(_landing_results(r, answer))
+    elif r.get("LAST_JOB") == "jira-close":
+        urls = str(r.get("LAST_JOB_INPUT") or "").split()  # a run 1.6.0 stopped here, with no answer on record
+    else:
+        urls = []
+    if not urls:
+        return False
+    send_job(driver_, "jira-close", " ".join(urls))
+    return True
+
+
+def _jira_done(driver_, words):
+    driver_.state().log(" ".join(words))
+    landing(driver_, 6)
+
+
+def _clean_up(driver_):
+    """Item 6: remove the implementation worktree(s), then delete each feature branch the session merged locally."""
+    driver_.state().set(STEP="5 6")
+    rc, out = common.tool("workspace.py", "remove-impl", "--state", str(driver_.state_path))
+    if rc != 0:
+        driver_.say(driver._one_line(f"remove-impl: {out}"))
+    else:
+        r = driver_.state()
+        for repo, result in _landing_results(r, _landed_answer(driver_) or []):
+            if result == "merged-local":
+                _delete_branch(driver_, r.repo_checkout(repo), r.repo_feature_branch(repo))
+    report(driver_)
+
+
+def _delete_branch(driver_, checkout, branch):
+    if common.git(checkout, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}") is None:
+        return  # deleted already, by a driver that came to this item before
+    res = common.run(["git", "-C", checkout, "branch", "-d", branch])
+    if res.returncode != 0:
+        driver_.say(driver._one_line(f"git branch -d {branch}: {(res.stdout + res.stderr).strip()}"))
+
+
+def report(driver_):
+    """Item 7, and the station a stop goes to: the cost summary, then the Flight Director's closing report."""
+    if any(i["kind"] == "DONE" for i in runbox.outbox_after(driver_.run_dir, 0)):
+        _run_over(driver_)  # shown already: a driver stopped before it recorded the run as done
+    r = driver_.state()
+    r.set(STEP="5 7")
+    costs = r.run_dir / "costs.md"
+    rc, out = common.tool("costs.py", "--state", str(driver_.state_path), "--out", str(costs))
+    if rc != 0:
+        driver_.say(driver._one_line(f"costs.py: {out}"))
+    send_job(driver_, "report", f"{r.run_dir / 'mission-log.md'} {costs}")
+
+
+def _reported(driver_, words):
+    driver_.emit("DONE", rest_path(words, 2))
+    _run_over(driver_)
+
+
+def _run_over(driver_):
+    driver_.state().set(PHASE="done", WAITING_ON="")
+    raise driver.Stop("done")
+
+
+def station_landing(driver_):
+    """STEP 5 <item>: landing from that item on; 5 7 is the report."""
+    step = str(driver_.state().get("STEP") or "")
+    item = step.partition(" ")[2]
+    if item == "7":
+        report(driver_)
+    elif item in ("4", "5", "6"):
+        landing(driver_, int(item))
+    else:
+        driver_._unrouted(f"state STEP={step}")
+
+
 # -- usage limits
 
 def usage(driver_, who, detail, retry):
@@ -745,13 +992,25 @@ ROUTES.update({
     ("task", "SWITCH"): _switch_asked,
     ("task", "STOP"): _loop_stop,
     ("task", "ERROR"): _error,
+    ("finish", "VERIFIED"): _verified,
+    ("finish", "DIRECTOR_JOB"): _design_job,
+    ("finish", "RUN_QUEUE"): _run_queue,
+    ("finish", "CONSULT"): _loop_consult,
+    ("finish", "PROMPT"): _loop_prompt("finish"),
+    ("finish", "PAUSED"): _paused,
+    ("finish", "SWITCH"): _switch_asked,
+    ("finish", "STOP"): _loop_stop,
+    ("finish", "ERROR"): _error,
 })
 RETRY_CALLS.update({"director": _repeat_director, "probe": _repeat_probe,
                     "design": lambda driver_, rest: design_advance(driver_),
-                    "task": lambda driver_, rest: task_advance(driver_, reply_word="retry")})
+                    "task": lambda driver_, rest: task_advance(driver_, reply_word="retry"),
+                    "finish": lambda driver_, rest: finish_advance(driver_, reply_word="retry")})
 driver.STATIONS.update({"1": station_intake, "2": station_design, "run_design": station_design_loop,
-                        "3": station_setup, "run_task": station_task_loop})
-driver.PROMPTS.update({"director-failed": _failed_twice_answered, "usage": _usage_answered})
+                        "3": station_setup, "run_task": station_task_loop, "run_finish": station_finish_loop,
+                        "5": station_landing, "report": report})
+driver.PROMPTS.update({"director-failed": _failed_twice_answered, "usage": _usage_answered,
+                       "base-drift": _base_moved_answered})
 driver.RULES.update({"test-launch": rule_test_launch, "saved-result": rule_saved_result, "fallback": rule_fallback})
 
 
@@ -771,4 +1030,10 @@ def _deliver_prompt(driver_, question, answer):
     (task_advance if loop == "run_task" else finish_advance)(driver_, reply_word=(answer.get("args") or [""])[0])
 
 
-driver.DELIVERIES.update({("RELAY", "reply-file"): _deliver_relay, ("PROMPT", "reply-word"): _deliver_prompt})
+def _deliver_landing(driver_, question, answer):
+    """The session landed the branch, or kept it."""
+    _landed(driver_, answer.get("args") or [])
+
+
+driver.DELIVERIES.update({("RELAY", "reply-file"): _deliver_relay, ("PROMPT", "reply-word"): _deliver_prompt,
+                          ("LANDING", "landed"): _deliver_landing})
