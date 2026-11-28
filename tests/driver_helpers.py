@@ -18,7 +18,7 @@ import time
 import unittest.mock
 
 import helpers
-from helpers import FAKE, SKILL
+from helpers import FAKE, META, SKILL, sh
 
 SCRIPTS = SKILL / "scripts"
 sys.path.insert(0, str(SCRIPTS))
@@ -194,6 +194,33 @@ class DriverBase(helpers.Base):
         keys = [f"LAUNCH_STYLE_{pair_key(parse_pair(p))}" for p in pairs] or [
             k for k in self.st() if k.startswith("LAUNCH_STYLE_")]
         self.set_state(**{k: None for k in keys})
+
+    def commit_plan(self, **values):
+        """An approved plan, as the Flight Director commits it: flight-manifest.txt with every key Step 3 needs, the
+        design, the decisions log and two task files (01 delivers AC-1, 02 AC-2; the design names the criteria of the
+        tasks in TASKS), under plan/ in the docs worktree, which becomes the run's DOCS_DIR. values add or replace
+        manifest keys (None leaves one out). Returns the manifest's path."""
+        plan = self.docs_wt / "plan"
+        (plan / "tasks").mkdir(parents=True, exist_ok=True)
+        acs = " ".join(f"AC-{int(t)}" for t in str(values.get("TASKS") or "01 02").split())
+        (plan / "design.md").write_text(f"# Design\n\nCriteria: {acs}.\n", encoding="utf-8")
+        (plan / "decisions.md").write_text("none\n", encoding="utf-8")
+        for tid, acs in (("01", "AC-1"), ("02", "AC-2")):
+            (plan / "tasks" / f"{tid}.md").write_text(f"Task {tid}\nObservable Acceptance: delivers {acs}\n",
+                                                      encoding="utf-8")
+            (plan / "tasks" / f"{tid}.meta").write_text(META.format(title=f"Task {tid}", acs=acs, extra=""),
+                                                        encoding="utf-8")
+            (plan / "tasks" / f"{tid}-summary.md").write_text(f"Summary {tid}\n", encoding="utf-8")
+            (plan / "tasks" / f"{tid}-decisions.md").write_text("none\n", encoding="utf-8")
+        keys = {"FEATURE_BRANCH": "mission-feature", "VERIFY_1": "test ! -e BROKEN",
+                "DESIGN_FILE": str(plan / "design.md"), "DECISIONS_LOG": str(plan / "decisions.md"), "TASKS": "01 02",
+                "GROUND_CREW_PAIR": "antigravity:small@high", **values}
+        manifest = plan / "flight-manifest.txt"
+        manifest.write_text("".join(f"{k}={v}\n" for k, v in keys.items() if v is not None), encoding="utf-8")
+        sh("git", "-C", str(self.docs_wt), "add", "plan")
+        sh("git", "-C", str(self.docs_wt), "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "plan")
+        self.set_state(DOCS_DIR=str(plan))
+        return manifest
 
     def outbox(self):
         return runbox.outbox_after(self.run_dir, 0)

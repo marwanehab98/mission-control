@@ -20,6 +20,7 @@ OPEN_USAGE_PROMPT, LAST_DIRECTOR_OP, LAST_DIRECTOR_ARG, LAST_DIRECTOR_RESULT), U
 after a usage limit repeats), DOCS_MOVED and PENDING_MESSAGES.
 """
 import argparse
+import re
 import sys
 from pathlib import Path
 
@@ -170,6 +171,12 @@ RESULT_ROWS = [
     ("COMMITTED", _design, lambda driver_, saved, words: design_advance(driver_, result_path=saved)),
     ("ANSWER", _step_starts("run_design"),
      lambda driver_, saved, words: design_advance(driver_, answer_path=rest_path(words, 2))),
+    ("PLAN_APPROVED", lambda r: _design(r), lambda driver_, saved, words: _plan_approved(driver_, saved, words)),
+    ("FLIGHT_MANIFEST_FIXED", lambda r: r.get("STEP") == "3 setup",
+     lambda driver_, saved, words: _manifest_fixed(driver_, saved, words)),
+    ("META_FIXED", lambda r: r.get("STEP") == "3 setup",
+     lambda driver_, saved, words: _meta_fixed(driver_, saved, words)),
+    ("STOP", lambda r: r.get("STEP") == "3 setup", lambda driver_, saved, words: _stop_asked(driver_, saved, words)),
 ]
 
 
@@ -291,12 +298,14 @@ INTAKE_FAILED = "The test launch of {pair} failed, so the run stops here."
 
 
 def probe(driver_, set_name, one=None, if_changed=False, failed=INTAKE_FAILED):
-    """One probe.py call (probe.run_advance) and the routing of its status. Returns once every pair of the set is
-    probed; a failed launch is FATAL with the line failed (its {pair} filled in)."""
+    """One probe.py call (probe.run_advance) and the routing of its status, whose first word it returns: PROBED once
+    every pair of the set is probed, FIX_META when the set-up went back to the Flight Director. A failed launch is
+    FATAL with the line failed (its {pair} filled in)."""
     driver_.probe_call = {"set": set_name, "one": one, "failed": failed}
     code, line, _ = common.call(
         lambda events: probe_loop.run_advance(common.Run(driver_.state_path), set_name, one, False, if_changed))
     route(driver_, "probe", code, line)
+    return _first_word(line)
 
 
 def fatal_probe(driver_, line, text):
@@ -335,11 +344,6 @@ def _probe_fix_meta(driver_, line):
     _meta_failed(driver_, rest_path(result_words(line), 1))
 
 
-def _meta_failed(driver_, file):
-    """The plan failed its validation (set-up item 6), or a pair it names failed its test launch (item 7)."""
-    driver_._unrouted(f"probe FIX_META {file}")
-
-
 def _repeat_probe(driver_, rest):
     set_name, _, one = rest.partition(" ")
     probe(driver_, set_name, one or None)
@@ -351,6 +355,162 @@ def station_intake(driver_):
     r = driver_.state()
     r.set(STEP="2 design")
     send_job(driver_, r.get("FIRST_JOB") or "start", r.get("FIRST_JOB_INPUT") or "none")
+
+
+# -- the set-up of execution (references/capcom/step-3-setup.md)
+
+def _manifest(driver_):
+    """The flight manifest's KEY=VALUE lines; an unreadable one stops the driver with an error."""
+    path = driver_.state().need("FLIGHT_MANIFEST")
+    try:
+        return common.read_meta(path)
+    except (OSError, UnicodeDecodeError) as e:
+        driver_.emit("ERROR", driver._one_line(f"FLIGHT_MANIFEST unreadable: {path}: {e}"))
+        raise driver.Stop("error") from None
+
+
+def _baseline_skips(r, values):
+    """BASELINE_SKIP (multi-repo: each BASELINE_SKIP_<k>) as the manifest has it, empty when it has none."""
+    if not r.is_multi_repo:
+        return {"BASELINE_SKIP": values.get("BASELINE_SKIP", "")}
+    keys = [f"BASELINE_SKIP_{common.repo_key(name)}" for name in r.repos]
+    return {k: values.get(k, "") for k in keys}
+
+
+def setup(driver_, from_item=1):
+    """The eight items of the set-up of execution, from from_item on. A restart enters at item 2; item 4 is skipped
+    once the baseline has passed. An item that sends a Flight Director job returns: that job's result goes on with
+    the set-up (director_result)."""
+    r = driver_.state()
+    if from_item <= 1:
+        # From now on every Flight Director job starts a fresh worker run.
+        r.set(DIRECTOR_CONVERSATION_ID=None, DIRECTOR_KEEP_OPEN=None, PHASE="execution", STEP="3 setup")
+    if from_item <= 2:
+        values = _manifest(driver_)
+        present = {k: values[k] for k in ("FEATURE_BRANCH", "CONVENTION_PATHS", "PR_TARGET") if k in values}
+        r.set(**present, **{k: values.get(k, "") for k in ("DESIGN_FILE", "DECISIONS_LOG", "TASKS",
+                                                              "GROUND_CREW_PAIR")},
+              BASELINE_SKIP=values.get("BASELINE_SKIP", ""), DRIFT_CHECK=values.get("DRIFT_CHECK", "no"))
+    if from_item <= 3:
+        rc, out = common.tool("workspace.py", "init-impl", "--state", str(driver_.state_path))
+        if rc != 0:
+            driver_.emit("ERROR", driver._one_line(f"init-impl: {out}"))
+            raise driver.Stop("error")
+    if from_item <= 4 and driver_.state().get("BASELINE_OK") != "yes" and not _baseline(driver_):
+        return
+    r = driver_.state()
+    ids = r.need("TASKS").split()
+    if from_item <= 5:
+        common.write_atomic(r.run_dir / "queue.txt", " ".join(ids) + "\n")
+    if from_item <= 6 and not _validate(driver_, ids):
+        return
+    if from_item <= 7:
+        if probe(driver_, "step3") != "PROBED":
+            return
+        driver_.state().set(STEP3_PROBED="yes")
+    tasks = "1 task" if len(ids) == 1 else f"{len(ids)} tasks"
+    driver_.say(f"Plan approved: {tasks}. Implementation is starting.")
+    driver_.say(f"Live progress: {r.run_dir}/progress.log (worker logs in {r.run_dir}/logs/).")
+    driver_.state().set(STEP="run_task start")
+
+
+def _gate_log(out):
+    """The log gate.py names on its last line (PASSED log=<file> or FAILED <names> log=<file>)."""
+    m = re.search(r"\blog=(.*)$", out.splitlines()[-1] if out else "")
+    return m.group(1) if m else ""
+
+
+def _baseline(driver_):
+    """Item 4: the check commands on the start commit. True when every one passed; False when a job was sent."""
+    r = driver_.state()
+    manifest = r.need("FLIGHT_MANIFEST")
+    lines = Path(manifest).read_text(encoding="utf-8").splitlines()
+    runs = []
+    if not r.is_multi_repo:
+        base = ["--flight-manifest", manifest, "--worktree", r.need("IMPL_WORKTREE"), "--head",
+                r.need("INITIAL_BASE_SHA"), "--log", str(r.run_dir / "gates" / "baseline-{n}.log")]
+        skip = ["--skip", r.get("BASELINE_SKIP") or ""]
+        runs.append([*base, "--prefix", "VERIFY", *skip])
+        if any(line.startswith("GATE_") for line in lines):
+            runs.append([*base, *skip])
+    else:
+        for name in r.repos:
+            k = common.repo_key(name)
+            if not any(line.startswith(f"VERIFY_{k}_") for line in lines):
+                continue
+            base = ["--flight-manifest", manifest, "--worktree", r.need(f"IMPL_WT_{k}"), "--head",
+                    r.need(f"INITIAL_BASE_SHA_{k}"), "--log", str(r.run_dir / "gates" / f"baseline-{k}-{{n}}.log")]
+            skip = ["--repo", k, "--skip", r.get(f"BASELINE_SKIP_{k}") or ""]
+            runs.append([*base, "--prefix", "VERIFY", *skip])
+            if any(line.startswith(f"GATE_{k}_") for line in lines):
+                runs.append([*base, *skip])
+    failed_log = None
+    for args in runs:
+        rc, out = common.tool("gate.py", *args)
+        r.log(f"baseline exit={rc} {_gate_log(out)}")
+        if rc not in (0, 1):  # 2 (the worktree) or 64 (bad usage): show the output and stop
+            driver_.emit("ERROR", driver._one_line(f"baseline: {out}"))
+            raise driver.Stop("error")
+        if rc == 1:
+            failed_log = _gate_log(out)
+    if failed_log is None:
+        r.set(BASELINE_OK="yes")
+        return True
+    if r.incr("BASELINE_FAILS") >= 3:
+        driver_.emit("ERROR", f"baseline failed three times: {failed_log}")
+        raise driver.Stop("error")
+    send_job(driver_, "baseline-failed", failed_log)
+    return False
+
+
+def _validate(driver_, ids):
+    """Item 6: validate the task files and GROUND_CREW_PAIR. True when both pass; False when a job was sent."""
+    r = driver_.state()
+    out = common.next_free(r.run_dir, "validate-{n}.txt")
+    rc1, o1 = common.tool("validate_meta.py", "tasks", "--state", str(r.path), "--tasks-dir", str(r.docs / "tasks"),
+                          "--ids", " ".join(ids), "--design", r.need("DESIGN_FILE"))
+    rc2, o2 = common.tool("validate_meta.py", "harness-pair", "--state", str(r.path), "--pair",
+                          r.get("GROUND_CREW_PAIR") or "")
+    out.write_text(f"{o1}\n{o2}\n", encoding="utf-8")
+    if rc1 == 0 and rc2 == 0:
+        r.set(META_FAILS=0)
+        return True
+    _meta_failed(driver_, out)
+    return False
+
+
+def _meta_failed(driver_, file):
+    """The plan failed its validation (item 6), or a pair it names failed its test launch (item 7)."""
+    r = driver_.state()
+    r.set(STEP="3 setup")
+    if r.incr("META_FAILS") >= 3:
+        driver_.emit("ERROR", f"the plan failed validation three times: {file}")
+        raise driver.Stop("error")
+    send_job(driver_, "fix-meta", str(file))
+
+
+def _plan_approved(driver_, saved, words):
+    driver_.state().set(FLIGHT_MANIFEST=rest_path(words, 2))
+    setup(driver_, 1)
+
+
+def _manifest_fixed(driver_, saved, words):
+    driver_.state().set(**_baseline_skips(driver_.state(), _manifest(driver_)))
+    setup(driver_, 4)
+
+
+def _meta_fixed(driver_, saved, words):
+    driver_.state().set(GROUND_CREW_PAIR=_manifest(driver_).get("GROUND_CREW_PAIR", ""))
+    setup(driver_, 6)
+
+
+def _stop_asked(driver_, saved, words):
+    driver_.stop_requested = True
+
+
+def station_setup(driver_):
+    """STEP 3 setup: a driver that starts in the set-up enters it again at item 2."""
+    setup(driver_, 2)
 
 
 # -- usage limits
@@ -390,7 +550,8 @@ ROUTES.update({
 })
 RETRY_CALLS.update({"director": _repeat_director, "probe": _repeat_probe,
                     "design": lambda driver_, rest: design_advance(driver_)})
-driver.STATIONS.update({"1": station_intake, "2": station_design, "run_design": station_design_loop})
+driver.STATIONS.update({"1": station_intake, "2": station_design, "run_design": station_design_loop,
+                        "3": station_setup})
 driver.PROMPTS.update({"director-failed": _failed_twice_answered})
 driver.RULES.update({"saved-result": rule_saved_result})
 

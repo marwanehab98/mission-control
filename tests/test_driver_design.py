@@ -2,6 +2,7 @@
 the set-up of execution. Each drives a run in this process (DriverBase.drive) against the fake CLI, or calls a route
 directly. Run: bash tests/run_all.sh"""
 import json
+import re
 import shutil
 import sys
 import unittest
@@ -36,11 +37,12 @@ class DesignBase(DriverBase):
     def driver(self):
         return driver.Driver(self.state)
 
-    def calling(self, body):
-        """A station that runs body(driver) once, then stops the driver as done."""
+    def calling(self, body, stop=True):
+        """A station that runs body(driver) once, then stops the driver as done (stop), or returns to it."""
         def station(d):
             body(d)
-            raise driver.Stop("done")
+            if stop:
+                raise driver.Stop("done")
 
         driver.STATIONS["go"] = station
         self.set_state(STEP="go")
@@ -417,6 +419,145 @@ class DesignLoop(DesignBase):
         self.drive()
         self.assertTrue((self.run_dir / "reported").exists(), self.output)  # the test seam's report station ran
         self.assertEqual(len(self.calls()), 2)
+
+
+
+class SetUp(DesignBase):
+    UNROUTED = ("ERROR", ["UNROUTED state STEP=run_task start"])
+
+    def approve(self, manifest, *replies):
+        """The Flight Director approves the plan; replies are what the fake answers the jobs the set-up sends."""
+        self.behave({"do": "response", "text": f"RESULT: PLAN_APPROVED {manifest}\n", "conv_id": "dir_1"}, *replies)
+        self.calling(lambda d: stations.send_job(d, "plan-review-done", "/r/plan-review-1.md"), stop=False)
+        self.drive()
+
+    def jobs(self):
+        """The jobs fresh Flight Directors were started on after the one that approved the plan."""
+        found = [re.search(r'"JOB: ([a-z0-9-]+)" section', c["prompt"]) for c in self.calls()[1:]]
+        return [m.group(1) for m in found if m]
+
+    def says(self):
+        return [args[0] for kind, args in self.items() if kind == "SAY"]
+
+    def fixed(self, manifest, result, **values):
+        """A Flight Director reply that rewrites the manifest with these values, then gives result."""
+        keys = {k: v for k, v in (line.split("=", 1) for line in manifest.read_text(encoding="utf-8").splitlines())}
+        keys.update(values)
+        return {"do": "response", "text": f"RESULT: {result}\n", "edit": str(manifest),
+                "edit_text": "".join(f"{k}={v}\n" for k, v in keys.items())}
+
+    def test_plan_approved_sets_up_execution(self):
+        manifest = self.commit_plan()
+        self.clear_styles(GROUND)
+        self.approve(manifest, "ok")  # the test launch of GROUND_CREW_PAIR, the plan's one unprobed pair
+        self.assertEqual(self.items()[-1], self.UNROUTED, self.output)
+        self.assertEqual(self.stopped(), ("stopped", "error"))
+        plan = manifest.parent
+        for key, value in (("FEATURE_BRANCH", "mission-feature"), ("DESIGN_FILE", str(plan / "design.md")),
+                           ("DECISIONS_LOG", str(plan / "decisions.md")), ("TASKS", "01 02"),
+                           ("GROUND_CREW_PAIR", GROUND), ("FLIGHT_MANIFEST", str(manifest)), ("BASELINE_SKIP", ""),
+                           ("DRIFT_CHECK", "no"), ("PHASE", "execution"), ("BASELINE_OK", "yes"),
+                           ("STEP3_PROBED", "yes"), ("META_FAILS", "0"), ("STEP", "run_task start"),
+                           ("DIRECTOR_CONVERSATION_ID", None), ("DIRECTOR_KEEP_OPEN", None)):
+            self.assertEqual(self.st(key), value, key)
+        impl = Path(self.st("IMPL_WORKTREE"))
+        self.assertTrue((impl / ".git").exists(), impl)
+        self.assertEqual(sh("git", "-C", str(impl), "rev-parse", "HEAD"), self.base)
+        self.assertEqual((self.run_dir / "queue.txt").read_text(encoding="utf-8"), "01 02\n")
+        self.assertIn("OK", (self.run_dir / "validate-1.txt").read_text(encoding="utf-8"))
+        self.assertEqual(len(list((self.run_dir / "gates").glob("baseline-*.log"))), 1)
+        self.assertEqual(self.says(), ["Plan approved: 2 tasks. Implementation is starting.",
+                                       f"Live progress: {self.run_dir}/progress.log (worker logs in "
+                                       f"{self.run_dir}/logs/)."])
+        self.assertEqual(self.calls()[-1]["model"], "small-high")
+        self.assertEqual(self.jobs(), [])
+
+    def test_one_task_is_said_in_the_singular(self):
+        self.approve(self.commit_plan(TASKS="01"))
+        self.assertEqual(self.says()[0], "Plan approved: 1 task. Implementation is starting.", self.output)
+        self.assertEqual((self.run_dir / "queue.txt").read_text(encoding="utf-8"), "01\n")
+
+    def test_failing_baseline_sends_baseline_failed_and_the_third_failure_is_an_error(self):
+        manifest = self.commit_plan(VERIFY_1="false")
+        self.approve(manifest, self.fixed(manifest, "FLIGHT_MANIFEST_FIXED"),
+                     self.fixed(manifest, "FLIGHT_MANIFEST_FIXED"))
+        self.assertEqual(self.jobs(), ["baseline-failed", "baseline-failed"], self.output)
+        logs = sorted((self.run_dir / "gates").glob("baseline-*.log"))
+        self.assertEqual(len(logs), 3)
+        self.assertIn(f"Input: {logs[0]}", self.calls()[1]["prompt"])
+        self.assertEqual(self.items()[-1], ("ERROR", [f"baseline failed three times: {logs[-1]}"]))
+        self.assertEqual((self.st("BASELINE_FAILS"), self.st("BASELINE_OK")), ("3", None))
+        self.assertEqual(self.stopped(), ("stopped", "error"))
+        self.assertFalse(self.says())
+
+    def test_a_fixed_baseline_skip_is_read_again(self):
+        manifest = self.commit_plan(VERIFY_1="false")
+        self.approve(manifest, self.fixed(manifest, "FLIGHT_MANIFEST_FIXED", BASELINE_SKIP="VERIFY_1"))
+        self.assertEqual(self.items()[-1], self.UNROUTED, self.output)
+        self.assertEqual((self.st("BASELINE_SKIP"), self.st("BASELINE_OK"), self.st("BASELINE_FAILS")),
+                         ("VERIFY_1", "yes", "1"))
+        self.assertEqual(len(self.says()), 2)
+
+    def test_stop_from_baseline_failed_asks_for_the_report(self):
+        self.approve(self.commit_plan(VERIFY_1="false"), {"do": "response", "text": "RESULT: STOP\n"})
+        self.assertTrue((self.run_dir / "reported").exists(), self.output)
+        self.assertFalse(self.says())
+
+    def test_bad_meta_sends_fix_meta_and_rereads_the_ground_crew_pair(self):
+        manifest = self.commit_plan(GROUND_CREW_PAIR="antigravity:nosuch@high")
+        self.approve(manifest, self.fixed(manifest, "META_FIXED", GROUND_CREW_PAIR=GROUND))
+        self.assertEqual(self.items()[-1], self.UNROUTED, self.output)
+        self.assertEqual(self.jobs(), ["fix-meta"])
+        fix = self.calls()[1]
+        self.assertEqual(fix["model"], "big-high")  # STEP3_PROBED is not set yet: the Flight Director's own pair
+        validate = self.run_dir / "validate-1.txt"
+        self.assertIn(f"Input: {validate}", fix["prompt"])
+        self.assertIn("PROBLEM", validate.read_text(encoding="utf-8"))
+        self.assertEqual((self.st("GROUND_CREW_PAIR"), self.st("META_FAILS"), self.st("STEP3_PROBED")),
+                         (GROUND, "0", "yes"))
+        self.assertEqual(len(self.says()), 2)
+
+    def test_the_third_failed_validation_is_an_error(self):
+        manifest = self.commit_plan(GROUND_CREW_PAIR="antigravity:nosuch@high")
+        self.approve(manifest, {"do": "response", "text": "RESULT: META_FIXED\n"},
+                     {"do": "response", "text": "RESULT: META_FIXED\n"})
+        self.assertEqual(self.jobs(), ["fix-meta", "fix-meta"], self.output)
+        self.assertEqual(self.items()[-1],
+                         ("ERROR", [f"the plan failed validation three times: {self.run_dir / 'validate-3.txt'}"]))
+        self.assertEqual(self.st("META_FAILS"), "3")
+
+    def test_a_plan_pair_that_fails_its_test_launch_goes_back_as_fix_meta(self):
+        manifest = self.commit_plan()
+        self.clear_styles(GROUND)
+        self.approve(manifest, "fail", "fail", {"do": "response", "text": "RESULT: META_FIXED\n"}, "ok")
+        self.assertEqual(self.items()[-1], self.UNROUTED, self.output)
+        self.assertEqual(self.jobs(), ["fix-meta"])
+        problems = next(p for p in sorted(self.run_dir.glob("validate-*.txt"))
+                        if "GROUND_CREW_PAIR failed its test launch" in p.read_text(encoding="utf-8"))
+        self.assertIn(f"Input: {problems}", self.calls()[3]["prompt"])
+        self.assertEqual((self.st("META_FAILS"), self.st("STEP3_PROBED")), ("0", "yes"))
+        self.assertEqual(len(self.says()), 2)
+
+    def test_restart_in_setup_skips_a_passed_baseline(self):
+        manifest = self.commit_plan(VERIFY_1="false")
+        self.set_state(PHASE="execution", STEP="3 setup", FLIGHT_MANIFEST=str(manifest), BASELINE_OK="yes")
+        self.drive()
+        self.assertEqual(self.items()[-1], self.UNROUTED, self.output)
+        self.assertEqual(list((self.run_dir / "gates").glob("baseline-*.log")), [])
+        self.assertEqual((self.st("FEATURE_BRANCH"), self.st("STEP3_PROBED")), ("mission-feature", "yes"))
+        self.assertTrue(Path(self.st("IMPL_WORKTREE")).is_dir())
+        # A restart after the worktree was made reuses it.
+        self.set_state(STEP="3 setup")
+        self.drive()
+        self.assertEqual(self.items()[-1], self.UNROUTED, self.output)
+
+    def test_a_failed_init_impl_is_an_error(self):
+        sh("git", "-C", str(self.main), "branch", "mission-feature", self.base)  # a branch the user already has
+        self.approve(self.commit_plan())
+        (kind, (what,)) = self.items()[-1]
+        self.assertEqual(kind, "ERROR", self.output)
+        self.assertTrue(what.startswith("init-impl: ERROR feature branch mission-feature already exists"), what)
+        self.assertEqual(self.stopped(), ("stopped", "error"))
 
 
 if __name__ == "__main__":
