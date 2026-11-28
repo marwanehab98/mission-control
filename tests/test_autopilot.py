@@ -14,7 +14,7 @@ import unittest.mock
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
-from driver_helpers import AUTOPILOT, SCRIPTS, DriverBase
+from driver_helpers import AUTOPILOT, DECK, SCRIPTS, DriverBase
 from helpers import SKILL
 
 sys.path.insert(0, str(SCRIPTS))
@@ -103,6 +103,17 @@ class AutopilotBase(DriverBase):
         out = proc.communicate(timeout=30)[0]
         self.assertEqual(proc.returncode, 0, out)
         return out.splitlines()
+
+    def serve_the_run(self):
+        """A deck of this run already up, served from this process: its port, saved for the run."""
+        server = ThreadingHTTPServer(("127.0.0.1", 0), web.make_handler(web.Hub(), deck.ident(self.run_dir)))
+        server.daemon_threads = True
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        port = server.server_address[1]
+        deck.save_port(self.run_dir, port)
+        return port
 
     def relay_file(self, name="001-from-user.md"):
         """A reply as the session writes one into the run's relay folder."""
@@ -271,14 +282,63 @@ class Status(AutopilotBase):
                     self._end(holder)
 
     def test_status_names_the_port_of_a_deck_that_serves_the_run(self):
-        server = ThreadingHTTPServer(("127.0.0.1", 0), web.make_handler(web.Hub(), deck.ident(self.run_dir)))
-        server.daemon_threads = True
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        self.addCleanup(server.server_close)
-        self.addCleanup(server.shutdown)
-        port = server.server_address[1]
-        deck.save_port(self.run_dir, port)
+        port = self.serve_the_run()
         self.assertIn(f"DECK {port}", self.expect("status", "STATUS"))
+
+
+class Decks(AutopilotBase):
+    """start: the run's deck is started once, detached, and nothing waits on it."""
+
+    def decks(self):
+        """(pid, command line) of the decks running on this run."""
+        return [(pid, command) for pid, command in self.run_processes() if str(DECK) in command]
+
+    def served_port(self):
+        port = deck.saved_port(self.run_dir)
+        return port if port is not None and deck.serves_this_run(port, self.run_dir) else None
+
+    def one_deck(self):
+        """The deck that serves the run, once every other has given way: (pid, command line)."""
+        self.wait_until(lambda: len(self.decks()) == 1 and self.served_port(), "one deck to serve the run")
+        time.sleep(1)  # a second deck on its way would be there by now
+        [found] = self.decks()
+        self.assertIsNotNone(self.served_port())
+        return found
+
+    def test_start_starts_one_deck(self):
+        self.idle()
+        pid = self.start()
+        self.expect("start", f"RUNNING {pid}")
+        deck_pid, command = self.one_deck()
+        self.assertIn(f"--deck {self.run_dir} --idle-exit 3600", command)
+        self.assertEqual(os.getsid(deck_pid), deck_pid)  # a process session of its own, as the driver has
+        fds = Path(f"/proc/{deck_pid}/fd")
+        if fds.is_dir():  # Linux
+            self.assertEqual({os.readlink(fds / "1"), os.readlink(fds / "2")},
+                             {str((self.run_dir / "logs" / "deck.log").resolve())})
+        self.expect("start", f"RUNNING {pid}")
+        self.assertEqual(self.one_deck()[0], deck_pid)
+
+    def test_the_deck_start_starts_serves_the_port_the_link_named(self):
+        port = deck.free_port()
+        deck.save_port(self.run_dir, port)  # as play.py --link does; nothing serves it yet
+        self.idle()
+        self.start()
+        self.assertEqual(self.wait_until(self.served_port, "the deck"), port)
+
+    def test_start_starts_no_deck_while_one_serves_the_run(self):
+        port = self.serve_the_run()
+        self.idle()
+        self.start()
+        self.assertFalse((self.run_dir / "logs" / "deck.log").exists())  # any deck started would have made it
+        self.assertEqual((self.decks(), deck.saved_port(self.run_dir)), ([], port))
+
+    def test_a_deck_that_cannot_start_holds_nothing_up(self):
+        (self.run_dir / "logs" / "deck.log").mkdir()  # its output has nowhere to go
+        self.idle()
+        pid = self.start()
+        self.expect("start", f"RUNNING {pid}")
+        self.assertEqual(self.decks(), [])
 
 
 class Waiting(AutopilotBase):

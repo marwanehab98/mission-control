@@ -1,9 +1,13 @@
 """Unit tests for the animation prototype in animation/: the sample log's cues, the engine's scenes and frames,
 the PNG dump, and both displays."""
+import fcntl
 import io
 import json
 import os
+import shutil
+import socket
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
@@ -26,6 +30,7 @@ import engine  # noqa: E402
 import pane  # noqa: E402
 import play  # noqa: E402
 import pngdump  # noqa: E402
+import runbox  # noqa: E402
 import scenes  # noqa: E402
 import sources  # noqa: E402
 import terminal  # noqa: E402
@@ -573,6 +578,153 @@ class Displays(unittest.TestCase):
             self.assertFalse(deck.run_over(run, hub))                     # done, but a page is open
             hub.look(-1)
             self.assertFalse(deck.run_over(run, hub))                     # just closed: lingers
+
+    def _run_folder(self):
+        """A run folder of its own, removed when the test ends (after any deck on it has ended)."""
+        d = Path(tempfile.mkdtemp(prefix="mc deck "))
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        return d
+
+    def _deck(self, run, *args):
+        """play.py --deck on the run, in the background; killed when the test ends."""
+        proc = subprocess.Popen([sys.executable, "-I", str(ROOT / "animation" / "play.py"), "--deck", str(run), *args],
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+
+        def end():
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait(timeout=10)
+            proc.stdout.close()
+        self.addCleanup(end)
+        return proc
+
+    def _wait_until(self, condition, what, timeout=20):
+        deadline = time.monotonic() + timeout
+        while not (value := condition()):
+            self.assertLess(time.monotonic(), deadline, f"timed out waiting for {what}")
+            time.sleep(0.05)
+        return value
+
+    def _serving(self, run):
+        port = deck.saved_port(run)
+        return port if port is not None and deck.serves_this_run(port, run) else None
+
+    def test_deck_idle_exit(self):
+        """A deck with an idle exit is over once no driver holds its run and no page has been open that long."""
+        hub = web.Hub()
+        run = self._run_folder()
+        (run / "state.json").write_text('{"PHASE": "execution"}', encoding="utf-8")
+        self.assertFalse(deck.run_over(run, hub, idle_exit=1))            # looked at a moment ago
+        hub.looked -= 2
+        self.assertTrue(deck.run_over(run, hub, idle_exit=1))
+        self.assertFalse(deck.run_over(run, hub, idle_exit=None))         # without one, only today's rules end it
+        self.assertFalse(deck.run_over(run, hub))
+        hub.look(+1)
+        hub.looked -= 2
+        self.assertFalse(deck.run_over(run, hub, idle_exit=1))            # a page is open
+        hub.look(-1)
+        self.assertFalse(deck.run_over(run, hub, idle_exit=1))            # just closed
+        hub.looked -= 2
+        runbox.write_driver(run, pid=4321, state="running")
+        with (run / ".driver.lock").open("a+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assertFalse(deck.run_over(run, hub, idle_exit=1))        # a driver holds the run
+        self.assertTrue(deck.run_over(run, hub, idle_exit=1))             # gone, though its record stays
+        (run / "state.json").unlink()
+        self.assertTrue(deck.run_over(run, hub, idle_exit=1))             # whatever the state says, or fails to say
+        (run / "state.json").write_text('{"PHASE": "done"}', encoding="utf-8")
+        hub.looked -= deck.DONE_LINGER + 1
+        with (run / ".driver.lock").open("a+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            for idle_exit in (None, 1, 10 ** 9):                          # today's rule, whatever the idle exit
+                with self.subTest(idle_exit=idle_exit):
+                    self.assertTrue(deck.run_over(run, hub, idle_exit=idle_exit))
+
+    def test_play_hands_the_idle_exit_to_the_deck(self):
+        run = self._run_folder()
+        for args, idle_exit in ((["--idle-exit", "5"], 5), ([], None)):
+            with self.subTest(args=args), mock.patch.object(deck, "serve", return_value=0) as serve:
+                self.assertEqual(play.main(["--deck", str(run), *args]), 0)
+                self.assertEqual(serve.call_args.kwargs, {"idle_exit": idle_exit})
+        with mock.patch("sys.stderr", io.StringIO()):
+            self.assertEqual(play.main(["--deck", str(run), "--idle-exit", "soon"]), 64)
+
+    def test_a_deck_with_an_idle_exit_closes_itself_once_nothing_needs_it(self):
+        run = self._run_folder()
+        runbox.write_driver(run, pid=4321, state="running")
+        with (run / ".driver.lock").open("a+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            proc = self._deck(run, "--idle-exit", "1")
+            self._wait_until(lambda: self._serving(run), "the deck")
+            time.sleep(4)                                                  # unwatched; it looks every 2 seconds
+            self.assertIsNone(proc.poll())
+        self.assertEqual(proc.wait(timeout=15), 0)
+
+    def test_decks_started_at_the_same_moment_leave_one(self):
+        run = self._run_folder()
+        procs = [self._deck(run, "--idle-exit", "600") for _ in range(2)]
+        gone = self._wait_until(lambda: self._serving(run) and [p for p in procs if p.poll() is not None], "one to go")
+        time.sleep(1)
+        self.assertEqual(([p.returncode for p in gone], len([p for p in procs if p.poll() is None])), ([0], 1))
+        self.assertIsNotNone(self._serving(run))
+
+    def test_decks_that_both_find_no_port_saved_take_the_same_one(self):
+        run = self._run_folder()
+        both_looked = threading.Barrier(2, timeout=10)
+        picks, served = iter([1111, 2222]), []
+
+        def pick_a_port():
+            port = next(picks)
+            both_looked.wait()  # neither saves a port before both have found none saved
+            return port
+
+        with mock.patch.object(deck, "free_port", pick_a_port), \
+                mock.patch.object(web, "serve", lambda driver, host, port, fps, **kw: served.append(port) or 0):
+            decks = [threading.Thread(target=deck.serve, args=(run, None, engine.FPS)) for _ in range(2)]
+            for thread in decks:
+                thread.start()
+            for thread in decks:
+                thread.join(timeout=20)
+        self.assertEqual((len(served), set(served)), (2, {deck.saved_port(run)}))
+
+    def test_a_deck_gives_way_to_one_of_its_run_that_has_just_taken_the_port(self):
+        run = self._run_folder()
+        taken = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        taken.bind(("127.0.0.1", 0))             # the run's other deck has the port, and does not listen yet
+        port = taken.getsockname()[1]
+        deck.save_port(run, port)
+        server = ThreadingHTTPServer(("127.0.0.1", port), web.make_handler(web.Hub(), deck.ident(run)),
+                                     bind_and_activate=False)
+        server.socket.close()
+        server.socket = taken
+        server.daemon_threads = True
+        self.addCleanup(server.server_close)
+        proc = self._deck(run, "--idle-exit", "600")
+        self.assertIn("cannot listen", proc.stdout.readline())
+        server.server_activate()
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        self.assertEqual(proc.wait(timeout=20), 0)
+        self.assertIn("already open", proc.stdout.read())
+        self.assertEqual(deck.saved_port(run), port)
+
+    def test_a_deck_moves_from_a_port_another_program_holds(self):
+        run = self._run_folder()
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as other:
+            other.bind(("127.0.0.1", 0))
+            port = other.getsockname()[1]
+            deck.save_port(run, port)
+            proc = self._deck(run, "--idle-exit", "1")     # the deck on its new port ends by the same rule
+            self.assertEqual(proc.wait(timeout=30), 0)
+        self.assertNotIn(deck.saved_port(run), (None, port))
+
+    def test_the_first_port_saved_for_a_run_is_the_run_s(self):
+        run = self._run_folder()
+        self.assertEqual((deck.claim_port(run, 1111), deck.claim_port(run, 2222), deck.saved_port(run)),
+                         (1111, 1111, 1111))
+        (run / deck.PORT_FILE).write_text("not a port\n", encoding="ascii")
+        self.assertEqual((deck.claim_port(run, 3333), deck.saved_port(run)), (3333, 3333))
+        self.assertEqual(sorted(p.name for p in run.iterdir()), [deck.PORT_FILE])  # nothing else is left behind
 
     def test_the_server_closes_when_the_show_is_over(self):
         hub = web.Hub()

@@ -1,7 +1,8 @@
 """The commands a session, or a person at a terminal, uses on a run's driver (driver.py).
 
 Usage: python3 -I autopilot.py <subcommand> --state <RUN_DIR>/state.json [...]
-  start                        starts a driver, detached, unless one already runs
+  start                        starts a driver, detached, unless one already runs; then the run's observation deck
+                               (animation/play.py --deck), detached too, unless one serves the run
   wait [--wait 300] [--batch 20]
                                waits for news from the run; the Capsule Communicator runs it in the background and
                                shows what it prints
@@ -91,6 +92,7 @@ from run_director import quote_path  # noqa: E402
 START_WAIT = 10  # seconds start waits for an exiting driver to let go of the run, and then for its own to record itself
 POLL = 0.1
 DRIVER_LOG_LIMIT = 5 * 1024 * 1024  # a larger driver.log is set aside as driver.log.1 before a driver starts
+DECK_IDLE_EXIT = 3600  # the idle exit, in seconds, of the deck start starts (play.py --idle-exit)
 TICK = 0.5  # seconds between wait's looks at the run
 BEAT_EVERY = 5  # seconds between wait's beats in .listener
 SESSION_LOCK = ".session.lock"  # see session_lock
@@ -132,6 +134,14 @@ def session_lock(run_dir):
 # ---------------------------------------------------------------- start
 
 def start(state_path):
+    """Start a driver unless one runs, and then the run's deck unless one serves it: the driver's status line."""
+    status = start_driver(state_path)
+    if status.split()[0] in ("STARTED", "RUNNING"):
+        start_deck(state_path.parent)
+    return status
+
+
+def start_driver(state_path):
     """Start a driver unless one runs: the status line."""
     run_dir = state_path.parent
     this = (driver.plugin_version(), str(driver.plugin_root()))
@@ -188,6 +198,15 @@ def launch_driver(state_path):
             break
         time.sleep(POLL)
     return f"ERROR DRIVER_DID_NOT_START {quote_path(str(log))}"
+
+
+def start_deck(run_dir):
+    """Start the run's deck, detached, unless one serves the run. Whatever fails is let be: a run never waits on its
+    deck."""
+    with contextlib.suppress(Exception):
+        if deck_port(run_dir) is None:
+            detached([sys.executable, "-I", str(HERE.parent / "animation" / "play.py"), "--deck", str(run_dir),
+                      "--idle-exit", str(DECK_IDLE_EXIT)], run_dir / "logs" / "deck.log")
 
 
 # ---------------------------------------------------------------- notes

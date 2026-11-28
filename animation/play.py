@@ -6,7 +6,9 @@ Usage:
   python3 -I animation/play.py --follow <progress.log>               follow a live run
   python3 -I animation/play.py --demo                                every scene in order, without a log
   python3 -I animation/play.py --link <RUN_DIR> [--pill]             print a run's "Observation deck" link (deck.py)
-  python3 -I animation/play.py --deck <RUN_DIR>                      serve that run's animation at the link
+  python3 -I animation/play.py --deck <RUN_DIR> [--idle-exit S]      serve that run's animation at the link; with
+                                                                     --idle-exit, stop as well once no driver holds
+                                                                     the run and no page has been open for S seconds
   python3 -I animation/play.py --pane [--port P]                     serve every recent run, for a side pane (pane.py)
 Displays (default: the terminal):
   --web [--port P] [--host H]   serve the animation at http://localhost:P (port: --port, else
@@ -155,6 +157,7 @@ def main(argv=None):
     src.add_argument("--deck", metavar="RUN_DIR")
     src.add_argument("--pane", action="store_true")
     ap.add_argument("--pill", action="store_true")
+    ap.add_argument("--idle-exit", type=int)
     ap.add_argument("--speed", type=float, default=1.0)
     ap.add_argument("--tasks", type=int, default=0)
     ap.add_argument("--web", action="store_true")
@@ -198,7 +201,7 @@ def main(argv=None):
         return 0
     if args.deck:
         import deck
-        return deck.serve(args.deck, driver, FPS)
+        return deck.serve(args.deck, driver, FPS, idle_exit=args.idle_exit)
     if args.web:
         import web
         return web.serve(driver, args.host, web_port(args), FPS)

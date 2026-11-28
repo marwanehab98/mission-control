@@ -7,22 +7,34 @@ The Capsule Communicator runs two commands per session (references/capsule-commu
                              that pane instead: sidecar://<plugin>/observation_deck/
   play.py --deck <RUN_DIR>   serves the run's animation on that port until it is stopped (started in the background)
 The port is picked before the player starts because nobody reads a background command's output until it ends.
-A run resumed while its deck is still up keeps its link: --link prints it again and --deck ends at once.
+A run resumed while its deck is still up keeps its link: --link prints it again and --deck ends at once. So do all
+but one of the decks started for a run at the same moment: the first to save a port wins (claim_port), and a deck
+that finds the port taken by this run's deck gives way to it.
 
 The deck closes itself when its run is over (run_over): the run's folder is gone (workspace.py remove-docs or
 prune), or the run is done and nobody has looked at the page for DONE_LINGER seconds. So a deck never outlives
-its run for long, even where nothing stops a background command when the session that started it ends."""
+its run for long, even where nothing stops a background command when the session that started it ends. A deck that
+autopilot.py start starts is detached, so no session ends it: it is given an idle exit as well (play.py
+--idle-exit), and closes once no driver holds the run and no page has been open for that long. The next start begins
+a new one."""
 import hashlib
 import json
+import os
 import socket
+import sys
+import tempfile
 import time
 import urllib.request
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))  # -I drops script dirs from sys.path
+import runbox  # noqa: E402
 
 NAME = "Observation deck"
 PORT_FILE = "observation-deck.port"
 HOST = "127.0.0.1"  # served to this machine only; the link says localhost
 DONE_LINGER = 600   # seconds a finished run's deck stays up after the last look at its page
+TAKEN_GRACE = 2.0   # seconds the deck on a port just found taken has to answer: it may not be listening yet
 
 
 def url(port):
@@ -54,6 +66,26 @@ def saved_port(run_dir):
 
 def save_port(run_dir, port):
     (Path(run_dir) / PORT_FILE).write_text(f"{port}\n", encoding="ascii")
+
+
+def claim_port(run_dir, port):
+    """Save port for a run that has none saved, and return the run's port. The first to save one wins, so decks started
+    at the same moment agree on a port, and all but one of them then find it taken."""
+    path = Path(run_dir) / PORT_FILE
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{PORT_FILE}-")
+    try:
+        with os.fdopen(fd, "w", encoding="ascii") as f:
+            f.write(f"{port}\n")
+        os.link(tmp, path)  # unlike a rename, a link fails when the name is already taken
+        return port
+    except FileExistsError:
+        saved = saved_port(run_dir)
+    finally:
+        os.unlink(tmp)
+    if saved is None:  # the file names no port
+        save_port(run_dir, port)
+        return port
+    return saved
 
 
 def serves_this_run(port, run_dir):
@@ -88,35 +120,54 @@ def link(run_dir, pill=False):
     return (pane_link() if pill else None) or link_line(port)
 
 
-def run_over(run_dir, hub):
-    """True when the deck has nothing left to show anyone: see the module text."""
+def run_over(run_dir, hub, idle_exit=None):
+    """True when the deck has nothing left to show anyone: see the module text. idle_exit: the seconds a deck whose run
+    no driver holds stays up after the last look at its page; None: no such limit."""
     run_dir = Path(run_dir)
     if not run_dir.is_dir():
+        return True
+    if hub.viewers > 0:
+        return False
+    unwatched = time.monotonic() - hub.looked
+    # The driver is looked for last, and only once nobody has looked for long enough: looking takes its lock a moment.
+    if idle_exit is not None and unwatched > idle_exit and runbox.driver_pid(run_dir) is None:
         return True
     try:
         done = json.loads((run_dir / "state.json").read_text(encoding="utf-8")).get("PHASE") == "done"
     except (OSError, ValueError, AttributeError):
         return False
-    return done and hub.viewers <= 0 and time.monotonic() - hub.looked > DONE_LINGER
+    return done and unwatched > DONE_LINGER
 
 
-def serve(run_dir, driver, fps):
+def taken_by_this_run(port, run_dir):
+    """Whether it is this run's deck that holds a port just found taken."""
+    deadline = time.monotonic() + TAKEN_GRACE
+    while not serves_this_run(port, run_dir):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.1)
+    return True
+
+
+def serve(run_dir, driver, fps, idle_exit=None):
     """Serve the run's animation on its saved port. 0 when this run's deck is already up, when stopped, and when
-    it closed itself because the run is over."""
+    it closed itself because it is over (run_over, which is given idle_exit)."""
     import web
     port = saved_port(run_dir)
     if port is not None and serves_this_run(port, run_dir):
         print(f"{NAME} already open at {url(port)}", flush=True)
         return 0
     if port is None:
-        port = free_port()
-        save_port(run_dir, port)
+        port = claim_port(run_dir, free_port())
     rc = web.serve(driver, HOST, port, fps, name=NAME, shown=url(port), ident=ident(run_dir),
-                   over=lambda hub: run_over(run_dir, hub))
+                   over=lambda hub: run_over(run_dir, hub, idle_exit))
     if rc != web.PORT_TAKEN:
         return 0 if rc == 130 else rc
+    if taken_by_this_run(port, run_dir):  # a deck of this run started at the same moment
+        print(f"{NAME} already open at {url(port)}", flush=True)
+        return 0
     port = free_port()          # another program took the port since --link: move, and keep the file true
     save_port(run_dir, port)
     rc = web.serve(driver, HOST, port, fps, name=NAME, shown=url(port), ident=ident(run_dir),
-                   over=lambda hub: run_over(run_dir, hub))
+                   over=lambda hub: run_over(run_dir, hub, idle_exit))
     return 0 if rc == 130 else rc
