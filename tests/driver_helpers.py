@@ -57,7 +57,8 @@ class DriverBase(helpers.Base):
     def setUp(self):
         super().setUp()
         # The fake runs as a child of its wrapper script, which does not exec it: so a worker's command line names
-        # the executable the state records, as a real CLI's does, and a driver finds an orphaned one (reap_orphan_worker).
+        # the executable the state records, as a real CLI's does, and a driver finds an orphaned one
+        # (reap_orphan_worker).
         agy = self.tmp / "fake-agy"
         agy.write_text(f"#!/bin/sh\n{shlex.quote(sys.executable)} -I {shlex.quote(str(FAKE))} \"$@\"\nexit $?\n",
                        encoding="utf-8")

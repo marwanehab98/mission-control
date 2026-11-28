@@ -361,6 +361,18 @@ class StopRequests(DriverBase):
         self.assertEqual((self.trace(), self.calls()), (["t", "report"], []), self.output)
         self.assertEqual(self.stopped(), ("stopped", "done"))
 
+    def test_a_stop_comes_before_nobody_listening(self):
+        def stop_then_work(d):
+            runbox.beat(d.run_dir, now=time.time() - 700)  # nobody has listened for a while, and a stop arrives
+            runbox.request(d.run_dir, "stop")
+            driver.STATIONS["t"](d)
+
+        driver.STATIONS["stop-then-work"] = stop_then_work
+        self.set_state(STEP="stop-then-work")
+        self.drive()
+        self.assertEqual((self.trace(), self.calls()), (["t", "report"], []), self.output)
+        self.assertEqual(self.stopped(), ("stopped", "done"))
+
     def test_the_report_can_start_its_own_workers_after_a_stop(self):
         runbox.request(self.run_dir, "stop")
         self.set_state(TEST_REPORT_WORKS="yes", TEST_REPORT_TURNS=2)

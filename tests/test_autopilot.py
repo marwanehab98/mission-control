@@ -56,7 +56,8 @@ class AutopilotBase(DriverBase):
         """Wait until the driver pid has stopped with this reason and let go of the run."""
         def ended():
             record = self.record() or {}
-            return (record.get("pid"), record.get("state")) == (pid, "stopped") and runbox.driver_pid(self.run_dir) is None
+            recorded = (record.get("pid"), record.get("state")) == (pid, "stopped")
+            return recorded and runbox.driver_pid(self.run_dir) is None
 
         self.wait_until(ended, f"driver {pid} to stop")
         self.assertEqual(self.record()["reason"], reason, self.driver_log())
@@ -265,7 +266,8 @@ class Status(AutopilotBase):
     def test_status_names_the_driver_the_step_and_the_open_question(self):
         record = self.run_dir / "driver.json"
         cases = [("none", None, False), ("crashed", {"pid": 7, "state": "running"}, False),
-                 ("crashed", "{half", False), ("stopped unattended", {"state": "stopped", "reason": "unattended"}, False),
+                 ("crashed", "{half", False),
+                 ("stopped unattended", {"state": "stopped", "reason": "unattended"}, False),
                  ("running 7", {"pid": 7, "state": "running"}, True)]
         self.set_state(STEP=None)
         for want, content, held in cases:
@@ -401,14 +403,14 @@ class Waiting(AutopilotBase):
 
     def test_wait_gathers_what_follows_a_waking_line_for_batch_seconds(self):
         self.alive()
-        proc = self.listening("--batch", "2", "--wait", "60")
+        proc = self.listening("--batch", "3", "--wait", "60")
         r = common.Run(self.state)
         began = time.monotonic()
         r.log("01 gate exit=1 /r/gate.log")
         time.sleep(1)
         r.log("02 impl dispatched antigravity:g@high")  # routine: shown with the news, not news of its own
         lines = self.lines_of(proc)
-        self.assertGreaterEqual(time.monotonic() - began, 2)
+        self.assertGreaterEqual(time.monotonic() - began, 3)
         self.assertEqual((lines[0], len(lines), lines[-1]), ("**Task 01 — Gate failed (exit 1)**", 4, "RUNNING"), lines)
 
     def test_a_message_written_while_wait_listens_is_delivered_at_once(self):
