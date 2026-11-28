@@ -975,9 +975,10 @@ class HandedOverBase(UsageBase):
 
 
 class AnswersAndNotices(HandedOverBase):
-    """A call that hands a worker something it would lose if the worker were held back for the owed test launch: the
-    answer to a worker's question, which a loop takes before it launches the worker, and the acknowledgement of a
-    Flight Director's notice. The launch comes before such a call, after the retry as everywhere."""
+    """Calls that would lose or repeat what they carry if their worker were held back for the owed test launch: the
+    answer to a worker's question, which a loop takes before it launches the worker, the acknowledgement of a Flight
+    Director's notice, and a Flight Director job of the set-up. The launch comes before such a call, after the retry as
+    everywhere."""
 
     def test_a_consult_answer_reaches_the_crew_that_asked(self):
         started = self.continued_while_the_consult_waits(self.answered, "ok", "commit", "pass", "pass")
