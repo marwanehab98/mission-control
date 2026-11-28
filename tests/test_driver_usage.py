@@ -414,6 +414,7 @@ class Asking(UsageBase):
 
     def test_a_wait_is_recorded_before_anything_says_it(self):
         # So that a driver killed between the two resumes the wait and does not say it a second time.
+        self.overload_seconds(30)  # nothing waits that long: the driver is paused as the wait begins
         self.claude(OVERLOADED)
         seen, real_say, real_log = [], driver.Driver.say, common.Run.log
 
