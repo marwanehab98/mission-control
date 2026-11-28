@@ -899,7 +899,7 @@ class InterruptedRounds(Base):
 
 
 class Prompts(Base):
-    def test_usage_limit_prompts_then_retry_restarts(self):
+    def test_usage_limit_prompts_then_retry_carries_on(self):
         self.behave("usage")
         last, _ = self.expect(30, "PROMPT")
         self.assertIn("5-hour limit", Path(last.split()[1]).read_text())
@@ -907,6 +907,42 @@ class Prompts(Base):
         self.expect(30, "PROMPT", "--reply", "maybe")
         self.behave("commit", "pass", "pass")
         self.expect(0, "QUEUE_EMPTY", "--reply", "retry")
+
+    def test_retry_after_a_usage_limit_resumes_the_crew_conversation(self):
+        rows = (("impl", ["usage-edit"], "01-implement", ["commit-all", "pass", "pass"]),
+                ("fix", ["commit", "fix", "usage-edit"], "01-fix-1", ["commit-all", "pass", "pass"]))
+        for kind, before, tag, after in rows:
+            with self.subTest(kind):
+                self.doCleanups()
+                self.setUp()
+                self.behave(*before)
+                self.expect(30, "PROMPT")
+                limited, n = self.calls()[-1], len(self.calls())
+                conv = self.st("IMPL_CONVERSATION_ID_01")
+                self.assertTrue(conv)
+                self.behave(*after)  # commit-all commits only what is there when it runs
+                self.expect(0, "QUEUE_EMPTY", "--reply", "retry")
+                resumed = self.calls()[n]
+                self.assertEqual(resumed["conversation"], conv)
+                self.assertTrue(resumed["prompt"].startswith("You were interrupted (a usage limit). "),
+                                resumed["prompt"])
+                self.assertIn(self.st("LAST_IMPL_SPEC_01"), resumed["prompt"])
+                self.assertNotEqual(resumed["prompt"], limited["prompt"])
+                self.assertIn(f"[worker] start {tag}-resume (", (self.run_dir / "progress.log").read_text())
+                self.assertIn("stray_usage_edit.txt", sh("git", "-C", str(self.impl), "log", "--name-only",
+                                                         "--format=", f"{self.base}..HEAD").split())
+
+    def test_a_second_limit_in_the_round_hands_it_to_a_new_worker(self):
+        self.behave("usage-edit", "usage")
+        self.expect(30, "PROMPT")
+        self.expect(30, "PROMPT", "--reply", "retry")
+        self.assertTrue((self.impl / "stray_usage_edit.txt").exists())
+        self.behave("commit-all", "pass", "pass")
+        self.expect(0, "QUEUE_EMPTY", "--reply", "retry")
+        fresh = self.calls()[2]
+        self.assertEqual(fresh["conversation"], "")
+        self.assertIn("The previous worker on this round stopped because a usage limit.", fresh["prompt"])
+        self.assertIn("?? stray_usage_edit.txt", fresh["prompt"])
 
     def test_rejected_pair_twice_prompts_then_architect_stops(self):
         self.behave("fail")

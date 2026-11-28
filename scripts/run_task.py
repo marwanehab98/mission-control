@@ -972,14 +972,9 @@ class Loop:
                 return self.set_phase(t, back)
             if kind.startswith("review"):
                 return self.start_review(t, int(kind[-1]))
-            if kind != "commit":
-                wt = self.task_impl(t)
-                cur_head = git(wt, "rev-parse", "HEAD")
-                rc, out = tool("discard-changes.sh", wt, cur_head)
-                if rc != 0:
-                    raise Done(ERROR, f"ERROR RESET {out}")
-                r.set(**{f"IMPL_CONVERSATION_ID_{t}": None})
-            return self.start_impl(t, r.need(f"LAST_IMPL_SPEC_{t}"), kind, self.meta(t)["TITLE"], reuse=False)
+            if kind == "commit":
+                return self.start_impl(t, r.need(f"LAST_IMPL_SPEC_{t}"), kind, self.meta(t)["TITLE"], reuse=False)
+            return self.resume_interrupted(t, kind)
         return self.set_phase(t, back)
 
     # -- after a switch of picks (switch.py apply)

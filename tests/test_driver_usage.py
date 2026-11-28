@@ -768,7 +768,10 @@ class AttachedDuringALimit(UsageBase):
         self.drive()
         self.assert_stopped("limit")
         first, second = self.claude_calls()
-        self.assertEqual((second["prompt"], self.calls()), (first["prompt"], []), self.output)
+        # The limit left no conversation to resume: a new worker gets the round's spec and the hand-over note.
+        self.assertTrue(second["prompt"].startswith(first["prompt"].rstrip("\n")), second["prompt"])
+        self.assertIn("The previous worker on this round stopped because a usage limit.", second["prompt"])
+        self.assertEqual((second["resume"], self.calls()), ("", []), self.output)
         self.assertEqual((self.st("USAGE_RETRY_CALL"), len(self.waits())), ("task", 1), self.output)
         self.assertEqual(len(list((self.run_dir / "gates").glob("01-*.log"))), 1, self.output)
 
