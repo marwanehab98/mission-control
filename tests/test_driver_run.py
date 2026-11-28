@@ -1104,6 +1104,117 @@ class WholeRun(DriverBase):
                          ["Merged task 01", "Merged task 02"])
 
 
+# A reference-transaction hook of the test's repo: while the hold file exists, an update of the feature branch waits,
+# as a slow merge would, and then goes through or is refused, as the verdict file says.
+HOLD_MERGE = """#!/bin/sh
+[ "$1" = prepared ] || exit 0
+grep -q ' refs/heads/feature$' || exit 0
+[ -e '{hold}' ] || exit 0
+: > '{held}'
+while [ -e '{hold}' ]; do sleep 0.05; done
+exit "$(cat '{verdict}')"
+"""
+
+
+class Killed(RunBase):
+    """A driver killed with SIGKILL, and nothing else with it, then started again."""
+
+    def crash_status(self):
+        """What wait ends with once the killed driver's news has been delivered."""
+        for _ in range(5):
+            _, last, lines = self.autopilot("wait", "--wait", "1", "--batch", "0")
+            if last != "RUNNING":
+                return last
+        self.fail(f"wait kept running: {lines}")
+
+    def finish_process(self, proc):
+        """Wait for a driver run as a process to end; its output goes to self.output, which the failures show."""
+        code = proc.wait(timeout=90)
+        self.output = proc.output.read_text(encoding="utf-8")
+        self.assertEqual(code, 0, self.output)
+
+    def hold_the_merge(self):
+        """The merge of a reviewed task into the feature branch waits until the returned release(refused) lets it go."""
+        hold, held, verdict = self.tmp / "hold", self.tmp / "held", self.tmp / "verdict"
+        hooks = self.tmp / "hooks"
+        hooks.mkdir()
+        hook = hooks / "reference-transaction"
+        hook.write_text(HOLD_MERGE.format(hold=hold, held=held, verdict=verdict), encoding="utf-8")
+        hook.chmod(0o755)
+        sh("git", "-C", str(self.main), "config", "core.hooksPath", str(hooks))
+        hold.write_text("", encoding="utf-8")
+
+        def release(refused):
+            verdict.write_text("1\n" if refused else "0\n", encoding="utf-8")
+            hold.unlink()
+
+        return held, release
+
+    def at_the_crew(self):
+        self.behave({"do": "response", "text": "slept\n", "sleep": 60})
+        return lambda: self.calls() and self.st("WORKER_PID"), lambda: None
+
+    def at_the_gate(self):
+        (self.docs / "flight-manifest.txt").write_text("FEATURE_BRANCH=feature\nVERIFY_1=sleep 3\n", encoding="utf-8")
+        return lambda: (self.run_dir / "gates" / "01-1.log").exists(), lambda: None
+
+    def before_the_merge(self, refused):
+        held, release = self.hold_the_merge()
+
+        def kill_here():
+            return held.exists() and re.search(r"\[progress\] 01 stage2 VERDICT: PASS ", self.progress())
+
+        def after_the_kill():
+            self.assertEqual(self.feature(), self.base)  # not merged yet when the driver died
+            release(refused)  # the orphaned git finishes its merge, or never does
+            self.wait_until(lambda: refused or self.feature() != self.base, "the orphaned merge")
+
+        return kill_here, after_the_kill
+
+    def kill_and_finish(self, point, calls):
+        """Kill the driver at point, start it again and let the run finish; calls: the workers the whole run needs."""
+        kill_here, after_the_kill = point()
+        reply, _ = self.pr_ready()
+        closing, report = self.report_reply()
+        self.behave(*self.passes(2), "pass", reply, closing)
+        proc = self.drive_process()
+        self.wait_until(kill_here, "the point to kill the driver at")
+        orphan = self.st("WORKER_PID")
+        proc.kill()
+        proc.wait(timeout=10)
+        after_the_kill()
+        self.assertEqual(self.stopped(), ("running", ""))  # it said nothing about why it ended
+        self.assertEqual(self.crash_status(), f"CRASHED {self.run_dir / 'logs' / 'driver.log'}")
+        self.finish_process(self.drive_process())
+        self.assert_stopped("needs-user")
+        self.answer("landed", "kept")
+        self.finish_process(self.drive_process())
+        self.assert_stopped("done")
+        self.assertEqual(self.items()[-1], ("DONE", [report]))
+        if orphan:
+            self.assertFalse(common._group_alive(int(orphan)), "the killed driver's worker still runs")
+        log = sh("git", "-C", str(self.main), "log", "--oneline", f"{self.base}..feature").splitlines()
+        self.assertEqual(len(log), 2, log)  # one commit per task: each merged once
+        self.assertEqual(len(self.calls()), calls, self.progress())
+        merged = self.merged()  # at most the SAY of a merge the killed driver had not said yet is missing
+        self.assertTrue(merged in (["01", "02"], ["02"]), self.items())
+        self.assertEqual([k for k in self.kinds() if k != "SAY"], ["LANDING", "DONE"], self.items())
+        self.assertEqual(self.st("DRIVER_CRASHES"), "0")
+
+    def test_killed_driver_resumes_and_merges_each_task_once(self):
+        # 3 workers per task, the final review, the pr and report jobs; the killed Crew is one more.
+        points = (("while task 01's Crew works", self.at_the_crew, 10),
+                  ("while the gate runs", self.at_the_gate, 9),
+                  ("before task 01's merge, which never happens", lambda: self.before_the_merge(True), 9),
+                  ("before task 01's merge, which the orphaned git finishes", lambda: self.before_the_merge(False), 9))
+        for n, (name, point, calls) in enumerate(points):
+            with self.subTest(name):
+                if n:
+                    self.stop_processes()
+                    self.setUp()  # a run of its own
+                self.kill_and_finish(point, calls)
+
+
 class RouteCompleteness(unittest.TestCase):
     def test_every_status_of_every_loop_has_a_route(self):
         # With Task 09's test, which covers run_director.py, run_design.py and probe.py, this covers every script the
