@@ -167,5 +167,77 @@ class Waiting(UsageBase):
         self.assertEqual(self.progress().count(f"[progress] usage limit on {PAIR}: retrying\n"), 2)
 
 
+class TheSwitch(UsageBase):
+    """The four cells: the switch (AFTER_LIMIT) off or on, and a session listening or not when the limit resets. The
+    Crew's round on task 01 is limited, with two tasks queued. In every cell that round is retried and finished."""
+
+    def limited_crew(self, listener=True, **state):
+        self.set_state(**state)
+        self.claude(OVERLOADED, "commit", "commit")
+        self.behave("pass", "pass", "pass", "pass")
+        if not listener:
+            real = driver.Driver.wait_out
+
+            def wait_out(d):
+                runbox.beat(d.run_dir, now=time.time() - 700)  # the session stopped listening during the wait
+                real(d)
+
+            patcher = unittest.mock.patch.object(driver.Driver, "wait_out", wait_out)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.drive()
+
+    def assert_stopped_after_the_crew(self, reason):
+        self.assert_stopped(reason)
+        self.assertEqual((len(self.claude_calls()), self.calls()), (2, []), self.output)  # no reviewer started
+        self.assertEqual(len(list((self.run_dir / "gates").glob("01-*.log"))), 1, self.output)  # the gate ran
+        self.assertEqual((self.merged(), self.st("LIMIT_RETRY"), self.final), ([], None, []), self.output)
+        self.assertNotIn("PROMPT", self.kinds())
+
+    def test_switch_off_with_a_listener_stops_after_the_step(self):
+        self.limited_crew()
+        self.assert_stopped_after_the_crew("limit")
+
+    def test_switch_off_without_a_listener_stops_after_the_step(self):
+        self.limited_crew(listener=False)
+        self.assert_stopped_after_the_crew("limit")
+
+    def test_switch_on_with_a_listener_carries_on(self):
+        self.limited_crew(AFTER_LIMIT="continue")
+        self.assert_stopped("done")
+        self.assertEqual((self.merged(), len(self.claude_calls()), len(self.calls()), len(self.final)),
+                         (["01", "02"], 3, 4, 1), self.output)
+
+    def test_switch_on_without_a_listener_stops_unattended(self):
+        self.limited_crew(listener=False, AFTER_LIMIT="continue")
+        self.assert_stopped_after_the_crew("unattended")
+
+    def test_continuing_after_a_limit_stop_starts_the_next_worker(self):
+        self.limited_crew(AFTER_LIMIT="stop")
+        self.assert_stopped_after_the_crew("limit")
+        runbox.beat(self.run_dir)
+        self.drive()
+        self.assert_stopped("done")
+        self.assertIn("Check that every requirement", self.calls()[0]["prompt"])  # task 01's stage 1 reviewer
+        self.assertEqual((self.merged(), len(self.claude_calls())), (["01", "02"], 3), self.output)  # 02's Crew only
+
+    def test_a_question_drops_what_the_retry_left_for_the_next_worker(self):
+        # LIMIT_RETRY is for the worker after the retry. When the run needs the user first, that stop comes first.
+        for kind in runbox.AWAITING_KINDS:
+            with self.subTest(kind):
+                self.set_state(LIMIT_RETRY="stop")
+                driver.Driver(self.state).emit(kind, "/r/question.md")
+                self.assertIsNone(self.st("LIMIT_RETRY"))
+        with self.subTest("a prompt the driver asks itself"):
+            self.set_state(LIMIT_RETRY="stop")
+            with self.assertRaises(driver.Stop):
+                driver.Driver(self.state).ask("test", "A question.", ["yes"])
+            self.assertIsNone(self.st("LIMIT_RETRY"))
+        with self.subTest("a note asks nothing"):
+            self.set_state(LIMIT_RETRY="stop")
+            driver.Driver(self.state).say("A note.")
+            self.assertEqual(self.st("LIMIT_RETRY"), "stop")
+
+
 if __name__ == "__main__":
     unittest.main()

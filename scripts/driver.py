@@ -282,9 +282,10 @@ class Driver:
 
     def emit(self, kind, *args):
         """Write the next outbox item and return its number."""
-        if kind in runbox.AWAITING_KINDS and self.state().get("DRIVER_PROMPT"):
+        if kind in runbox.AWAITING_KINDS:
             # This question is not one the driver asked itself: a prompt of its own, given up, takes no answer to it.
-            self.state().set(DRIVER_PROMPT=None)
+            # And a stop for the user comes before the one a retry after a usage limit left for the next worker.
+            self.state().set(DRIVER_PROMPT=None, LIMIT_RETRY=None)
         return runbox.emit(self.run_dir, kind, *args)
 
     def say(self, text):
@@ -295,7 +296,8 @@ class Driver:
         """Ask a question of the driver's own and stop: PROMPTS[name] gets the word the user replies."""
         r = self.state()
         path = common.write_prompt(r, text)
-        r.set(DRIVER_PROMPT=name)  # before the question: a driver killed between the two asks it again
+        # Before the question: a driver killed between the two asks it again. LIMIT_RETRY goes as in emit.
+        r.set(DRIVER_PROMPT=name, LIMIT_RETRY=None)
         runbox.emit(self.run_dir, "PROMPT", str(path), *words)  # not self.emit, which drops DRIVER_PROMPT
         raise Stop("needs-user")
 
@@ -382,6 +384,9 @@ class Driver:
             # switch off (AFTER_LIMIT, "stop" unless the user set "continue") no worker is to follow it.
             r.set(LIMIT_RETRY=None if r.get("AFTER_LIMIT") == "continue" else "stop")
             return
+        if r.get("LIMIT_RETRY") == "stop":
+            r.set(LIMIT_RETRY=None)  # continuing the run after this stop starts the worker that was due
+            raise common.Halt("limit")
         beat = runbox.read_listener(self.run_dir)["beat"]
         grace = runbox.setting("LISTEN_GRACE", self.state().s)
         silent = self.clock() - beat
