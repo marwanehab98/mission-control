@@ -1102,6 +1102,24 @@ class AnswersAndNotices(HandedOverBase):
         self.assert_the_answer_arrived(self.claude_calls()[-3])
 
 
+    def test_a_stop_during_the_launchs_wait_keeps_the_answer_and_the_launch_owed(self):
+        reply, report = self.report_reply()
+        self.overload_seconds(4)  # long enough that the launch's own wait reads the stop
+        self.continued_while_the_consult_waits(self.answered, OVERLOADED, reply)
+        real = driver.Driver.wait_out
+
+        def wait_out(d):
+            if d.state().get("USAGE_RETRY_CALL") == "probe resume":
+                runbox.request(d.run_dir, "stop", session="test")
+            real(d)
+
+        with unittest.mock.patch.object(driver.Driver, "wait_out", wait_out):
+            self.drive_bounded()
+        self.assert_stopped("done")
+        self.assertEqual((self.items()[-1], self.st("LOOP_01"), self.st("TASK_ASK_CONV_01"),
+                          self.st("RESUME_PROBE_OWED")), (("DONE", [report]), "consult", "sess_1", "yes"), self.output)
+
+
 class AnswersInTheFinalChecks(HandedOverBase):
     """The same for the final reviewer."""
 
