@@ -481,10 +481,11 @@ def _owed_launch_first(driver_):
 def rule_message(driver_):
     """Rule 10: a message the user sent goes to the Flight Director as job user-message once none of its jobs is open
     (WAITING_ON). At STEP 2 design one always is: the design job has led nowhere yet, and sending it again is the
-    station's. A message sent first would become the job a fallback resends, over and over."""
+    station's. A message sent first would become the job a fallback resends, over and over. A loop held back for the
+    owed test launch runs again first (Driver.loop_held), so the message still waits for the task in progress."""
     r = driver_.state()
     waiting = driver.pending_messages(r)
-    if not waiting or r.get("WAITING_ON") == "director" or r.get("STEP") == "2 design":
+    if not waiting or driver_.loop_held or r.get("WAITING_ON") == "director" or r.get("STEP") == "2 design":
         return False
     send_job(driver_, "user-message", waiting[0])
     return True

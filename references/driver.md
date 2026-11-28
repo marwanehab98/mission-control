@@ -24,7 +24,7 @@ Every time a station returns, the driver reads the inbox and then does the first
 7. `USAGE_WAIT_UNTIL` is set (a usage wait whose driver did not see it out): wait out the rest and retry ("Usage limits"). A driver that starts after that time retries at once.
 8. `LAST_DIRECTOR_RESULT` is `RESULT <saved>` and the file exists (a driver stopped between the Flight Director's answer and its routing): clear `WAITING_ON` and route `<saved>` as in "The Flight Director's result". `NOTIFY <path> <saved>`: emit `NOTIFY <path>` unless an outbox item already carries it, then `notify-ack`.
 9. A `fallback` item was read: in the design phase, start a fallback Flight Director ("A failed Flight Director call" below). The request stays recorded until that fallback's own call has returned a status other than `ERROR`, so a driver killed before then, or a call that ends in an error, leaves it to the next one; what the fallback's result leads to afterwards is the run going on, and never starts a second fallback. After plan approval it is logged and skipped.
-10. A message waits (`PENDING_MESSAGES`) and no Flight Director job is open (`WAITING_ON` is not `director`): send job `user-message` with the first one. Not at `STEP` `2 design`: the design job there has led nowhere yet and the station resends it through a fallback, which would then resend the message over and over.
+10. A message waits (`PENDING_MESSAGES`) and no Flight Director job is open (`WAITING_ON` is not `director`): send job `user-message` with the first one. Not at `STEP` `2 design`: the design job there has led nowhere yet and the station resends it through a fallback, which would then resend the message over and over. Nor while a loop held back for the owed test launch (row 5 of "Before a worker starts") has yet to run again.
 11. By `STEP`, the station below. A `STEP` with no station is `ERROR UNROUTED state STEP=<STEP>`.
 
 A route that goes on into the task loop or the final checks (a result the loop asked for, `QUEUE_EMPTY`, `RUN_QUEUE`) hands that call over (`Driver.then`) instead of making it. The driver makes it as soon as everything that led there has returned, before it reads the inbox or looks where the run is again. So however many Flight Director round trips a run takes, its loop calls never pile up on Python's stack.
@@ -55,6 +55,7 @@ A message waits while the task in progress finishes its rounds:
 - The task loop asks before it starts a task (`common.yield_hook`, which reads the inbox first). While a message waits it ends with `YIELD` instead of starting it. The driver then clears `WAITING_ON` (a loop that yields has no job open), and rule 10 sends the message before any worker of the next task.
 - Once the queue is empty, once the final checks have passed (`VERIFIED`), and between landing and the report, the driver goes back to where the run is while a message waits (or a stop was asked for), so rule 10 sends it before the next step. `STEP` already names that step.
 - With no loop running, rule 10 sends it when the driver next starts.
+- A loop held back for the owed test launch runs again before rule 10 applies, so the message still waits for the task in progress.
 
 A message that arrives while the report is being written stays in `PENDING_MESSAGES`: the run ends with that report.
 

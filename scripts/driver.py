@@ -6,10 +6,11 @@ records why in driver.json. It talks to the session only through the run folder'
 
 Driver.where does the first of these that holds (references/driver.md): a stop; the test launch after a switch, an
 attach or an adoption; an open question; a 1.6.0 run's usage-limit prompt, or a relay no outbox item carries; a usage
-wait; a saved Flight Director result; a fallback; a waiting message; else the station of STEP. Before the task loop
-starts a task, Driver.message_waits (common.yield_hook) reads the inbox, and the loop yields while a message waits. A
-route that goes on into the task loop or the final checks hands that call to Driver.then, which makes it once the calls
-that led there have returned, so that a run's loop calls never pile up on Python's stack.
+wait; a saved Flight Director result; a fallback; a waiting message (not before a loop held back for an owed test launch,
+below, has run again); else the station of STEP. Before the task loop starts a task, Driver.message_waits
+(common.yield_hook) reads the inbox, and the loop yields while a message waits. A route that goes on into the task loop
+or the final checks hands that call to Driver.then, which makes it once the calls that led there have returned, so that
+a run's loop calls never pile up on Python's stack.
 
 Stop reasons (runbox.STOP_REASONS), recorded in driver.json:
   needs-user  it asked the user something, or a question is still unanswered
@@ -28,9 +29,9 @@ so the worker is held back (a Halt, PROBE_OWED, that ends no driver) and the loo
 the launch before the loop runs again from where it stopped; otherwise the worker starts. While the report is written
 for a stop, the first row, the limit's stop and the owed launch do not hold its workers back. The owed launch also never
 holds back a test launch of the driver's own, nor the retry the user asks for at a usage prompt; and before a Flight
-Director call, or a loop call that takes an answer to a worker's question, which would lose what they hand over if held
-back, stations makes the launch first (_owed_launch_first). A worker already running is never stopped by this. A driver
-also launches only pairs with a recorded launch style (common.strict_launch).
+Director call, or a loop call that takes an answer to a worker's question, which would lose or repeat what they carry if
+held back, stations makes the launch first (_owed_launch_first). A worker already running is never stopped by this. A
+driver also launches only pairs with a recorded launch style (common.strict_launch).
 
 A usage wait (Driver.wait_out) lasts until USAGE_WAIT_UNTIL, reading the inbox each second, and then retries the call
 the limit interrupted (stations.usage decides whether the run waits or asks). A stop request ends it; a signal ends
@@ -200,6 +201,7 @@ class Driver:
         self.reporting = False  # the report station is running because a stop was asked for
         self.probing = False  # a test launch of the driver's own is under way (stations.probe)
         self.retry_asked = False  # the user replied "retry" at the usage prompt, and that retry's worker is still due
+        self.loop_held = False  # a loop held back for the owed test launch has not run again yet (rule 10 waits for it)
         self.answers = {}  # an outbox number -> the inbox item that answers it, as read_inbox met them
         self.next_call = None  # (call, its keyword arguments), left to be made once the calls under way return (then)
 
@@ -249,6 +251,7 @@ class Driver:
                         raise
                     # A worker was held back as it was about to start. What comes first is the report, when a stop was
                     # read, else the test launch the run owes, which rule 2 makes before the loop runs again.
+                    self.loop_held = halt.reason == PROBE_OWED
                 self.read_inbox()  # a station has returned to the driver
         except common.Interrupted:
             raise
@@ -503,6 +506,7 @@ class Driver:
         station = STATIONS.get(words[0]) if words else None
         if station is None:
             self._unrouted(f"state STEP={step}")
+        self.loop_held = False  # the station runs the loop again
         station(self)
 
     def _rule(self, name):

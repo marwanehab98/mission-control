@@ -880,6 +880,23 @@ class AfterTheRetry(UsageBase):
         self.assert_the_launch_comes_next(started, "01-implement", "01-s1-2")  # 01-s1-1 was held back
         self.assertEqual((self.merged(), len(self.final)), (["01", "02"], 1), self.output)
 
+    def test_a_waiting_message_still_waits_for_the_task_in_progress(self):
+        # The loop held back for the launch runs again before anything else, so a message sent during the wait is not
+        # put into task 01 between its rounds: it goes to the Flight Director before task 02 starts.
+        self.paused_during_the_wait()
+        self.attach_after_an_update()
+        message = self.relay / "001-from-user.md"
+        message.write_text("Also cover the empty case.\n", encoding="utf-8")
+        runbox.request(self.run_dir, "message", [str(message)], session="test")
+        noted = {"do": "response", "text": "RESULT: NOTED\n"}
+        self.claude("commit", "ok", "pass", "pass", noted, "commit", "pass", "pass")
+        started = self.started()
+        self.drive_bounded()
+        self.assert_stopped("done")
+        self.assertEqual(started[:6], ["01-implement", "probe-claude_opus_high-0", "01-s1-2", "01-s2-1",
+                                       "director-user-message-1", "02-implement"], self.output)
+        self.assertEqual((self.merged(), self.st("PENDING_MESSAGES")), (["01", "02"], ""), self.output)
+
     def asked_at_a_limit_then_continued(self):
         """The driver asks at a limit with no reset time, which holds the owed launch back too; then another session
         continues the run after the harnesses changed and replies "retry"."""
