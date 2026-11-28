@@ -465,12 +465,12 @@ def _resume_probe(driver_):
 
 def _owed_launch_first(driver_):
     """Make the test launch the run owes now, ahead of a call whose worker launch_decision would hold back for it
-    (Driver.holds_for_probe) but which must not be, since what the call hands that worker would be lost: a loop takes
-    the answer to a worker's question before it launches that worker (as _probe_asker says), and a Flight Director's
-    notify-ack is sent only once (a design-phase job held back would also go to a fallback instead of its
-    conversation). Returns False when the call is not to be made now, and where the run is leads to it again: the
-    launch has not passed (a stop ended its wait for a limit), or the retry it needed left the stop that follows a
-    limit due."""
+    (Driver.holds_for_probe) but which must not be, since that would lose or repeat what the call carries: a loop takes
+    the answer to a worker's question before it launches that worker (as _probe_asker says); a Flight Director's
+    notify-ack is sent only once; and a Flight Director job held back would go, in the design phase, to a fallback
+    instead of its conversation, and in the set-up would have the step run again, counting the same failure twice.
+    Returns False when the call is not to be made now, and where the run is leads to it again: the launch has not
+    passed (a stop ended its wait for a limit), or the retry it needed left the stop that follows a limit due."""
     if not driver_.holds_for_probe():
         return True
     _resume_probe(driver_)

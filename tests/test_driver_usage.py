@@ -1029,6 +1029,22 @@ class AnswersAndNotices(HandedOverBase):
         self.assertEqual((acknowledged["resume"], acknowledged["prompt"].split()[0], routed),
                          ("dir_1", "SHOWN.", ["RESULT: COMMITTED"]), self.output)
 
+    def test_a_set_up_job_is_not_held_back_so_its_failure_is_counted_once(self):
+        # Held back, the set-up would run again from item 2, and its baseline would count the second failure twice.
+        manifest = self.commit_plan(VERIFY_1="false")
+        self.set_state(STEP="3 setup", FLIGHT_MANIFEST=str(manifest))
+        following = self.relay / "001-to-user.md"
+        following.write_text("Which fix?\n", encoding="utf-8")
+        self.claude(OVERLOADED)  # the first baseline-failed job is limited
+        self.paused_as_it_waits()
+        self.attach_after_an_update()
+        self.claude({"do": "response", "text": "RESULT: FLIGHT_MANIFEST_FIXED\n"}, "ok",
+                    {"do": "response", "text": f"RESULT: RELAY {following}\n", "session_id": "setup_1"})
+        self.drive_bounded()
+        self.assert_stopped("needs-user")
+        self.assertEqual((self.st("BASELINE_FAILS"), self.items()[-1], self.st("RESUME_PROBE_OWED")),
+                         ("2", ("RELAY", [str(following)]), None), self.output)
+
     def test_a_stop_that_comes_first_leaves_the_launch_to_the_next_start(self):
         # Rows 3 and 4 stop the run before row 5, so nothing is done about the owed launch before those stops. The
         # harness versions are unchanged here: made early, the launch would be paid without a worker to show for it.
