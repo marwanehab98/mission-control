@@ -255,8 +255,8 @@ class Asking(UsageBase):
         kind, (path, *got) = self.items()[-1]
         self.assertEqual((kind, got, self.st("DRIVER_PROMPT")), ("PROMPT", words, "usage"), self.output)
         text = Path(path).read_text(encoding="utf-8")
-        self.assertTrue(text.startswith(f"A worker on task 01 hit its model's usage limit: {self.st('USAGE_DETAIL')}\n"),
-                        text)
+        first = f"A worker on task 01 hit its model's usage limit: {self.st('USAGE_DETAIL')}\n"
+        self.assertTrue(text.startswith(first), text)
         if resets is None:
             self.assertNotIn("The limit resets at", text)
         else:
@@ -475,6 +475,21 @@ class StoppedWaits(UsageBase):
         self.drive()
         self.assert_stopped("done")
         self.assertEqual((len(report), self.st("USAGE_WAIT_UNTIL"), self.st("LIMIT_RETRY")), (1, None, None))
+
+    def test_a_stop_during_the_wait_of_a_starting_drivers_test_launch_hands_no_answer_on(self):
+        report = self.stop_at_the_report()
+        self.clear_styles(PAIR)
+        self.overload_seconds(60)
+        self.claude(OVERLOADED)
+        runbox.emit(self.run_dir, "PROMPT", "/r/prompt-1.md", "yes", "no")
+        self.answer("reply-word", "yes")  # a loop's prompt: handed on, it would go to the task loop
+        runbox.request(self.run_dir, "attach", session="test")
+        self.set_state(PROBE_HARNESS_VERSIONS="older")
+        self.request_during_the_wait("stop")
+        self.drive()
+        self.assert_stopped("done")
+        self.assertEqual((len(report), len(self.claude_calls()), self.st("DELIVERED_ANSWER")), (1, 1, None),
+                         f"{self.items()}\n{self.output}")
 
     def report_on_claude(self):
         """A stop was asked for, and the closing report's Flight Director runs on the Claude fake."""

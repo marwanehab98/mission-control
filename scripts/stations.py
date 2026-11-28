@@ -21,6 +21,7 @@ Status lines it emits (outbox items, through the driver):
   RELAY <path>, NOTIFY <path>      a file the Flight Director wrote, as its path; no file it wrote is rewritten
   PROMPT <file> <word>...          a loop's question as it wrote it, or one of the driver's own (driver.ask)
   SWITCH                           the user asked at a usage-limit prompt to change the picks
+  SAY "Usage limit on <pair>. ..." the run waits for a limit's reset and then retries the interrupted step
   LANDING <file>                   the session is to land the branch: <file> is <RUN_DIR>/landing.txt, KEY=VALUE lines
                                    VERIFY_LOG, MODE (pr|no-remote), PUSH_NOW (yes|no) and, after the pr job, PR_READY
   DONE <path>                      the run is over; <path> is the closing report
@@ -32,7 +33,8 @@ Exit codes: none of its own; driver.json records why a driver stopped (driver.py
 State keys it writes: STEP and PHASE (the set-up's, "5 <item>" in landing, done); those of a Flight Director call
 (JOB_RETRIES, FALLBACKS, WAITING_ON, OPEN_RELAY, OPEN_USAGE_PROMPT, LAST_DIRECTOR_OP, LAST_DIRECTOR_ARG,
 LAST_DIRECTOR_RESULT); the set-up's (FLIGHT_MANIFEST and the values it holds, BASELINE_OK, BASELINE_FAILS,
-META_FAILS, STEP3_PROBED) and SWITCH_PROBE; USAGE_RETRY_CALL (the call a retry after a usage limit repeats);
+META_FAILS, STEP3_PROBED) and SWITCH_PROBE; those of a usage limit: USAGE_RETRY_CALL (the call a retry repeats),
+USAGE_LAST_STEP (the step the retries are counted against), USAGE_AUTO_RETRIES and USAGE_WAIT_UNTIL (usage);
 DOCS_MOVED and PENDING_MESSAGES; and landing's VERIFY_LOG and BASE_DRIFT_OK.
 """
 import argparse
@@ -141,7 +143,7 @@ def send_job(driver_, job, input):
 
 
 def _director_settled(driver_, line):
-    # WAITING_ON goes too: no job is open now, which rule 9 waits for.
+    # WAITING_ON goes too: no job is open now, which rule 10 waits for.
     driver_.state().set(JOB_RETRIES=0, FALLBACKS=0, OPEN_RELAY=None, OPEN_USAGE_PROMPT=None, LAST_DIRECTOR_OP=None,
                         LAST_DIRECTOR_ARG=None, LAST_DIRECTOR_RESULT=None, WAITING_ON=None)
     director_result(driver_, rest_path(result_words(line), 1))
@@ -419,12 +421,13 @@ def rule_test_launch(driver_):
     if driver_.attached or driver_.adopted:
         # Part of starting up, so it does not settle a step: a driver killed soon after every start must still be
         # caught by its second crash. Then the run carries on from where it is.
-        probe(driver_, "resume", if_changed=True, settle=False)
+        # After a usage limit that was waited out, the rules are tried again: a stop may have ended the wait.
+        return probe(driver_, "resume", if_changed=True, settle=False) != "PROBED"
     return False
 
 
 def rule_message(driver_):
-    """Rule 9: a message the user sent goes to the Flight Director as job user-message once none of its jobs is open
+    """Rule 10: a message the user sent goes to the Flight Director as job user-message once none of its jobs is open
     (WAITING_ON). At STEP 2 design one always is: the design job has led nowhere yet, and sending it again is the
     station's. A message sent first would become the job a fallback resends, over and over."""
     r = driver_.state()
@@ -709,7 +712,7 @@ def _loop_consult(driver_, line):
 
 
 def _yielded(driver_, line):
-    # Back to where the run is, whose rule 9 sends the message. The loop yields only before it starts a task, so no job
+    # Back to where the run is, whose rule 10 sends the message. The loop yields only before it starts a task, so no job
     # it asked for is open: a WAITING_ON left by a job that was cut off must not keep the message waiting, and the loop
     # yielding, forever.
     driver_.state().set(WAITING_ON=None)
@@ -1055,7 +1058,7 @@ def usage(driver_, who, detail, retry):
     if step != str(r.get("USAGE_LAST_STEP") or ""):
         r.set(USAGE_AUTO_RETRIES=0, USAGE_LAST_STEP=step)
     if reset is not None and reset - driver_.clock() <= runbox.setting("USAGE_WAIT_MAX", r.s) \
-            and int(r.get("USAGE_AUTO_RETRIES") or 0) < AUTO_RETRIES:
+            and driver._number(r.get("USAGE_AUTO_RETRIES")) < AUTO_RETRIES:
         pair, at = r.get("USAGE_PAIR", ""), time.strftime("%H:%M", time.localtime(reset))
         driver_.say(USAGE_WAITING.format(pair=pair, at=at))
         r.log(f"usage limit on {pair}: waiting until {at}, then retrying")
