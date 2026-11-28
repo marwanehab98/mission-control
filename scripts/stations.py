@@ -406,17 +406,25 @@ SWITCH_FAILED = ('The test launch of {pair} failed. Say "capcom: switch" to pick
                  'run.')
 
 
+def _limit_pending(r):
+    """Whether a call that a usage limit interrupted is still to be made: waited for, due now, or asked about."""
+    return bool(r.get("USAGE_WAIT_UNTIL")) or r.get("LIMIT_RETRY") == "launch" or r.get("DRIVER_PROMPT") == "usage" \
+        or r.get("OPEN_USAGE_PROMPT") == "yes"
+
+
 def rule_test_launch(driver_):
     """Rule 2: after switch.py apply (SWITCH_PROBE), test-launch the new picks before any other worker; and at a start
     that read an attach item or adopted a 1.6.0 run, test-launch the resume set when the harness versions changed. An
-    attach read while the driver runs does not: its pairs launch under the versions it started with."""
+    attach read while the driver runs does not: its pairs launch under the versions it started with. The resume set
+    waits while a limited call is still to be made: it would start before the retry of that call, and a limit it met
+    would take that call's place as the one to retry."""
     if driver_.state().get("SWITCH_PROBE") == "yes":
         # A failed launch leaves the key set, and so does a usage limit that was waited out: the rule applies again.
         if probe(driver_, "step1", failed=SWITCH_FAILED) == "PROBED":
             driver_.state().set(SWITCH_PROBE=None)
         return True
-    if driver_.launches_checked:
-        return False
+    if driver_.launches_checked or _limit_pending(driver_.state()):
+        return False  # a pending limit leaves the check owed: the rule is tried again once that call has been made
     driver_.launches_checked = True
     if driver_.attached or driver_.adopted:
         # Part of starting up, so it does not settle a step: a driver killed soon after every start must still be

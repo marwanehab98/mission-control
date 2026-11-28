@@ -536,5 +536,186 @@ class StoppedWaits(UsageBase):
         self.assertTrue(self.st("USAGE_WAIT_UNTIL"))
 
 
+class BeforeAWorker(UsageBase):
+    """Driver.launch_decision, row by row and in its order: a stop, the retry after a limit (LIMIT_RETRY "launch"),
+    the stop that follows it ("stop"), nobody listening, else the worker starts. While the report is written for a
+    stop, neither the stop row nor the limit's stop holds it back."""
+
+    # (name, what is asked: None, "stop" or "reporting", LIMIT_RETRY, AFTER_LIMIT, a session listens,
+    #  why the worker does not start (None: it starts), LIMIT_RETRY afterwards)
+    ROWS = [
+        ("1 before 2", "stop", "launch", None, True, "stop", "launch"),
+        ("1 before 3", "stop", "stop", None, True, "stop", "stop"),
+        ("1 before 4", "stop", None, None, False, "stop", None),
+        ("2, switch unset, nobody listens", None, "launch", None, False, None, "stop"),
+        ("2, switch off", None, "launch", "stop", True, None, "stop"),
+        ("2, switch on, nobody listens", None, "launch", "continue", False, None, None),
+        ("3, with a listener", None, "stop", "continue", True, "limit", None),
+        ("3 before 4", None, "stop", None, False, "limit", None),
+        ("4", None, None, "continue", False, "unattended", None),
+        ("5", None, None, None, True, None, None),
+        ("report: its own worker", "reporting", None, None, True, None, None),
+        ("report: 4 holds", "reporting", None, None, False, "unattended", None),
+        ("report: the retry of its limit", "reporting", "launch", None, False, None, None),
+        ("report: no limit stop after a retry", "reporting", "launch", "stop", True, None, None),
+        ("report: a limit stop left over", "reporting", "stop", None, True, None, None),
+        ("report: left over, nobody listens", "reporting", "stop", None, False, "unattended", None),
+    ]
+
+    def test_the_decision_table(self):
+        for name, asked, retry, after, listens, why, left in self.ROWS:
+            with self.subTest(name):
+                self.set_state(STOP_REQUESTED="yes" if asked else None, LIMIT_RETRY=retry, AFTER_LIMIT=after)
+                runbox.beat(self.run_dir, now=time.time() - (0 if listens else 700))
+                d = driver.Driver(self.state)
+                d.reporting = asked == "reporting"
+                try:
+                    d.launch_decision("w")
+                    got = None
+                except common.Halt as halt:
+                    got = halt.reason
+                self.assertEqual((got, self.st("LIMIT_RETRY")), (why, left))
+
+
+class AStopTheRunAsksFor(UsageBase):
+    """With the switch off, the report that a stop leads to is not cut off by the limit's own stop."""
+
+    def assert_reported(self, report):
+        self.assert_stopped("done")
+        self.assertEqual((self.items()[-1], self.st("LIMIT_RETRY")), (("DONE", [report]), None), self.output)
+
+    def test_the_retried_job_that_asks_to_stop_is_followed_by_the_report(self):
+        self.commit_plan(VERIFY_1="false")  # the failing baseline sends the Flight Director a job during the set-up
+        self.set_state(STEP="3 setup", ROLE_DIRECTOR=PAIR,
+                       FLIGHT_MANIFEST=str(self.docs_wt / "plan" / "flight-manifest.txt"))
+        reply, report = self.report_reply()
+        self.claude(OVERLOADED, {"do": "response", "text": "RESULT: STOP\n"})
+        self.behave(reply)  # the report runs on the plan's GROUND_CREW_PAIR or the Director's pick
+        self.claude(reply)
+        self.drive()
+        self.assert_reported(report)
+        self.assertEqual(len(self.waits()), 1, self.items())
+
+    def test_a_loops_stop_after_a_retry_is_followed_by_the_report(self):
+        reply, report = self.report_reply()
+        self.set_state(LIMIT_RETRY="stop")
+        self.behave(reply)
+        stations.route(driver.Driver(self.state), "task", common.STOP, "STOP user stopped the run")
+        self.assertEqual(self.st("STOP_REQUESTED"), "yes")
+        self.drive()
+        self.assert_reported(report)
+
+    def test_a_reports_retried_call_that_needs_another_worker_gets_it(self):
+        note = self.relay / "001-notice.md"
+        note.write_text("A notice.\n", encoding="utf-8")
+        for name, first in (("a notice", f"RESULT: NOTIFY {note}"), ("a result nothing takes", "RESULT: BOGUS")):
+            with self.subTest(name):
+                if name != "a notice":
+                    self.doCleanups()
+                    self.setUp()
+                self.set_state(STEP="5 7", STOP_REQUESTED="yes", GROUND_CREW_PAIR=PAIR)
+                reply, report = self.report_reply()
+                self.overload_seconds(2)
+                self.claude(OVERLOADED, {"do": "response", "text": f"{first}\n", "session_id": "report_1"},
+                            {**reply, "session_id": "report_1"})
+                self.drive()
+                self.assert_reported(report)
+                self.assertEqual(len(self.claude_calls()), 3, self.output)
+
+
+class AttachedDuringALimit(UsageBase):
+    """A session that attaches while a limit is still to be dealt with, after the harnesses changed: no test launch
+    comes before the interrupted call, or takes its place as the call to retry."""
+
+    def setUp(self):
+        super().setUp()
+        self.one_task()
+
+    def attach_after_an_update(self):
+        runbox.request(self.run_dir, "attach", session="another")
+        self.set_state(PROBE_HARNESS_VERSIONS="older")
+
+    def paused_during_the_wait(self):
+        self.overload_seconds(4)
+        self.claude(OVERLOADED)
+        proc = self.drive_process()
+        self.wait_until(lambda: self.waits() and self.st("USAGE_WAIT_UNTIL"), "the driver to wait")
+        proc.send_signal(signal.SIGTERM)
+        proc.wait(timeout=20)
+        self.assert_stopped("paused")
+
+    def test_the_wait_is_finished_and_the_interrupted_round_retried_first(self):
+        self.paused_during_the_wait()
+        self.attach_after_an_update()
+        self.claude("commit")
+        self.drive()
+        self.assert_stopped("limit")
+        first, second = self.claude_calls()
+        self.assertEqual((second["prompt"], self.calls()), (first["prompt"], []), self.output)
+        self.assertEqual((self.st("USAGE_RETRY_CALL"), len(self.waits())), ("task", 1), self.output)
+        self.assertEqual(len(list((self.run_dir / "gates").glob("01-*.log"))), 1, self.output)
+
+    def test_a_users_reply_to_the_flight_director_is_what_is_sent_again(self):
+        routed = []
+
+        def result(d, saved):
+            routed.append(Path(saved).read_text(encoding="utf-8").splitlines()[0])
+            raise driver.Stop("done")
+
+        patcher = unittest.mock.patch.object(stations, "director_result", result)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.set_state(PHASE="design", STEP="2 design", ROLE_DIRECTOR=PAIR, DIRECTOR_CONVERSATION_ID="dir_1",
+                       DIRECTOR_KEEP_OPEN="yes", LAST_JOB="start")
+        reply = self.relay / "001-from-user.md"
+        reply.write_text("Approach A\n", encoding="utf-8")
+        runbox.emit(self.run_dir, "RELAY", str(self.relay / "001-to-user.md"))
+        self.answer("reply-file", str(reply))
+        self.paused_during_the_wait()
+        self.attach_after_an_update()
+        self.claude({"do": "response", "text": "RESULT: COMMITTED\n", "session_id": "dir_1"})
+        self.drive()
+        self.assert_stopped("done")
+        first, second = self.claude_calls()
+        self.assertEqual((second["prompt"], second["resume"]), (first["prompt"], "dir_1"), self.output)
+        self.assertEqual((routed, self.calls()), (["RESULT: COMMITTED"], []), self.output)
+
+    def test_a_retry_due_when_its_driver_was_killed_is_the_first_worker(self):
+        self.set_state(LIMIT_RETRY="launch", USAGE_RETRY_CALL="task")
+        self.attach_after_an_update()
+        self.claude("commit")
+        self.drive()
+        self.assert_stopped("limit")
+        self.assertEqual((len(self.claude_calls()), self.calls()), (1, []), self.output)
+        self.assertNotIn("This is a launch test.", self.claude_calls()[0]["prompt"])
+
+    def test_an_open_usage_question_keeps_the_call_it_is_about(self):
+        for name, state in (("unanswered", {}), ("a Flight Director call left to ask about again",
+                                                 {"OPEN_USAGE_PROMPT": "yes", "DRIVER_PROMPT": None})):
+            with self.subTest(name):
+                if state:
+                    self.doCleanups()
+                    self.setUp()
+                self.set_state(USAGE_RETRY_CALL="director", LAST_DIRECTOR_OP="notify-ack")
+                if not state:
+                    with self.assertRaises(driver.Stop):
+                        driver.Driver(self.state).ask("usage", "A limit.", ["retry", "stop"])
+                self.set_state(**state)
+                self.attach_after_an_update()
+                self.drive()
+                self.assert_stopped("needs-user")
+                self.assertEqual((self.claude_calls(), self.calls()), ([], []), self.output)
+                self.assertEqual(self.st("USAGE_RETRY_CALL"), "director")
+
+    def test_with_no_limit_pending_the_attach_still_test_launches(self):
+        report = self.stop_at_the_report()
+        self.attach_after_an_update()
+        self.claude(UNKNOWN_RESET)
+        self.behave("ok", "ok", "ok", "ok")
+        self.drive()
+        self.assertEqual((report, self.st("USAGE_RETRY_CALL")), ([], "probe resume"), self.output)
+        self.assertIn("This is a launch test.", (self.claude_calls() or self.calls())[0]["prompt"])
+
+
 if __name__ == "__main__":
     unittest.main()

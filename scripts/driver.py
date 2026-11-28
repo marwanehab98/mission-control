@@ -23,8 +23,9 @@ Stop reasons (runbox.STOP_REASONS), recorded in driver.json:
 Before any worker starts, Driver.launch_decision (common.launch_hook) reads the inbox and then, in this order: a stop
 was asked for, so the report station is next; LIMIT_RETRY is "launch", so the worker, the retry of the step a usage
 limit interrupted, starts whether or not anyone listens; LIMIT_RETRY is "stop", so it stops as limit; no session has
-listened for LISTEN_GRACE seconds, so it stops as unattended; otherwise the worker starts. A worker already running is
-never stopped by this. A driver also launches only pairs with a recorded launch style (common.strict_launch).
+listened for LISTEN_GRACE seconds, so it stops as unattended; otherwise the worker starts. While the report is written
+for a stop, the first row and the limit's stop do not hold its workers back. A worker already running is never stopped
+by this. A driver also launches only pairs with a recorded launch style (common.strict_launch).
 
 A usage wait (Driver.wait_out) lasts until USAGE_WAIT_UNTIL, reading the inbox each second, and then retries the call
 the limit interrupted (stations.usage decides whether the run waits or asks). A stop request ends it; a signal ends
@@ -392,12 +393,16 @@ class Driver:
         r = self.state()
         if r.get("LIMIT_RETRY") == "launch":
             # The retry of the step a usage limit interrupted starts whether or not a session is listening. With the
-            # switch off (AFTER_LIMIT, "stop" unless the user set "continue") no worker is to follow it.
-            r.set(LIMIT_RETRY=None if r.get("AFTER_LIMIT") == "continue" else "stop")
+            # switch off (AFTER_LIMIT, "stop" unless the user set "continue") no worker is to follow it, except in the
+            # report a stop asked for, which no limit's stop is to cut off.
+            r.set(LIMIT_RETRY=None if self.reporting or r.get("AFTER_LIMIT") == "continue" else "stop")
             return
         if r.get("LIMIT_RETRY") == "stop":
             r.set(LIMIT_RETRY=None)  # continuing the run after this stop starts the worker that was due
-            raise common.Halt("limit")
+            # While reporting, this is left over from a retry that came before the run asked itself to stop (a loop's
+            # or the Flight Director's STOP, a prompt's "stop"): the stop wins, and the rows below still apply.
+            if not self.reporting:
+                raise common.Halt("limit")
         beat = runbox.read_listener(self.run_dir)["beat"]
         grace = runbox.setting("LISTEN_GRACE", self.state().s)
         silent = self.clock() - beat
