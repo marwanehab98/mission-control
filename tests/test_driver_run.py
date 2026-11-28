@@ -12,12 +12,16 @@ import unittest
 import unittest.mock
 from pathlib import Path
 
+import test_driver_design  # for the expression that finds a docstring's status words
 from driver_helpers import SCRIPTS, DriverBase
 from helpers import META, sh
 
 sys.path.insert(0, str(SCRIPTS))
 import common  # noqa: E402
 import driver  # noqa: E402
+import probe  # noqa: E402
+import run_design  # noqa: E402
+import run_director  # noqa: E402
 import run_finish  # noqa: E402
 import run_task  # noqa: E402
 import runbox  # noqa: E402
@@ -1018,6 +1022,108 @@ class Messages(RunBase):
         self.drive_bounded()
         self.assert_stopped("done")
         self.assertEqual(self.director_calls(), [("user-message", message)], self.output)
+
+
+class WholeRun(DriverBase):
+    """A run from its test launches to the closing report, with every question answered as a session would."""
+
+    def setUp(self):
+        super().setUp()
+        os.environ.pop("MISSION_CONTROL_TEST_STATIONS")  # the driver's own stations only
+        self.clear_styles()  # as intake leaves it: no pair has been test-launched
+        self.set_state(PHASE="design", STEP="1 probe", TOPIC="demo", DATE="2026-11-28", REQUIREMENTS_SOURCE="written",
+                       JIRA_KEY="none", REQUIREMENTS_FILE="none", MISSION_NOTES="none", SAFETY_REQUESTED="no",
+                       REPOS="none", DEFAULT_BRANCH="main", BASE_BRANCH="main", START_SHA=self.base,
+                       START_HOW="branch")
+        (self.run_dir / "queue.txt").unlink()  # the set-up writes it
+        self.relay = self.run_dir / "relay"
+
+    def play(self, replies):
+        """Drive the run, one driver at a time, answering the one question each stops at with the next reply, until
+        it asks nothing more. Returns the kinds of the questions, in order."""
+        asked = []
+        while True:
+            self.drive()
+            waiting = [i for i in self.outbox() if i["awaits"] and runbox.answer_for(self.run_dir, i["n"]) is None]
+            if not waiting:
+                return asked
+            (question,) = waiting
+            asked.append(question["kind"])
+            self.assertEqual(self.stopped(), ("stopped", "needs-user"), self.output)
+            kind, args = replies.pop(0)
+            runbox.request(self.run_dir, kind, args, session="test", answers=question["n"])
+
+    def counted(self, calls):
+        """Count the calls of every loop, probe.py and run_director.py, and every Driver.run."""
+        targets = {"Design": (run_design.Design, "advance"), "Loop": (run_task.Loop, "advance"),
+                   "Finish": (run_finish.Finish, "advance"), "probe": (probe, "run_advance"),
+                   "run_director": (run_director, "run_cmd"), "Driver.run": (driver.Driver, "run")}
+        for name, (where, attribute) in targets.items():
+            real = getattr(where, attribute)
+
+            def counting(*args, _name=name, _real=real, **kwargs):
+                calls[_name] = calls.get(_name, 0) + 1
+                return _real(*args, **kwargs)
+
+            patcher = unittest.mock.patch.object(where, attribute, counting)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_full_run_stops_only_where_the_user_is_needed(self):
+        calls = {}
+        self.counted(calls)
+        manifest = self.commit_plan()
+        concepts = self.tmp / "concepts.md"
+        concepts.write_text("concepts\n", encoding="utf-8")
+        relay, reply = self.relay / "001-to-user.md", self.relay / "001-from-user.md"
+        relay.write_text("Pick an approach.\n", encoding="utf-8")
+        reply.write_text("Approach A\n", encoding="utf-8")
+        title, body = self.tmp / "pr-title.txt", self.tmp / "pr-body.md"
+        closing = self.relay / "report.md"
+        closing.write_text("Done.\n", encoding="utf-8")
+
+        def fd(text):
+            return {"do": "response", "text": f"{text}\n", "conv_id": "dir_1"}
+
+        self.behave("ok", "ok", "ok", fd(f"RESULT: RELAY {relay}"), fd(f"RESULT: NEED lens {concepts}"),
+                    "write-output", fd(f"RESULT: PLAN_APPROVED {manifest}"), "ok",
+                    *["commit", "pass", "pass"] * 2, "pass", fd(f"RESULT: PR_READY {title} {body}"),
+                    fd(f"RESULT: REPORT {closing}"))
+        asked = self.play([("reply-file", [str(reply)]), ("landed", ["pr=https://example.test/pr/1"])])
+        self.assertEqual(asked, ["RELAY", "LANDING"], f"{self.items()}\n{self.output}")
+        self.assertEqual(self.items()[-1], ("DONE", [str(closing)]), self.output)
+        self.assertEqual((self.stopped(), self.st("PHASE")), (("stopped", "done"), "done"))
+        self.assertEqual(calls["Driver.run"], 3, calls)
+        self.assertEqual(sorted(calls), ["Design", "Driver.run", "Finish", "Loop", "probe", "run_director"], calls)
+        self.assertEqual(json.loads(self.world.read_text())["behaviors"], [])  # every scripted worker ran
+        log = sh("git", "-C", str(self.main), "log", "--format=%s", f"{self.base}..mission-feature").splitlines()
+        self.assertEqual(len(log), 2, log)
+        self.assertFalse(Path(self.st("IMPL_WORKTREE")).exists())
+        says = [args[0] for kind, args in self.items() if kind == "SAY"]
+        self.assertEqual([x.split(" at ")[0] for x in says if x.startswith("Merged task ")],
+                         ["Merged task 01", "Merged task 02"])
+
+
+class RouteCompleteness(unittest.TestCase):
+    def test_every_status_of_every_loop_has_a_route(self):
+        # With Task 09's test, which covers run_director.py, run_design.py and probe.py, this covers every script the
+        # driver calls (AC-4).
+        status = test_driver_design.RouteCompleteness.STATUS
+        for source, module in (("task", run_task), ("finish", run_finish)):
+            words = status.findall(module.__doc__)
+            with self.subTest(source=source):
+                self.assertIn("PROMPT", words, "no status lines found in the docstring")
+                self.assertEqual([w for w in words if (source, w) not in stations.ROUTES], [])
+
+
+class Unrouted(RunBase):
+    def test_a_loop_status_with_no_route_is_an_error(self):
+        for source in ("task", "finish"):
+            with self.subTest(source=source):
+                with self.assertRaises(driver.Stop) as stop:
+                    stations.route(driver.Driver(self.state), source, 0, "WHATEVER x")
+                self.assertEqual((stop.exception.reason, self.items()[-1]),
+                                 ("error", ("ERROR", [f"UNROUTED {source} WHATEVER x"])))
 
 
 if __name__ == "__main__":
