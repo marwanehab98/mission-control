@@ -658,13 +658,14 @@ class SwitchAndAttach(DesignBase):
         def attach_now(d):
             runbox.request(d.run_dir, "attach", session="other")
             d.read_inbox()
-            seen["attached"] = d.attached
+            seen["read"] = d.state().get("LISTENER_LABEL")
             d.state().set(STEP="t")
 
         driver.STATIONS["attach-now"] = attach_now
         self.drive()
         self.assertEqual(self.stopped(), ("stopped", "done"), self.output)
-        self.assertEqual((seen, self.launches(), len(self.work())), ({"attached": True}, [], 2))
+        self.assertEqual((seen, self.launches(), len(self.work())), ({"read": "other"}, [], 2))
+        self.assertIsNone(self.st("RESUME_PROBE_OWED"))
 
     def test_fallback_item_starts_a_fallback_in_the_design_phase(self):
         self.set_state(PHASE="design", STEP="run_design job", LAST_JOB="lens-done", LAST_JOB_INPUT="/r/lens-1.md")

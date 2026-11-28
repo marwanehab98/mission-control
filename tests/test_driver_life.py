@@ -208,9 +208,9 @@ class Inbox(DriverBase):
         self.request("stop")
         self.request("fallback")
         d = driver.Driver(self.state)
-        self.assertEqual((d.stop_requested, d.fallback_requested, d.attached, d.answers), (False, False, False, {}))
+        self.assertEqual((d.stop_requested, d.fallback_requested, d.answers), (False, False, {}))
         d.read_inbox()
-        self.assertEqual((d.stop_requested, d.fallback_requested, d.attached), (True, True, False))
+        self.assertEqual((d.stop_requested, d.fallback_requested), (True, True))
         self.assertEqual({n: item["args"] for n, item in d.answers.items()}, {relay: ["/r/001-from-user.md"]})
         self.assertEqual(self.st("INBOX_POS"), "4")
         # A driver killed after reading them leaves them for the next one.
@@ -220,7 +220,7 @@ class Inbox(DriverBase):
         self.assertEqual((d.stop_requested, d.fallback_requested), (False, False))
         self.request("attach", session="x:1")
         d.read_inbox()
-        self.assertTrue(d.attached)
+        self.assertEqual((self.st("LISTENER_LABEL"), self.st("RESUME_PROBE_OWED")), ("x:1", None))  # not a start
 
     def test_message_paths_with_a_space_stay_apart(self):
         paths = ["/home/u/My Runs/relay/001-from-user.md", "/home/u/o'brien/002-from-user.md", "/plain/003.md"]

@@ -50,8 +50,9 @@ AFTER_LIMIT; DRIVER_CRASHES; USAGE_WAIT_UNTIL (cleared when a wait ends or a sto
 retries after a usage limit that the driver made by itself) and LIMIT_RETRY ("launch": let the next worker start, it is
 the retry; "stop": stop before the one after it); and, for its own bookkeeping, LISTENER_LABEL (the label of the
 session that last attached), DRIVER_PROMPT (the name of a prompt it asked itself), DELIVERED_ANSWER (the number of the
-last question whose answer it handed on), and STOP_REQUESTED and FALLBACK_REQUESTED (a request read from the inbox that
-a driver killed before it acted on it must leave to the next one).
+last question whose answer it handed on), RESUME_PROBE_OWED ("yes" from a start that read an attach or adopted the run
+until stations.rule_test_launch has made the test launch that owes), and STOP_REQUESTED and FALLBACK_REQUESTED (a
+request read from the inbox that a driver killed before it acted on it must leave to the next one).
 
 For tests only: when MISSION_CONTROL_TEST_STATIONS names a Python file, Driver.run runs it with runpy.run_path before
 it first looks where the run is, with this module as the global `driver`, so that a test can register stations in a
@@ -187,10 +188,8 @@ class Driver:
         self.state_path = Path(state_path).resolve()
         self.run_dir = self.state_path.parent
         self.clock = clock
-        self.adopted = False  # this start adopted a run that no driver had run before
-        self.attached = False  # an attach request was read: another session may be continuing the run
+        self.starting = False  # the driver is starting up: an attach read now owes the run a test launch
         self.reporting = False  # the report station is running because a stop was asked for
-        self.launches_checked = False  # the test launch a start owes an attach or an adoption has run, or was not due
         self.answers = {}  # an outbox number -> the inbox item that answers it, as read_inbox met them
         self.next_call = None  # (call, its keyword arguments), left to be made once the calls under way return (then)
 
@@ -270,12 +269,13 @@ class Driver:
         if previous is not None and previous.get("state") == "running":  # it ended without saying why
             self.state().incr("DRIVER_CRASHES")
         if self.state().get("STATE_VERSION") is None:
-            self.adopted = True
-            self.state().set(STATE_VERSION=STATE_VERSION)
+            self.state().set(STATE_VERSION=STATE_VERSION, RESUME_PROBE_OWED="yes")  # an adopted 1.6.0 run
         runbox.write_driver(self.run_dir, **identity, state="running", reason="", detail="")
         common.launch_hook, common.strict_launch = self.launch_decision, True
         common.yield_hook = self.message_waits
+        self.starting = True
         self.read_inbox()
+        self.starting = False
         if _number(self.state().get("DRIVER_CRASHES")) >= CRASH_LIMIT and self._waiting_question() is None:
             self.ask("crash", CRASH_PROMPT.format(log=self.run_dir / "logs" / "driver.log"), ["retry", "stop"])
         seam = os.environ.get(TEST_STATIONS)
@@ -352,7 +352,11 @@ class Driver:
         r = self.state()
         kind, args, changes = item["kind"], item.get("args") or [], {"INBOX_POS": item["n"]}
         if kind == "attach":
-            self.attached = True
+            if self.starting:
+                # In the same write as INBOX_POS: the test launch may be due only after a usage wait, by which time
+                # this driver may be gone. An attach read later owes none: the run's pairs launch under the harness
+                # versions this driver started with.
+                changes["RESUME_PROBE_OWED"] = "yes"
             label = item.get("session") or ""
             if label != r.get("LISTENER_LABEL"):
                 self._record_hand_over(r, r.get("LISTENER_LABEL") or "none", label)

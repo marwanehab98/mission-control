@@ -33,8 +33,9 @@ Exit codes: none of its own; driver.json records why a driver stopped (driver.py
 State keys it writes: STEP and PHASE (the set-up's, "5 <item>" in landing, done); those of a Flight Director call
 (JOB_RETRIES, FALLBACKS, WAITING_ON, OPEN_RELAY, OPEN_USAGE_PROMPT, LAST_DIRECTOR_OP, LAST_DIRECTOR_ARG,
 LAST_DIRECTOR_RESULT); the set-up's (FLIGHT_MANIFEST and the values it holds, BASELINE_OK, BASELINE_FAILS,
-META_FAILS, STEP3_PROBED) and SWITCH_PROBE; those of a usage limit: USAGE_RETRY_CALL (the call a retry repeats),
-USAGE_LAST_STEP (the step the retries are counted against), USAGE_AUTO_RETRIES and USAGE_WAIT_UNTIL (usage);
+META_FAILS, STEP3_PROBED), SWITCH_PROBE and RESUME_PROBE_OWED (cleared once its test launch passed); those of a usage
+limit: USAGE_RETRY_CALL (the call a retry repeats), USAGE_LAST_STEP (the step the retries are counted against),
+USAGE_AUTO_RETRIES and USAGE_WAIT_UNTIL (usage);
 DOCS_MOVED and PENDING_MESSAGES; and landing's VERIFY_LOG and BASE_DRIFT_OK.
 """
 import argparse
@@ -413,24 +414,25 @@ def _limit_pending(r):
 
 
 def rule_test_launch(driver_):
-    """Rule 2: after switch.py apply (SWITCH_PROBE), test-launch the new picks before any other worker; and at a start
-    that read an attach item or adopted a 1.6.0 run, test-launch the resume set when the harness versions changed. An
-    attach read while the driver runs does not: its pairs launch under the versions it started with. The resume set
-    waits while a limited call is still to be made: it would start before the retry of that call, and a limit it met
-    would take that call's place as the one to retry."""
+    """Rule 2: after switch.py apply (SWITCH_PROBE), test-launch the new picks before any other worker; and after a
+    start that read an attach item or adopted a 1.6.0 run (RESUME_PROBE_OWED, which stays until this launch has
+    passed, whichever driver makes it), test-launch the resume set when the harness versions changed. An attach read
+    while the driver runs owes none: its pairs launch under the versions it started with. The resume set waits while a
+    limited call is still to be made: it would start before the retry of that call, and a limit it met would take that
+    call's place as the one to retry."""
     if driver_.state().get("SWITCH_PROBE") == "yes":
         # A failed launch leaves the key set, and so does a usage limit that was waited out: the rule applies again.
         if probe(driver_, "step1", failed=SWITCH_FAILED) == "PROBED":
             driver_.state().set(SWITCH_PROBE=None)
         return True
-    if driver_.launches_checked or _limit_pending(driver_.state()):
-        return False  # a pending limit leaves the check owed: the rule is tried again once that call has been made
-    driver_.launches_checked = True
-    if driver_.attached or driver_.adopted:
-        # Part of starting up, so it does not settle a step: a driver killed soon after every start must still be
-        # caught by its second crash. Then the run carries on from where it is.
-        # After a usage limit that was waited out, the rules are tried again: a stop may have ended the wait.
-        return probe(driver_, "resume", if_changed=True, settle=False) != "PROBED"
+    r = driver_.state()
+    if r.get("RESUME_PROBE_OWED") != "yes" or _limit_pending(r):
+        return False
+    # Part of starting up, so it does not settle a step: a driver killed soon after every start must still be caught
+    # by its second crash. Then the run carries on from where it is.
+    if probe(driver_, "resume", if_changed=True, settle=False) != "PROBED":
+        return True  # a usage limit that was waited out: the rules are tried again, since a stop may have ended it
+    driver_.state().set(RESUME_PROBE_OWED=None)
     return False
 
 

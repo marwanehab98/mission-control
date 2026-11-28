@@ -717,5 +717,112 @@ class AttachedDuringALimit(UsageBase):
         self.assertIn("This is a launch test.", (self.claude_calls() or self.calls())[0]["prompt"])
 
 
+class TheOwedTestLaunch(UsageBase):
+    """The test launch that an attach, read as a driver starts, owes the run after the harnesses changed is in the
+    run's state until it has passed: a driver that stops or dies before it leaves it to any later one."""
+
+    paused_during_the_wait = AttachedDuringALimit.paused_during_the_wait
+    attach_after_an_update = AttachedDuringALimit.attach_after_an_update
+
+    def setUp(self):
+        super().setUp()
+        self.one_task()
+
+    def first_worker_of_a_plain_start(self):
+        """A session starts a driver again, with no attach: the label of the first worker that is due. Unless that is
+        a test launch, it is not started."""
+        labels = []
+        real = driver.Driver.launch_decision
+
+        def launch_decision(d, label):
+            labels.append(label)
+            if not labels[0].startswith("probe-"):
+                raise common.Halt("paused")
+            return real(d, label)
+
+        runbox.beat(self.run_dir)
+        with unittest.mock.patch.object(driver.Driver, "launch_decision", launch_decision):
+            self.drive()
+        self.assertTrue(labels, f"no worker was due: {self.items()}\n{self.output}")
+        return labels[0]
+
+    def assert_owed_launch_comes_first(self):
+        first = self.first_worker_of_a_plain_start()
+        self.assertTrue(first.startswith("probe-"), f"{first} was due before the test launch\n{self.output}")
+
+    def test_a_stop_for_nobody_listening_after_the_retry_leaves_it_to_the_next_start(self):
+        self.set_state(AFTER_LIMIT="continue")
+        self.paused_during_the_wait()
+        self.attach_after_an_update()
+        self.claude("commit")
+        real = driver.Driver.wait_out
+
+        def wait_out(d):
+            runbox.beat(d.run_dir, now=time.time() - 700)  # the session stopped listening during the wait
+            real(d)
+
+        with unittest.mock.patch.object(driver.Driver, "wait_out", wait_out):
+            self.drive()
+        self.assert_stopped("unattended")
+        self.assertEqual((len(self.claude_calls()), self.calls()), (2, []), self.output)  # the retry alone
+        self.assert_owed_launch_comes_first()
+
+    def test_a_driver_killed_during_the_wait_leaves_it_to_the_next_start(self):
+        self.paused_during_the_wait()
+        self.attach_after_an_update()
+        proc = self.drive_process()
+        attach = self.inbox()[-1]["n"]
+        self.wait_until(lambda: self.st("INBOX_POS") == str(attach), "the attach to be read")
+        proc.kill()
+        proc.wait(timeout=20)
+        self.claude("commit")
+        runbox.beat(self.run_dir)
+        self.drive()  # a plain start: the wait is finished and the round retried first
+        self.assert_stopped("limit")
+        self.assertEqual((len(self.claude_calls()), self.calls()), (2, []), self.output)
+        self.assert_owed_launch_comes_first()
+
+    def test_it_is_owed_until_it_has_passed_and_no_longer(self):
+        self.set_state(STEP="done", PHASE="done")
+        done = {"done": lambda d: (_ for _ in ()).throw(driver.Stop("done"))}
+        with unittest.mock.patch.dict(driver.STATIONS, done):
+            self.attach_after_an_update()
+            self.claude("fail", "fail")
+            self.behave("fail", "fail")
+            self.drive()
+            self.assert_stopped("fatal")
+            self.assertEqual(self.st("RESUME_PROBE_OWED"), "yes")
+            for world in (self.world, self.claude_world):  # no failure is left for the next launches
+                scripted = json.loads(world.read_text(encoding="utf-8"))
+                world.write_text(json.dumps({**scripted, "behaviors": []}), encoding="utf-8")
+            before = len(self.calls()) + len(self.claude_calls())
+            self.drive()  # a plain start makes it again, and it passes
+            self.assertGreater(len(self.calls()) + len(self.claude_calls()), before, self.output)
+            self.assert_stopped("done")
+            self.assertIsNone(self.st("RESUME_PROBE_OWED"))
+            after = len(self.calls()) + len(self.claude_calls())
+            self.set_state(PROBE_HARNESS_VERSIONS="older")
+            self.drive()
+            self.assertEqual(len(self.calls()) + len(self.claude_calls()), after, self.output)
+
+    def test_it_is_recorded_with_the_request_that_owes_it(self):
+        # In one write: a driver killed at any moment after it read the attach still leaves the launch owed.
+        class Killed(BaseException):
+            pass
+
+        self.attach_after_an_update()
+        real = common.Run.set
+
+        def set_(run, **kv):
+            real(run, **kv)
+            if "INBOX_POS" in kv:
+                raise Killed
+
+        d = driver.Driver(self.state)
+        with unittest.mock.patch.object(common.Run, "set", set_), self.assertRaises(Killed):
+            d._start({"pid": os.getpid(), "plugin": "x", "skill_dir": "x", "started": "x"})
+        self.assertEqual(self.st("RESUME_PROBE_OWED"), "yes")
+
+
 if __name__ == "__main__":
     unittest.main()
