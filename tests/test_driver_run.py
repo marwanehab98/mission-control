@@ -1298,6 +1298,39 @@ class Adopted(RunBase):
                                                     "01 stage2 reviewer dispatched", f"01 merged {head}")]
         self.assertEqual(steps, sorted(steps), progress)
 
+    def test_a_consult_answer_reaches_a_worker_whose_pair_had_no_recorded_launch_style(self):
+        # A 1.6.0 run stopped while its Flight Director answered a Crew's question, the Crew on a pair 1.6.0 borrowed a
+        # launch style for. The loop uses the answer before it comes to the launch, so a test launch made only then
+        # would send a fresh Crew without it.
+        meta = self.docs / "tasks" / "01.meta"
+        text = meta.read_text(encoding="utf-8")
+        meta.write_text(text.replace("CREW=antigravity:g@high", "CREW=antigravity:g@medium"), encoding="utf-8")
+        self.set_state(LAUNCH_STYLE_antigravity_g_medium="slug")
+        (self.run_dir / "queue.txt").write_text("01\n", encoding="utf-8")
+        asked = []
+
+        def clock():
+            asked.append(1)  # nobody listens when the Flight Director is due to answer
+            return time.time() + (10 ** 6 if len(asked) > 1 else 0)
+
+        self.behave("ask")
+        self.drive(clock=clock)
+        self.assert_stopped("unattended")
+        self.assertEqual(self.st("TASK_ASK_CONV_01"), "conv_1", self.output)
+        self.set_state(STATE_VERSION=None, LAUNCH_STYLE_antigravity_g_medium=None)
+        answer = self.tmp / "answer.md"
+        answer.write_text("Use the strict reading.\n", encoding="utf-8")
+        self.stop_at("finish_advance")
+        self.behave(self.fd(f"RESULT: ANSWER {answer}"), "ok", "commit", "pass", "pass")
+        self.drive()
+        self.assert_stopped("done")
+        launch, resumed = self.calls()[2:4]
+        self.assertTrue(launch["prompt"].startswith("This is a launch test."), self.output)
+        self.assertEqual(launch["model"], "g-medium")
+        self.assertEqual(resumed["conversation"], "conv_1", self.output)
+        self.assertIn("Use the strict reading.", resumed["prompt"])
+        self.assertEqual(self.merged(), ["01"])
+
     def usage_prompt_asked(self):
         self.assert_stopped("needs-user")
         kind, (path, *words) = self.items()[-1]

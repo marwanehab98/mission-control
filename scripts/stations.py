@@ -35,6 +35,7 @@ import run_director  # noqa: E402
 import run_finish  # noqa: E402
 import run_task  # noqa: E402
 from common import result_words, rest_path  # noqa: E402
+from pairs import pair_key, parse_pair  # noqa: E402
 from run_director import quote_path  # noqa: E402
 
 # (source, first word of a status line) -> handler(driver, line). Sources: director, probe, design, task, finish.
@@ -624,8 +625,24 @@ def _say_merged(driver_, events):
             driver_.state().log(text)
 
 
+def _probe_asker(driver_):
+    """Before a consult's answer goes back to the worker that asked, test-launch its pair when no launch style was
+    recorded for it: a run adopted from 1.6.0 could borrow one. The loop takes the answer before it launches, so the
+    call made again after ERROR NOT_PROBED would start a fresh worker without it. (With a switch of picks pending, the
+    loop moves the question to another pair itself.)"""
+    r = driver_.state()
+    t = r.get("CURRENT_TASK")
+    pair = r.get(f"TASK_ASK_PAIR_{t}")
+    if r.get(f"TASK_ASK_CONV_{t}") and pair and not r.get("SWITCH_TASKS") \
+            and not r.get(f"LAUNCH_STYLE_{pair_key(parse_pair(pair))}"):
+        probe(driver_, "pair", pair)
+
+
 def task_advance(driver_, director_result=None, reply_word=None, answer_path=None):
     """One run_task.py call (Loop.advance) and the routing of its status."""
+    if answer_path is not None:
+        _probe_asker(driver_)
+
     def advance(events, moved):
         loop = run_task.Loop(driver_.state_path)
         loop.events = events
