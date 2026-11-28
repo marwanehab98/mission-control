@@ -684,5 +684,23 @@ class SwitchAndAttach(DesignBase):
         self.assertIn("fallback", self.progress())
 
 
+
+class RouteCompleteness(unittest.TestCase):
+    # The word after the exit code on a status line of a script's docstring. It leaves out "Exit 64  bad usage",
+    # which route handles before the table.
+    STATUS = re.compile(r"^\s*Exit\s+\d+\s+([A-Z][A-Z_]+)\b", re.MULTILINE)
+
+    def test_every_design_phase_status_has_a_route(self):
+        import probe
+        import run_design
+        import run_director
+
+        for source, module in (("director", run_director), ("design", run_design), ("probe", probe)):
+            words = self.STATUS.findall(module.__doc__)
+            with self.subTest(source=source):
+                self.assertTrue(words, "no status lines found in the docstring")
+                self.assertEqual([w for w in words if (source, w) not in stations.ROUTES], [])
+
+
 if __name__ == "__main__":
     unittest.main()
