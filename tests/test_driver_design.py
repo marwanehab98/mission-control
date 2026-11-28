@@ -711,6 +711,114 @@ class SwitchAndAttach(DesignBase):
 
 
 
+class UsageLimits(DesignBase):
+    REPLIES = ["retry", "switch", "pause", "stop"]
+
+    def setUp(self):
+        super().setUp()
+        self.catch_results()
+        (self.docs_wt / "design.md").write_text("design\n", encoding="utf-8")
+        sh("git", "-C", str(self.docs_wt), "add", "design.md")
+        sh("git", "-C", str(self.docs_wt), "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "design")
+
+    def limited(self, call):
+        """call(driver) hits a usage limit: the call the fake got, and the prompt's first line."""
+        n = len(self.calls())
+        self.behave("usage")
+        with self.assertRaises(driver.Stop) as stop:
+            call(self.driver())
+        self.assertEqual(stop.exception.reason, "needs-user")
+        kind, (path, *words) = self.items()[-1]
+        self.assertEqual((kind, words, self.st("DRIVER_PROMPT")), ("PROMPT", self.REPLIES, "usage"))
+        made, = self.calls()[n:]
+        return made, Path(path).read_text(encoding="utf-8").splitlines()[0]
+
+    def retried(self, *behaviors):
+        """repeat_call with the recorded USAGE_RETRY_CALL: the calls the fake got."""
+        n = len(self.calls())
+        self.behave(*behaviors)
+        try:
+            stations.repeat_call(self.driver(), self.st("USAGE_RETRY_CALL"))
+        except driver.Stop as stop:
+            self.assertEqual(stop.reason, "done", self.items()[-1])  # a Flight Director result reached its route
+        return self.calls()[n:]
+
+    def test_every_usage_limit_asks_and_its_retry_makes_the_same_call(self):
+        reply = self.relay_file("001-from-user.md", "Approach A\n")
+        need = self.result_file("RESULT: NEED preflight-check design.md antigravity:small@medium")
+        result = {"do": "response", "text": "RESULT: COMMITTED\n", "conv_id": "dir_1"}
+        conversation = {"DIRECTOR_CONVERSATION_ID": "dir_1", "DIRECTOR_KEEP_OPEN": "yes"}
+        fd = "The Flight Director"
+        rows = (  # name, state, call, retry string, who, what the retry is answered with, state after the retry
+            ("director start", {"DIRECTOR_CONVERSATION_ID": None}, lambda d: stations.send_job(d, "start", "none"),
+             "director", fd, [result], {"DIRECTOR_KEEP_OPEN": "yes", "DIRECTOR_CONVERSATION_ID": "dir_1"}),
+            ("director send", conversation, lambda d: stations.send_job(d, "lens-done", "/r/lens-1.md"),
+             "director", fd, [result], {"LAST_JOB": "lens-done"}),
+            ("director reply", conversation, lambda d: stations.director(d, "reply", file=str(reply)),
+             "director", fd, [result], {}),
+            ("director notify-ack", conversation, lambda d: stations.director(d, "notify-ack"),
+             "director", fd, [result], {}),
+            ("probe step1", {"LAUNCH_STYLE_antigravity_big_high": None}, lambda d: stations.probe(d, "step1"),
+             "probe step1", f"The test launch of {DIRECTOR}", ["ok"], {"LAUNCH_STYLE_antigravity_big_high": "slug"}),
+            ("probe step3", {"LAUNCH_STYLE_antigravity_small_high": None}, lambda d: stations.probe(d, "step3"),
+             "probe step3", f"The test launch of {GROUND}", ["ok"], {"LAUNCH_STYLE_antigravity_small_high": "slug"}),
+            ("probe pair", {}, lambda d: stations.probe(d, "pair", "antigravity:small@max"),
+             "probe pair antigravity:small@max", "The test launch of antigravity:small@max", ["ok"],
+             {"LAUNCH_STYLE_antigravity_small_max": "slug", "PROBE_PAIR": "antigravity:small@max"}),
+            ("design", conversation, lambda d: stations.design_advance(d, result_path=need),
+             "design", "The test launch of antigravity:small@medium", ["ok", "write-output", result],
+             {"LAUNCH_STYLE_antigravity_small_medium": "slug", "LAST_JOB": "preflight-check-done"}),
+        )
+        for name, before, call, retry, who, answers, after in rows:
+            with self.subTest(name):
+                self.set_state(**before)
+                made, first = self.limited(call)
+                self.assertEqual(self.st("USAGE_RETRY_CALL"), retry)
+                head = f"{who} hit its model's usage limit: "
+                self.assertTrue(first.startswith(head), first)
+                detail = first[len(head):]
+                self.assertIn("5-hour limit", detail)
+                self.assertFalse(detail.startswith("antigravity:"), detail)  # the pair is not part of the detail
+                again = self.retried(*answers)
+                self.assertTrue(again, "nothing was called again")
+                self.assertEqual({k: again[0][k] for k in ("prompt", "model", "conversation", "cwd")},
+                                 {k: made[k] for k in ("prompt", "model", "conversation", "cwd")})
+                for key, value in after.items():
+                    self.assertEqual(self.st(key), value, key)
+
+    def test_the_flight_director_call_a_retry_repeats_is_recorded(self):
+        reply = self.relay_file("001-from-user.md", "Approach A\n")
+        self.set_state(DIRECTOR_CONVERSATION_ID="dir_1", DIRECTOR_KEEP_OPEN="yes")
+        for call, op, arg in ((lambda d: stations.send_job(d, "lens-done", "x"), "send", None),
+                              (lambda d: stations.director(d, "reply", file=str(reply)), "reply", str(reply)),
+                              (lambda d: stations.director(d, "notify-ack"), "notify-ack", "")):
+            with self.subTest(op):
+                self.limited(call)
+                self.assertEqual(self.st("LAST_DIRECTOR_OP"), op)
+                self.assertEqual(self.st("LAST_DIRECTOR_ARG"), self.st("LAST_DIRECTOR_SPEC") if arg is None else arg)
+
+    def test_a_retried_test_launch_after_a_switch_keeps_the_switch_text(self):
+        self.set_state(SWITCH_PROBE="yes")
+        self.clear_styles(DIRECTOR)
+        self.behave("fail", "fail")
+        with self.assertRaises(driver.Stop) as stop:
+            stations.repeat_call(self.driver(), "probe step1")
+        self.assertEqual(stop.exception.reason, "fatal")
+        text = Path(self.items()[-1][1][0]).read_text(encoding="utf-8")
+        self.assertTrue(text.rstrip().endswith(
+            f'The test launch of {DIRECTOR} failed. Say "capcom: switch" to pick again, or "capcom: stop" to end '
+            'the run.'), text)
+
+    def test_a_retry_of_an_unknown_call_is_unrouted(self):
+        for retry, state, emitted in (("director", {"LAST_DIRECTOR_OP": "bogus"}, "UNROUTED retry director bogus"),
+                                      ("nothing here", {}, "UNROUTED retry nothing here")):
+            with self.subTest(retry):
+                self.set_state(**state)
+                with self.assertRaises(driver.Stop) as stop:
+                    stations.repeat_call(self.driver(), retry)
+                self.assertEqual((stop.exception.reason, self.items()[-1]), ("error", ("ERROR", [emitted])))
+
+
 class RouteCompleteness(unittest.TestCase):
     # The word after the exit code on a status line of a script's docstring. It leaves out "Exit 64  bad usage",
     # which route handles before the table.
