@@ -23,9 +23,13 @@ Stop reasons (runbox.STOP_REASONS), recorded in driver.json:
 Before any worker starts, Driver.launch_decision (common.launch_hook) reads the inbox and then, in this order: a stop
 was asked for, so the report station is next; LIMIT_RETRY is "launch", so the worker, the retry of the step a usage
 limit interrupted, starts whether or not anyone listens; LIMIT_RETRY is "stop", so it stops as limit; no session has
-listened for LISTEN_GRACE seconds, so it stops as unattended; otherwise the worker starts. While the report is written
-for a stop, the first row and the limit's stop do not hold its workers back. A worker already running is never stopped
-by this. A driver also launches only pairs with a recorded launch style (common.strict_launch).
+listened for LISTEN_GRACE seconds, so it stops as unattended; the test launch the run owes (RESUME_PROBE_OWED) is due,
+so the worker is held back (a Halt, PROBE_OWED, that ends no driver) and the loop call ends there, for rule 2 to make
+the launch before the loop runs again from where it stopped; otherwise the worker starts. While the report is written
+for a stop, the first row, the limit's stop and the owed launch do not hold its workers back. The owed launch also never
+holds back a test launch of the driver's own, nor the retry the user asks for at a usage prompt. A worker already
+running is never stopped by this. A driver also launches only pairs with a recorded launch style
+(common.strict_launch).
 
 A usage wait (Driver.wait_out) lasts until USAGE_WAIT_UNTIL, reading the inbox each second, and then retries the call
 the limit interrupted (stations.usage decides whether the run waits or asks). A stop request ends it; a signal ends
@@ -51,7 +55,7 @@ retries after a usage limit that the driver made by itself) and LIMIT_RETRY ("la
 the retry; "stop": stop before the one after it); and, for its own bookkeeping, LISTENER_LABEL (the label of the
 session that last attached), DRIVER_PROMPT (the name of a prompt it asked itself), DELIVERED_ANSWER (the number of the
 last question whose answer it handed on), RESUME_PROBE_OWED ("yes" from a start that read an attach or adopted the run
-until stations.rule_test_launch has made the test launch that owes), and STOP_REQUESTED and FALLBACK_REQUESTED (a
+until the test launch that owes has passed, stations.rule_test_launch), and STOP_REQUESTED and FALLBACK_REQUESTED (a
 request read from the inbox that a driver killed before it acted on it must leave to the next one).
 
 For tests only: when MISSION_CONTROL_TEST_STATIONS names a Python file, Driver.run runs it with runpy.run_path before
@@ -76,6 +80,7 @@ import runbox  # noqa: E402
 from run_director import quote_path  # noqa: E402
 
 STATE_VERSION = 2  # the state of a run a driver has started; a state without it is a 1.6.0 run
+PROBE_OWED = "probe-owed"  # the reason of the Halt that holds a worker back for the owed test launch; no driver ends so
 TEST_STATIONS = "MISSION_CONTROL_TEST_STATIONS"
 BUSY_RETRY = 0.5  # seconds the run may look held before a driver gives up (runbox.driver_pid takes the lock briefly)
 CRASH_LIMIT = 2  # crashes in a row, with no settled step between them, at which the user is asked before running on
@@ -91,7 +96,9 @@ PROMPTS = {}
 # to what the Flight Director or a loop asked goes (stations.py fills it).
 DELIVERIES = {}
 # A rule of "where the run is" whose work is a station's (stations.py fills it): name -> rule(driver), which returns
-# true when it applied and did its work. Without one, the rule does not apply.
+# true when it applied and did its work. Without one, the rule does not apply. Two more are station's work asked for
+# elsewhere: "limit-retry", with which wait_out ends, and "probe-due" (launch_decision), which only says whether the
+# rule "test-launch" would make the test launch a run owes the next time it is tried.
 RULES = {}
 
 
@@ -190,6 +197,8 @@ class Driver:
         self.clock = clock
         self.starting = False  # the driver is starting up: an attach read now owes the run a test launch
         self.reporting = False  # the report station is running because a stop was asked for
+        self.probing = False  # a test launch of the driver's own is under way (stations.probe)
+        self.retry_asked = False  # the user replied "retry" at the usage prompt, and that retry's worker is still due
         self.answers = {}  # an outbox number -> the inbox item that answers it, as read_inbox met them
         self.next_call = None  # (call, its keyword arguments), left to be made once the calls under way return (then)
 
@@ -235,9 +244,10 @@ class Driver:
                         (call, kwargs), self.next_call = self.next_call, None
                         call(self, **kwargs)
                 except common.Halt as halt:
-                    if halt.reason != "stop":
+                    if halt.reason not in ("stop", PROBE_OWED):
                         raise
-                    # A stop was read as a worker was about to start: the next step is the report.
+                    # A worker was held back as it was about to start. After a stop was read, the report is next. Else
+                    # the test launch the run owes is, which rule 2 makes before the loop runs again.
                 self.read_inbox()  # a station has returned to the driver
         except common.Interrupted:
             raise
@@ -389,7 +399,13 @@ class Driver:
 
     def launch_decision(self, label):
         """common.launch_hook: whether the worker a loop is about to start may start. It raises Halt, never Stop,
-        because it runs inside a loop, where a Stop would be taken for a failed worker."""
+        because it runs inside a loop, where a Stop would be taken for a failed worker. The first of these that holds
+        decides: a stop was asked for (the report is next); LIMIT_RETRY is "launch" (the retry of the step a usage
+        limit interrupted starts, listener or not); LIMIT_RETRY is "stop" (it stops as limit); no session has listened
+        for LISTEN_GRACE seconds (it stops as unattended); the test launch the run owes is due and this is no retry the
+        user asked for (it is held back with PROBE_OWED, so that the launch comes before it, the next worker after the
+        retry the launch was put off for); otherwise it starts."""
+        retrying, self.retry_asked = self.retry_asked, False  # the user's retry is this worker, whatever is decided
         try:
             self.read_inbox()
         except Stop as stop:
@@ -416,6 +432,12 @@ class Driver:
             minutes = int((silent if beat > 0 else grace) // 60)  # no beat at all says nothing about how long
             self.state().log(f"driver stopped: no session has listened for {max(1, minutes)} minutes")
             raise common.Halt("unattended")
+        if not (retrying or self.reporting or self.probing) and self._rule("probe-due"):
+            # The loop call ends here (_drive), rule 2 makes the launch, and the loop then runs again from where it
+            # stopped, as after a crash there. Neither the report's workers nor the launch's own are held back: rule 1
+            # comes before rule 2, and rule 2 is what starts the launch, so either would be held back for ever. Nor is
+            # the user's retry, which comes first as the driver's own does (row 2 lets that one through).
+            raise common.Halt(PROBE_OWED)
 
     def message_waits(self):
         """common.yield_hook: whether the task loop is to yield before it starts a task, because a message waits for

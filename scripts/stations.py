@@ -355,8 +355,12 @@ def probe(driver_, set_name, one=None, if_changed=False, failed=INTAKE_FAILED, s
     every pair of the set is probed, FIX_META when the set-up went back to the Flight Director. A failed launch is
     FATAL with the line failed (its {pair} filled in)."""
     driver_.probe_call = {"set": set_name, "one": one, "failed": failed}
-    code, line, _ = common.call(
-        lambda events: probe_loop.run_advance(common.Run(driver_.state_path), set_name, one, False, if_changed))
+    driver_.probing = True  # its workers are the test launch itself, which the owed one never comes before
+    try:
+        code, line, _ = common.call(
+            lambda events: probe_loop.run_advance(common.Run(driver_.state_path), set_name, one, False, if_changed))
+    finally:
+        driver_.probing = False
     route(driver_, "probe", code, line, settle=settle)
     return _first_word(line)
 
@@ -416,20 +420,27 @@ def _limit_pending(r):
         or r.get("OPEN_USAGE_PROMPT") == "yes"
 
 
+def _resume_probe_due(r):
+    """Whether rule 2 makes the resume set's test launch when it is next tried: the run owes it, and no limited call is
+    still to be made."""
+    return r.get("RESUME_PROBE_OWED") == "yes" and not _limit_pending(r)
+
+
 def rule_test_launch(driver_):
     """Rule 2: after switch.py apply (SWITCH_PROBE), test-launch the new picks before any other worker; and after a
     start that read an attach item or adopted a 1.6.0 run (RESUME_PROBE_OWED, which stays until this launch has
     passed, whichever driver makes it), test-launch the resume set when the harness versions changed. An attach read
     while the driver runs owes none: its pairs launch under the versions it started with. The resume set waits while a
     limited call is still to be made: it would start before the retry of that call, and a limit it met would take that
-    call's place as the one to retry."""
+    call's place as the one to retry. After that retry it comes before the next worker: launch_decision holds the
+    worker back (PROBE_OWED), the loop call ends there, this rule makes the launch, and the loop runs again from where
+    it stopped."""
     if driver_.state().get("SWITCH_PROBE") == "yes":
         # A failed launch leaves the key set, and so does a usage limit that was waited out: the rule applies again.
         if probe(driver_, "step1", failed=SWITCH_FAILED) == "PROBED":
             driver_.state().set(SWITCH_PROBE=None)
         return True
-    r = driver_.state()
-    if r.get("RESUME_PROBE_OWED") != "yes" or _limit_pending(r):
+    if not _resume_probe_due(driver_.state()):
         return False
     # Passed, the run carries on from where it is. Any other return is from a usage limit that was waited out (whose
     # retry pays the debt when it passes): the rules are tried again, since a stop may have ended that wait.
@@ -1105,6 +1116,7 @@ def _usage_answered(driver_, word):
     retry = str(r.get("USAGE_RETRY_CALL") or "")
     if word == "retry":
         r.set(USAGE_AUTO_RETRIES=0)
+        driver_.retry_asked = True  # the retry's worker comes first: no owed test launch before it (launch_decision)
         repeat_call(driver_, retry)
     elif word == "wait":
         reset = _usage_reset(r)
@@ -1200,6 +1212,7 @@ driver.STATIONS.update({"1": station_intake, "2": station_design, "run_design": 
 driver.PROMPTS.update({"director-failed": _failed_twice_answered, "usage": _usage_answered,
                        "base-drift": _base_moved_answered})
 driver.RULES.update({"limit-retry": lambda driver_: repeat_call(driver_, driver_.state().get("USAGE_RETRY_CALL")),
+                     "probe-due": lambda driver_: _resume_probe_due(driver_.state()),
                      "test-launch": rule_test_launch, "old-usage-prompt": rule_old_usage_prompt,
                      "saved-result": rule_saved_result, "fallback": rule_fallback, "message": rule_message})
 

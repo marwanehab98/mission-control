@@ -57,6 +57,9 @@ class UsageBase(test_driver_run.RunBase):
                        LAUNCH_STYLE_claude_opus_high="flag", LAUNCH_STYLE_claude_opus_max="flag",
                        PROBE_HARNESS_VERSIONS=probe.harness_versions(catalog), USAGE_RESET_MARGIN=0)
         self.final = []
+        self.stand_in_for_the_final_checks()
+
+    def stand_in_for_the_final_checks(self):
         patcher = unittest.mock.patch.object(stations, "finish_advance", self.final_checks)
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -361,7 +364,8 @@ class Asking(UsageBase):
         self.assertLess(time.monotonic() - began, 30)
         self.assertEqual(self.merged(), ["01"], self.output)
         # Nothing waits, so nothing says it does: only the retry is logged.
-        self.assertEqual((self.waits(), self.progress().count("waiting until"), self.retries()), ([], 0, 1), self.output)
+        self.assertEqual((self.waits(), self.progress().count("waiting until"), self.retries()), ([], 0, 1),
+                         self.output)
 
     def test_a_wait_is_said_only_while_there_is_time_left_of_it(self):
         now = int(time.time())
@@ -617,42 +621,64 @@ class StoppedWaits(UsageBase):
 
 class BeforeAWorker(UsageBase):
     """Driver.launch_decision, row by row and in its order: a stop, the retry after a limit (LIMIT_RETRY "launch"),
-    the stop that follows it ("stop"), nobody listening, else the worker starts. While the report is written for a
-    stop, neither the stop row nor the limit's stop holds it back."""
+    the stop that follows it ("stop"), nobody listening, the test launch the run owes, else the worker starts. While
+    the report is written for a stop, the stop row, the limit's stop and the owed launch do not hold it back."""
 
-    # (name, what is asked: None, "stop" or "reporting", LIMIT_RETRY, AFTER_LIMIT, a session listens,
-    #  why the worker does not start (None: it starts), LIMIT_RETRY afterwards)
+    OWED = {"RESUME_PROBE_OWED": "yes"}  # the run owes a test launch, which row 5 holds a worker back for
+    # (name, what is going on: None, "stop" (asked for), "reporting" (a stop's report is written), "probing" (a test
+    #  launch of the driver's own) or "retrying" (the user replied "retry" at the usage question), LIMIT_RETRY,
+    #  AFTER_LIMIT, a session listens, more state, why the worker does not start (None: it starts), LIMIT_RETRY
+    #  afterwards)
     ROWS = [
-        ("1 before 3", "stop", "stop", None, True, "stop", "stop"),
-        ("1 before 4", "stop", None, None, False, "stop", None),
-        ("2, switch unset, nobody listens", None, "launch", None, False, None, "stop"),
-        ("2, switch off", None, "launch", "stop", True, None, "stop"),
-        ("2, switch on, nobody listens", None, "launch", "continue", False, None, None),
-        ("3, with a listener", None, "stop", "continue", True, "limit", None),
-        ("3 before 4", None, "stop", None, False, "limit", None),
-        ("4", None, None, "continue", False, "unattended", None),
-        ("5", None, None, None, True, None, None),
-        ("report: its own worker", "reporting", None, None, True, None, None),
-        ("report: 4 holds", "reporting", None, None, False, "unattended", None),
-        ("report: the retry of its limit", "reporting", "launch", None, False, None, None),
-        ("report: no limit stop after a retry", "reporting", "launch", "stop", True, None, None),
-        ("report: a limit stop left over", "reporting", "stop", None, True, None, None),
-        ("report: left over, nobody listens", "reporting", "stop", None, False, "unattended", None),
+        ("1 before 3", "stop", "stop", None, True, {}, "stop", "stop"),
+        ("1 before 4", "stop", None, None, False, {}, "stop", None),
+        ("1 before 5", "stop", None, None, True, OWED, "stop", None),
+        ("2, switch unset, nobody listens", None, "launch", None, False, {}, None, "stop"),
+        ("2, switch off", None, "launch", "stop", True, {}, None, "stop"),
+        ("2, switch on, nobody listens", None, "launch", "continue", False, {}, None, None),
+        ("3, with a listener", None, "stop", "continue", True, {}, "limit", None),
+        ("3 before 4", None, "stop", None, False, {}, "limit", None),
+        ("3 before 5", None, "stop", None, True, OWED, "limit", None),
+        ("4", None, None, "continue", False, {}, "unattended", None),
+        ("4 before 5", None, None, "continue", False, OWED, "unattended", None),
+        ("5", None, None, None, True, OWED, "probe-owed", None),
+        ("5 skipped while LIMIT_RETRY=launch", None, "launch", "continue", True, OWED, None, None),
+        ("5 skipped while a limit's wait is on", None, None, None, True, {**OWED, "USAGE_WAIT_UNTIL": "1"}, None, None),
+        ("5 skipped while the usage question is open", None, None, None, True, {**OWED, "DRIVER_PROMPT": "usage"},
+         None, None),
+        ("5 skipped while a Flight Director call is to be asked about again", None, None, None, True,
+         {**OWED, "OPEN_USAGE_PROMPT": "yes"}, None, None),
+        ("5 skipped for the retry the user asked for", "retrying", None, None, True, OWED, None, None),
+        ("5 skipped for the driver's own test launch", "probing", None, None, True, OWED, None, None),
+        ("5 skipped while reporting", "reporting", None, None, True, OWED, None, None),
+        ("6", None, None, None, True, {}, None, None),
+        ("report: its own worker", "reporting", None, None, True, {}, None, None),
+        ("report: 4 holds", "reporting", None, None, False, {}, "unattended", None),
+        ("report: the retry of its limit", "reporting", "launch", None, False, {}, None, None),
+        ("report: no limit stop after a retry", "reporting", "launch", "stop", True, {}, None, None),
+        ("report: a limit stop left over", "reporting", "stop", None, True, {}, None, None),
+        ("report: left over, nobody listens", "reporting", "stop", None, False, {}, "unattended", None),
     ]
 
     def test_the_decision_table(self):
-        for name, asked, retry, after, listens, why, left in self.ROWS:
+        for name, going_on, retry, after, listens, more, why, left in self.ROWS:
             with self.subTest(name):
-                self.set_state(STOP_REQUESTED="yes" if asked else None, LIMIT_RETRY=retry, AFTER_LIMIT=after)
+                self.set_state(**dict.fromkeys(("RESUME_PROBE_OWED", "USAGE_WAIT_UNTIL", "DRIVER_PROMPT",
+                                                "OPEN_USAGE_PROMPT")))
+                self.set_state(STOP_REQUESTED="yes" if going_on in ("stop", "reporting") else None, LIMIT_RETRY=retry,
+                               AFTER_LIMIT=after, **more)
                 runbox.beat(self.run_dir, now=time.time() - (0 if listens else 700))
                 d = driver.Driver(self.state)
-                d.reporting = asked == "reporting"
+                d.reporting, d.probing = going_on == "reporting", going_on == "probing"
+                d.retry_asked = going_on == "retrying"
                 try:
                     d.launch_decision("w")
                     got = None
                 except common.Halt as halt:
                     got = halt.reason
                 self.assertEqual((got, self.st("LIMIT_RETRY")), (why, left))
+                # Only the launch itself, once it passes, pays what is owed.
+                self.assertEqual(self.st("RESUME_PROBE_OWED"), more.get("RESUME_PROBE_OWED"))
 
 
 class AStopTheRunAsksFor(UsageBase):
@@ -793,6 +819,143 @@ class AttachedDuringALimit(UsageBase):
         self.drive()
         self.assertEqual((report, self.st("USAGE_RETRY_CALL")), ([], "probe resume"), self.output)
         self.assertIn("This is a launch test.", (self.claude_calls() or self.calls())[0]["prompt"])
+
+
+class AfterTheRetry(UsageBase):
+    """A session continued the run while a limit's wait was on, after the harnesses changed, and the run carries on
+    with someone listening: the test launch it owes, put off behind the retry, comes before the next worker after the
+    retry, not once the whole loop call has returned."""
+
+    paused_during_the_wait = AttachedDuringALimit.paused_during_the_wait
+    attach_after_an_update = AttachedDuringALimit.attach_after_an_update
+    request_during_the_wait = StoppedWaits.request_during_the_wait
+    after_the_worker = test_driver_run.Messages.after_the_worker
+    drive_bounded = test_driver_run.Messages.drive_bounded
+
+    def setUp(self):
+        super().setUp()
+        self.one_pair()
+        self.set_state(AFTER_LIMIT="continue")
+
+    def started(self):
+        """The label of each worker that was let start, in order."""
+        labels, real = [], driver.Driver.launch_decision
+
+        def launch_decision(d, label):
+            real(d, label)
+            labels.append(label)
+
+        patcher = unittest.mock.patch.object(driver.Driver, "launch_decision", launch_decision)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return labels
+
+    def assert_the_launch_comes_next(self, started, retry, following):
+        """The retry, then the one test launch the run owed, then the next worker."""
+        probe_label = "probe-claude_opus_high-0"
+        self.assertEqual(started[:3], [retry, probe_label, following], f"{started}\n{self.output}")
+        self.assertEqual([label for label in started if label.startswith("probe-")], [probe_label], started)
+        self.assertIsNone(self.st("RESUME_PROBE_OWED"), self.output)
+
+    def test_it_comes_before_the_next_worker_after_the_retried_round(self):
+        self.paused_during_the_wait()
+        self.attach_after_an_update()
+        self.claude("commit", "ok", "pass", "pass", "commit", "pass", "pass")
+        started = self.started()
+        self.drive_bounded()  # the driver that reads the attach waits out the rest, retries and makes the launch itself
+        self.assert_stopped("done")
+        self.assert_the_launch_comes_next(started, "01-implement", "01-s1-2")  # 01-s1-1 was held back
+        self.assertEqual((self.merged(), len(self.final)), (["01", "02"], 1), self.output)
+
+    def asked_at_a_limit_then_continued(self):
+        """The driver asks at a limit with no reset time, which holds the owed launch back too; then another session
+        continues the run after the harnesses changed and replies "retry"."""
+        self.claude(UNKNOWN_RESET)
+        self.drive()
+        self.assert_stopped("needs-user")
+        self.attach_after_an_update()
+        self.answer("reply-word", "retry")
+
+    def test_a_retry_the_user_asks_for_comes_before_it(self):
+        self.one_task()
+        self.asked_at_a_limit_then_continued()
+        self.claude("commit", "ok", "pass", "pass")
+        started = self.started()
+        self.drive_bounded()
+        self.assert_stopped("done")
+        self.assert_the_launch_comes_next(started, "01-implement", "01-s1-2")
+        self.assertEqual(self.merged(), ["01"], self.output)
+
+    def test_a_reply_to_the_flight_director_the_user_retries_is_sent_before_it(self):
+        # Held back, the user's answer would be lost: nothing sends it again.
+        self.set_state(PHASE="design", STEP="2 design", DIRECTOR_CONVERSATION_ID="dir_1", DIRECTOR_KEEP_OPEN="yes",
+                       LAST_JOB="start")
+        reply, following = self.relay / "001-from-user.md", self.relay / "002-to-user.md"
+        reply.write_text("Approach A\n", encoding="utf-8")
+        following.write_text("The next question?\n", encoding="utf-8")
+        runbox.emit(self.run_dir, "RELAY", str(self.relay / "001-to-user.md"))
+        self.answer("reply-file", str(reply))
+        self.asked_at_a_limit_then_continued()
+        self.claude({"do": "response", "text": f"RESULT: RELAY {following}\n", "session_id": "dir_1"})
+        started = self.started()
+        self.drive_bounded()
+        self.assert_stopped("needs-user")
+        first, retried = self.claude_calls()
+        self.assertEqual((retried["prompt"], retried["resume"]), (first["prompt"], "dir_1"), self.output)
+        self.assertEqual((started, self.items()[-1], self.st("RESUME_PROBE_OWED")),
+                         (["director-reply"], ("RELAY", [str(following)]), "yes"), self.output)
+
+    def test_a_stop_while_it_is_owed_goes_to_the_report(self):
+        for when in ("during the wait", "while the retried round runs"):
+            with self.subTest(when):
+                if when != "during the wait":
+                    self.doCleanups()
+                    self.setUp()
+                self.paused_during_the_wait()
+                self.attach_after_an_update()
+                reply, report = self.report_reply()
+                if when == "during the wait":
+                    self.request_during_the_wait("stop")
+                    self.claude(reply)
+                else:
+                    self.after_the_worker("01-implement", ("stop",))
+                    self.claude("commit", reply)
+                started = self.started()
+                self.drive_bounded()  # a worker held back for ever would send the driver round and round
+                self.assert_stopped("done")
+                self.assertEqual((self.items()[-1], self.st("RESUME_PROBE_OWED")), (("DONE", [report]), "yes"),
+                                 self.output)
+                self.assertEqual([label for label in started if label.startswith("probe-")], [], started)
+
+
+class AfterTheRetryInTheFinalChecks(UsageBase):
+    """The same in the final checks, whose one call goes on from the retried final review to the drift check."""
+
+    paused_during_the_wait = AttachedDuringALimit.paused_during_the_wait
+    attach_after_an_update = AttachedDuringALimit.attach_after_an_update
+    started = AfterTheRetry.started
+    assert_the_launch_comes_next = AfterTheRetry.assert_the_launch_comes_next
+    drive_bounded = test_driver_run.Messages.drive_bounded
+
+    def stand_in_for_the_final_checks(self):
+        pass  # the real ones
+
+    def test_it_comes_before_the_final_checks_next_worker(self):
+        self.one_pair()
+        self.at_final_checks()
+        self.set_state(AFTER_LIMIT="continue", DRIFT_CHECK="yes")
+        self.paused_during_the_wait()  # the final reviewer is limited
+        self.attach_after_an_update()
+        self.claude("pass", "ok", "pass")
+        started = self.started()
+
+        def drift_done(d, line):
+            raise driver.Stop("done")
+
+        with unittest.mock.patch.dict(stations.ROUTES, {("finish", "DIRECTOR_JOB"): drift_done}):
+            self.drive_bounded()
+        self.assert_stopped("done")
+        self.assert_the_launch_comes_next(started, "final-review-2", "drift-2")  # drift-1 was held back
 
 
 class TheOwedTestLaunch(UsageBase):
