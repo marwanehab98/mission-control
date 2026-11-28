@@ -119,6 +119,20 @@ class UsageBase(test_driver_run.RunBase):
     def waits(self):
         return [s for s in self.says() if s.startswith("Usage limit on ")]
 
+    def retries(self):
+        """The retries the driver made by itself, each of which ends a wait, said or not."""
+        return self.progress().count(f"[progress] usage limit on {PAIR}: retrying\n")
+
+    def paused_as_it_waits(self):
+        """Run the driver until it begins to wait for a limit, and pause it there."""
+
+        def wait_out(d):
+            raise driver.Stop("paused")
+
+        with unittest.mock.patch.object(driver.Driver, "wait_out", wait_out):
+            self.drive()
+        self.assert_stopped("paused")
+
 
 class Waiting(UsageBase):
     def test_known_reset_waits_and_retries_the_same_step_on_the_same_pair(self):
@@ -320,7 +334,7 @@ class Asking(UsageBase):
                 self.drive()
                 kind, (_, *words) = self.items()[-1]
                 self.assertEqual((kind, words), ("PROMPT", ["retry", "wait", "switch", "pause", "stop"]), self.output)
-                self.assertEqual((len(self.waits()), len(self.claude_calls())), (3, len(before) + 4), self.output)
+                self.assertEqual((self.retries(), len(self.claude_calls())), (3, len(before) + 4), self.output)
                 self.assertEqual(self.st("USAGE_AUTO_RETRIES"), "3")
                 # retry there starts the count over: the next limit is waited out again, not asked about.
                 self.answer("reply-word", "retry")
@@ -328,7 +342,7 @@ class Asking(UsageBase):
                 self.behave(*(["pass"] if who == "a reviewer" else ["pass", "pass"]))
                 self.drive()
                 self.assert_stopped("done")
-                self.assertEqual((len(self.waits()), self.kinds().count("PROMPT"), self.merged()), (4, 1, ["01"]),
+                self.assertEqual((self.retries(), self.kinds().count("PROMPT"), self.merged()), (4, 1, ["01"]),
                                  self.output)
 
     def test_a_reset_that_has_passed_since_the_limit_is_retried_at_once(self):
@@ -346,6 +360,63 @@ class Asking(UsageBase):
         self.assert_stopped("done")
         self.assertLess(time.monotonic() - began, 30)
         self.assertEqual(self.merged(), ["01"], self.output)
+        # Nothing waits, so nothing says it does: only the retry is logged.
+        self.assertEqual((self.waits(), self.progress().count("waiting until"), self.retries()), ([], 0, 1), self.output)
+
+    def test_a_wait_is_said_only_while_there_is_time_left_of_it(self):
+        now = int(time.time())
+        for name, reset, margin, said in (("the reset is past, the margin after it is not", now - 5, 60, True),
+                                          ("the margin has passed too", now - 120, 60, False),
+                                          ("the wait ends this second", now, 0, False)):
+            with self.subTest(name):
+                self.doCleanups()
+                self.setUp()
+                self.set_state(USAGE_RESET=reset, USAGE_STEP="01-implement", USAGE_PAIR=PAIR,
+                               USAGE_RESET_MARGIN=margin)
+
+                def wait_out(d):
+                    raise driver.Stop("paused")
+
+                with unittest.mock.patch.object(driver.Driver, "wait_out", wait_out), self.assertRaises(driver.Stop):
+                    stations.usage(driver.Driver(self.state, clock=lambda: now), "A worker", "a limit", retry="task")
+                lines = [line for line in self.progress().splitlines() if "waiting until" in line]
+                self.assertEqual((self.st("USAGE_WAIT_UNTIL"), len(self.waits()), len(lines)),
+                                 (str(reset + margin), int(said), int(said)))
+
+    def test_every_message_about_a_wait_names_the_time_it_ends(self):
+        # The reset time plus USAGE_RESET_MARGIN, which here falls in the next minute.
+        resets = (int(time.time()) // 60 + 3) * 60 + 45
+        until = resets + 30
+        self.assertNotEqual(hhmm(until), hhmm(resets))
+        self.set_state(USAGE_RESET_MARGIN=30)
+        self.claude(self.limit_event(resets))
+        self.paused_as_it_waits()
+        self.assertEqual(self.st("USAGE_WAIT_UNTIL"), str(until))
+        self.assertEqual(self.waits(), [SAID.format(pair=PAIR, at=hhmm(until))], self.output)
+        self.assertIn(f"[progress] usage limit on {PAIR}: waiting until {hhmm(until)}, then retrying\n",
+                      self.progress())
+        rc, last, lines = self.autopilot("status")
+        self.assertIn(f"USAGE_WAIT_UNTIL {time.strftime('%Y-%m-%d %H:%M', time.localtime(until))}", lines)
+
+    def test_a_wait_is_recorded_before_anything_says_it(self):
+        # So that a driver killed between the two resumes the wait and does not say it a second time.
+        self.claude(OVERLOADED)
+        seen, real_say, real_log = [], driver.Driver.say, common.Run.log
+
+        def say(d, text):
+            seen.append(("said", self.st("USAGE_WAIT_UNTIL"), self.st("USAGE_RETRY_CALL")))
+            real_say(d, text)
+
+        def log(run, text):
+            if "waiting until" in text:
+                seen.append(("logged", self.st("USAGE_WAIT_UNTIL"), self.st("USAGE_RETRY_CALL")))
+            real_log(run, text)
+
+        with unittest.mock.patch.object(driver.Driver, "say", say), unittest.mock.patch.object(common.Run, "log", log):
+            self.paused_as_it_waits()
+        until = self.st("USAGE_WAIT_UNTIL")
+        self.assertTrue(until)
+        self.assertEqual(seen, [("said", until, "task"), ("logged", until, "task")], self.output)
 
     def test_another_step_resets_the_count(self):
         self.set_state(USAGE_AUTO_RETRIES=3, USAGE_LAST_STEP="02-implement", AFTER_LIMIT="continue")

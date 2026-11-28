@@ -1061,15 +1061,18 @@ def _usage_step(r):
 
 
 def _wait_until(r, reset, retry):
-    """The state of a wait for this reset time."""
-    r.set(USAGE_WAIT_UNTIL=reset + runbox.setting("USAGE_RESET_MARGIN", r.s), USAGE_RETRY_CALL=retry,
-          OPEN_USAGE_PROMPT=None)
+    """Record a wait for this reset time, which ends USAGE_RESET_MARGIN seconds after it; returns that end."""
+    until = reset + runbox.setting("USAGE_RESET_MARGIN", r.s)
+    r.set(USAGE_WAIT_UNTIL=until, USAGE_RETRY_CALL=retry, OPEN_USAGE_PROMPT=None)
+    return until
 
 
 def usage(driver_, who, detail, retry):
     """A usage limit stopped a call; retry names the call to make again. Every limit comes here. When its reset time
     is known and near enough, and the step has not been retried AUTO_RETRIES times in a row, the driver waits for it
-    and makes the call again; otherwise it asks the user.
+    and makes the call again; otherwise it asks the user. The note and the progress line about a wait name its end,
+    USAGE_WAIT_UNTIL, as wait and status do; a wait already over is neither said nor logged, and the call is made again
+    at once.
 
     It returns once the retry has been made, or when a stop was asked for during the wait. A caller must not take the
     limited call to have led anywhere after that."""
@@ -1080,10 +1083,12 @@ def usage(driver_, who, detail, retry):
         r.set(USAGE_AUTO_RETRIES=0, USAGE_LAST_STEP=step)
     if reset is not None and reset - driver_.clock() <= runbox.setting("USAGE_WAIT_MAX", r.s) \
             and driver._number(r.get("USAGE_AUTO_RETRIES")) < AUTO_RETRIES:
-        pair, at = r.get("USAGE_PAIR", ""), time.strftime("%H:%M", time.localtime(reset))
-        driver_.say(USAGE_WAITING.format(pair=pair, at=at))
-        r.log(f"usage limit on {pair}: waiting until {at}, then retrying")
-        _wait_until(r, reset, retry)
+        # Recorded before it is said: a driver killed in between resumes the wait without saying it again.
+        until = _wait_until(r, reset, retry)
+        if until > driver_.clock():
+            pair, at = r.get("USAGE_PAIR", ""), time.strftime("%H:%M", time.localtime(until))
+            driver_.say(USAGE_WAITING.format(pair=pair, at=at))
+            r.log(f"usage limit on {pair}: waiting until {at}, then retrying")
         driver_.wait_out()
         return
     r.set(USAGE_RETRY_CALL=retry)

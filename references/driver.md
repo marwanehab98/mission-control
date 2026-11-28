@@ -227,7 +227,7 @@ A limit comes from five places: a Flight Director call, a test launch, a design 
 
 ### The driver waits
 
-When the reset time is known, is at most `USAGE_WAIT_MAX` seconds away and the step has been retried fewer than 3 times in a row, the driver does not ask. It says "Usage limit on <pair>. The run waits until <HH:MM> and then finishes the interrupted step. Say "capcom: switch" to change the picks instead.", logs `usage limit on <pair>: waiting until <HH:MM>, then retrying`, and sets `USAGE_WAIT_UNTIL` to the reset time plus `USAGE_RESET_MARGIN` seconds. It sleeps in ticks of at most 1 second and reads the inbox on each:
+When the reset time is known, is at most `USAGE_WAIT_MAX` seconds away and the step has been retried fewer than 3 times in a row, the driver does not ask. It sets `USAGE_WAIT_UNTIL` to the reset time plus `USAGE_RESET_MARGIN` seconds, and only then says "Usage limit on <pair>. The run waits until <HH:MM> and then finishes the interrupted step. Say "capcom: switch" to change the picks instead." and logs `usage limit on <pair>: waiting until <HH:MM>, then retrying`, so a driver killed in between resumes the wait and does not say it again. Every `<HH:MM>` about a wait, `wait`'s note and `status` included, is `USAGE_WAIT_UNTIL` in local time. When that time has already passed, nothing is said or logged about a wait: the driver retries at once. It sleeps in ticks of at most 1 second and reads the inbox on each:
 
 - `pause` (a signal) ends the driver and leaves `USAGE_WAIT_UNTIL`; the next driver waits out the rest (rule 7), or retries at once when the time has passed.
 - A `stop` request ends the wait for good (`USAGE_WAIT_UNTIL` and `LIMIT_RETRY` are cleared), and the report is next.
