@@ -1020,12 +1020,14 @@ USAGE_WAITING = ('Usage limit on {pair}. The run waits until {at} and then finis
 
 def _usage_reset(r):
     """USAGE_RESET, epoch seconds, or None when it is empty or names no time."""
+    value = str(r.get("USAGE_RESET") or "")
+    if not value.isdigit():
+        return None
     try:
-        reset = int(str(r.get("USAGE_RESET") or ""))
-        time.localtime(reset)
+        time.localtime(int(value))
     except (ValueError, OverflowError, OSError):
         return None
-    return reset
+    return int(value)
 
 
 def _usage_step(r):
@@ -1061,14 +1063,25 @@ def usage(driver_, who, detail, retry):
         driver_.wait_out()
         return
     r.set(USAGE_RETRY_CALL=retry)
-    driver_.ask("usage", common.usage_prompt(who, detail), common.USAGE_REPLIES)
+    text, words = common.usage_prompt(who, detail), list(common.USAGE_REPLIES)
+    if reset is not None:
+        text += f"\nThe limit resets at {time.strftime('%Y-%m-%d %H:%M', time.localtime(reset))}."
+        words.insert(1, "wait")
+    driver_.ask("usage", text, words)
 
 
 def _usage_answered(driver_, word):
     """The reply to the driver's usage-limit prompt."""
-    retry = str(driver_.state().get("USAGE_RETRY_CALL") or "")
+    r = driver_.state()
+    retry = str(r.get("USAGE_RETRY_CALL") or "")
     if word == "retry":
+        r.set(USAGE_AUTO_RETRIES=0)
         repeat_call(driver_, retry)
+    elif word == "wait":
+        reset = _usage_reset(r)
+        r.set(USAGE_AUTO_RETRIES=0)
+        _wait_until(r, int(driver_.clock()) if reset is None else reset, retry)
+        driver_.wait_out()
     elif retry in ("task", "finish"):
         # The loop's own prompt is still open: switch, pause and stop are its replies too, and it acts on them.
         (task_advance if retry == "task" else finish_advance)(driver_, reply_word=word)

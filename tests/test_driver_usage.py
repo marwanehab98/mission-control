@@ -239,5 +239,141 @@ class TheSwitch(UsageBase):
             self.assertEqual(self.st("LIMIT_RETRY"), "stop")
 
 
+# A limit that names no reset time.
+UNKNOWN_RESET = {"do": "response", "raw_stderr": "You've hit your limit", "rc": 1}
+
+
+class Asking(UsageBase):
+    def setUp(self):
+        super().setUp()
+        self.one_task()
+
+    def asked(self, words, resets=None):
+        """The last item is the driver's usage prompt with these words; with a reset time its file says when."""
+        self.assert_stopped("needs-user")
+        kind, (path, *got) = self.items()[-1]
+        self.assertEqual((kind, got, self.st("DRIVER_PROMPT")), ("PROMPT", words, "usage"), self.output)
+        text = Path(path).read_text(encoding="utf-8")
+        self.assertTrue(text.startswith(f"A worker on task 01 hit its model's usage limit: {self.st('USAGE_DETAIL')}\n"),
+                        text)
+        if resets is None:
+            self.assertNotIn("The limit resets at", text)
+        else:
+            when = time.strftime("%Y-%m-%d %H:%M", time.localtime(resets))
+            self.assertTrue(text.endswith(f"\nThe limit resets at {when}.\n"), text)
+
+    def test_unknown_reset_asks_without_wait(self):
+        self.claude(UNKNOWN_RESET)
+        self.drive()
+        self.asked(["retry", "switch", "pause", "stop"])
+        self.assertEqual((self.waits(), self.st("USAGE_WAIT_UNTIL")), ([], None))
+        self.assertTrue((self.run_dir / "results" / "usage-1.txt").is_file())
+
+    def test_a_reset_time_the_state_cannot_name_is_unknown(self):
+        for reset in ("soon", "12.5", "-3", "9" * 30, ""):
+            with self.subTest(reset=reset):
+                self.set_state(USAGE_RESET=reset, USAGE_STEP="01-impl-1", USAGE_AUTO_RETRIES=None)
+                with self.assertRaises(driver.Stop):
+                    stations.usage(driver.Driver(self.state), "A worker", "5-hour limit", retry="task")
+                kind, (path, *words) = self.items()[-1]
+                self.assertEqual((kind, words), ("PROMPT", ["retry", "switch", "pause", "stop"]))
+                self.assertNotIn("The limit resets at", Path(path).read_text(encoding="utf-8"))
+
+    def test_reset_beyond_the_maximum_asks_with_wait(self):
+        self.set_state(USAGE_WAIT_MAX=1)
+        resets = int(time.time()) + 6
+        self.claude(self.limit_event(resets))
+        self.drive()
+        self.asked(["retry", "wait", "switch", "pause", "stop"], resets)
+        self.assertEqual(self.waits(), [])
+        self.answer("reply-word", "wait")
+        self.claude("commit")
+        self.drive()
+        self.assertGreaterEqual(time.time(), resets)
+        self.assert_stopped("limit")
+        self.assertEqual((len(self.claude_calls()), self.st("USAGE_AUTO_RETRIES"), self.st("USAGE_WAIT_UNTIL")),
+                         (2, "1", None), self.output)
+        self.assertIn(f"[progress] usage limit on {PAIR}: retrying\n", self.progress())
+
+    def test_third_retry_in_a_row_asks(self):
+        # A reviewer's label changes each time its review is started again; the Crew's stays.
+        for who in ("the Crew", "a reviewer"):
+            with self.subTest(who):
+                if who == "a reviewer":
+                    self.doCleanups()
+                    self.setUp()
+                    self.on_claude("01", "REVIEW_1")
+                    self.claude("commit")
+                before = ["commit"] if who == "a reviewer" else []
+                self.overload_seconds(1)
+                self.set_state(AFTER_LIMIT="continue")
+                self.claude(*[OVERLOADED] * 4)
+                self.drive()
+                kind, (_, *words) = self.items()[-1]
+                self.assertEqual((kind, words), ("PROMPT", ["retry", "wait", "switch", "pause", "stop"]), self.output)
+                self.assertEqual((len(self.waits()), len(self.claude_calls())), (3, len(before) + 4), self.output)
+                self.assertEqual(self.st("USAGE_AUTO_RETRIES"), "3")
+                # retry there starts the count over: the next limit is waited out again, not asked about.
+                self.answer("reply-word", "retry")
+                self.claude(OVERLOADED, *(["pass"] if who == "a reviewer" else ["commit"]))
+                self.behave(*(["pass"] if who == "a reviewer" else ["pass", "pass"]))
+                self.drive()
+                self.assert_stopped("done")
+                self.assertEqual((len(self.waits()), self.kinds().count("PROMPT"), self.merged()), (4, 1, ["01"]),
+                                 self.output)
+
+    def test_a_reset_that_has_passed_since_the_limit_is_retried_at_once(self):
+        # A loop shows its usage prompt again after a pause there, maybe long after the reset.
+        self.claude(UNKNOWN_RESET)
+        self.drive()
+        self.answer("reply-word", "pause")
+        self.drive()
+        self.assert_stopped("paused")
+        self.set_state(USAGE_RESET=int(time.time()) - 3600, AFTER_LIMIT="continue")
+        self.claude("commit")
+        self.behave("pass", "pass")
+        began = time.monotonic()
+        self.drive()  # the loop shows its prompt again
+        self.assert_stopped("done")
+        self.assertLess(time.monotonic() - began, 30)
+        self.assertEqual(self.merged(), ["01"], self.output)
+
+    def test_another_step_resets_the_count(self):
+        self.set_state(USAGE_AUTO_RETRIES=3, USAGE_LAST_STEP="02-implement", AFTER_LIMIT="continue")
+        self.claude(OVERLOADED, "commit")
+        self.behave("pass", "pass")
+        self.drive()
+        self.assert_stopped("done")
+        self.assertEqual((len(self.waits()), self.merged(), self.st("USAGE_LAST_STEP")), (1, ["01"], "01-implement"),
+                         self.output)
+        self.assertNotIn("PROMPT", self.kinds())
+
+    def test_only_a_completed_step_resets_the_count(self):
+        d = driver.Driver(self.state)
+        for limited, count in ((True, "2"), (False, "0")):
+            with self.subTest(limited=limited):
+                self.set_state(USAGE_AUTO_RETRIES=2)
+                d.settled(limited)
+                self.assertEqual(self.st("USAGE_AUTO_RETRIES"), count)
+        for line, count in ((f"USAGE_LIMIT {PAIR} limit", "2"), ("ERROR broke", "2")):
+            with self.subTest(line=line):
+                self.set_state(USAGE_AUTO_RETRIES=2)
+                with unittest.mock.patch.object(stations, "usage"), \
+                        unittest.mock.patch.dict(stations.ROUTES, {("design", "ERROR"): lambda d, line: None}):
+                    stations.route(d, "design", 31, line)
+                self.assertEqual(self.st("USAGE_AUTO_RETRIES"), count)
+
+    def test_overloaded_is_retried_after_the_overload_setting(self):
+        self.overload_seconds(1)
+        self.set_state(USAGE_RESET_MARGIN=2)
+        self.claude(OVERLOADED, "commit")
+        began = time.time()
+        self.drive()
+        self.assertGreaterEqual(time.time(), int(began + 1) + 2)  # the reset time and the margin after it
+        self.assert_stopped("limit")
+        self.assertEqual(len(self.claude_calls()), 2, self.output)
+        self.assertNotIn("PROMPT", self.kinds())
+
+
 if __name__ == "__main__":
     unittest.main()
