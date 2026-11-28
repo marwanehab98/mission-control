@@ -6,8 +6,8 @@ records why in driver.json. It talks to the session only through the run folder'
 
 Driver.where does the first of these that holds (references/driver.md): a stop; the test launch after a switch, an
 attach or an adoption; an open question; a 1.6.0 run's usage-limit prompt, or a relay no outbox item carries; a usage
-wait; a saved Flight Director result; a fallback; a waiting message (not before a loop held back for an owed test launch,
-below, has run again); else the station of STEP. Before the task loop starts a task, Driver.message_waits
+wait; a saved Flight Director result; a fallback; a waiting message (not before a loop held back for an owed test
+launch, below, has run again); else the station of STEP. Before the task loop starts a task, Driver.message_waits
 (common.yield_hook) reads the inbox, and the loop yields while a message waits. A route that goes on into the task loop
 or the final checks hands that call to Driver.then, which makes it once the calls that led there have returned, so that
 a run's loop calls never pile up on Python's stack.
