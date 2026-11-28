@@ -919,7 +919,8 @@ class StateUntouched(AutopilotBase):
 
 class ExitCodes(AutopilotBase):
     def test_every_status_exits_zero(self):
-        self.set_state(STEP="idle")
+        # A Flight Director job counts as open, so the driver keeps the queued message instead of sending it.
+        self.set_state(STEP="idle", WAITING_ON="director")
         relay = str(self.relay_file())
         box = self.run_dir / "outbox"
         cases = [("wait", [], None, "CRASHED"), ("status", [], None, "STATUS"), ("pause", [], None, "IDLE"),

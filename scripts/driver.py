@@ -255,7 +255,7 @@ class Driver:
             self.state().set(STATE_VERSION=STATE_VERSION)
         runbox.write_driver(self.run_dir, **identity, state="running", reason="", detail="")
         common.launch_hook, common.strict_launch = self.launch_decision, True
-        common.yield_hook = lambda: bool(pending_messages(self.state()))
+        common.yield_hook = self.message_waits
         self.read_inbox()
         if _number(self.state().get("DRIVER_CRASHES")) >= CRASH_LIMIT and self._waiting_question() is None:
             self.ask("crash", CRASH_PROMPT.format(log=self.run_dir / "logs" / "driver.log"), ["retry", "stop"])
@@ -352,6 +352,16 @@ class Driver:
             self.state().log(f"driver stopped: no session has listened for {max(1, minutes)} minutes")
             raise common.Halt("unattended")
 
+    def message_waits(self):
+        """common.yield_hook: whether the task loop is to yield before it starts a task, because a message waits for
+        the Flight Director. It reads the inbox first, so that a message that came after the last worker of the task
+        before started is still sent before the next. Like launch_decision it raises Halt, never Stop."""
+        try:
+            self.read_inbox()
+        except Stop as stop:
+            raise common.Halt(stop.reason) from None
+        return bool(pending_messages(self.state()))
+
     # -- where the run is
 
     def where(self):
@@ -368,7 +378,7 @@ class Driver:
                 raise Stop("needs-user")  # nothing is emitted again: attach shows it to a session that continues
             self._hand_on(question, answer)
             return
-        if self._rule("saved-result") or self._rule("fallback"):
+        if self._rule("saved-result") or self._rule("fallback") or self._rule("message"):
             return
         step = str(self.state().get("STEP", ""))
         words = step.split()

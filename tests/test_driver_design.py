@@ -323,9 +323,7 @@ class DesignLoop(DesignBase):
         later = self.relay_file("003-from-user.md", "And the long one.\n")
         self.set_state(PENDING_MESSAGES=driver.join_messages([message, later]))
         self.behave(self.reply("RESULT: NOTED\n"))
-        self.calling(lambda d: stations.send_job(d, "user-message", str(message)))
-        self.drive()
-        self.assertEqual(self.stopped(), ("stopped", "done"), self.output)
+        stations.send_job(self.driver(), "user-message", str(message))  # not driven: rule 9 would send it by itself
         self.assertEqual(driver.pending_messages(self.st()), [str(later)])
         self.assertEqual(self.st("DOCS_MOVED"), "yes")
         # The next design call is told the docs moved: the job committed in the docs worktree.
@@ -334,7 +332,7 @@ class DesignLoop(DesignBase):
         sh("git", "-C", str(self.docs_wt), "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "noted")
         head = sh("git", "-C", str(self.docs_wt), "rev-parse", "HEAD")
         self.set_state(STEP="run_design job", DESIGN_PHASE="job", DESIGN_LINE=f"DIRECTOR_JOB lens-done {self.concepts}",
-                       DOCS_HEAD=self.base)
+                       DOCS_HEAD=self.base, PENDING_MESSAGES=None)
         self.behave(self.stop_with_a_relay())
         self.drive()
         self.assertEqual(self.stopped(), ("stopped", "needs-user"), self.output)

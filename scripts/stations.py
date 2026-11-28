@@ -122,8 +122,9 @@ def send_job(driver_, job, input):
 
 
 def _director_settled(driver_, line):
+    # WAITING_ON goes too: no job is open now, which rule 9 waits for.
     driver_.state().set(JOB_RETRIES=0, FALLBACKS=0, OPEN_RELAY=None, OPEN_USAGE_PROMPT=None, LAST_DIRECTOR_OP=None,
-                        LAST_DIRECTOR_ARG=None, LAST_DIRECTOR_RESULT=None)
+                        LAST_DIRECTOR_ARG=None, LAST_DIRECTOR_RESULT=None, WAITING_ON=None)
     director_result(driver_, rest_path(result_words(line), 1))
 
 
@@ -166,7 +167,10 @@ def _at(step):
 
 def _noted(driver_, saved, words):
     r = driver_.state()
-    r.set(PENDING_MESSAGES=driver.join_messages(driver.pending_messages(r)[1:]), DOCS_MOVED="yes")
+    waiting, sent = driver.pending_messages(r), r.get("LAST_JOB_INPUT")
+    if sent in waiting:  # only what was sent: a 1.6.0 session's own message is on no list
+        waiting.remove(sent)
+    r.set(PENDING_MESSAGES=driver.join_messages(waiting), DOCS_MOVED="yes")
 
 
 def _resumed(driver_, saved, words):
@@ -290,7 +294,8 @@ def rule_saved_result(driver_):
     saved = str(r.get("LAST_DIRECTOR_RESULT") or "")
     words = result_words(saved)
     if words[:1] == ["RESULT"] and Path(rest_path(words, 1)).is_file():
-        r.set(LAST_DIRECTOR_RESULT=None, OPEN_USAGE_PROMPT=None, LAST_DIRECTOR_OP=None, LAST_DIRECTOR_ARG=None)
+        r.set(LAST_DIRECTOR_RESULT=None, OPEN_USAGE_PROMPT=None, LAST_DIRECTOR_OP=None, LAST_DIRECTOR_ARG=None,
+              WAITING_ON=None)
         director_result(driver_, rest_path(words, 1))
         return True
     if words[:1] == ["NOTIFY"] and len(words) > 2:
@@ -393,6 +398,18 @@ def rule_test_launch(driver_):
         # caught by its second crash. Then the run carries on from where it is.
         probe(driver_, "resume", if_changed=True, settle=False)
     return False
+
+
+def rule_message(driver_):
+    """Rule 9: a message the user sent goes to the Flight Director as job user-message once none of its jobs is open
+    (WAITING_ON). At STEP 2 design one always is: the design job has led nowhere yet, and sending it again is the
+    station's. A message sent first would become the job a fallback resends, over and over."""
+    r = driver_.state()
+    waiting = driver.pending_messages(r)
+    if not waiting or r.get("WAITING_ON") == "director" or r.get("STEP") == "2 design":
+        return False
+    send_job(driver_, "user-message", waiting[0])
+    return True
 
 
 def rule_fallback(driver_):
@@ -593,6 +610,7 @@ def _loop_call(driver_, source, advance, again):
         _say_merged(driver_, printed)
     if moved:
         driver_.state().set(DOCS_MOVED=None)  # after the call, as design_advance does
+    driver_.read_inbox()  # a loop has returned to the driver
     route(driver_, source, code, line, again=again)
 
 
@@ -626,8 +644,16 @@ def finish_advance(driver_, director_result=None, reply_word=None, answer_path=N
     _loop_call(driver_, "finish", advance, again=lambda: finish_advance(driver_))
 
 
+def _comes_first(driver_):
+    """Whether, as a step ends, the driver has something to do before the next: a stop that was asked for, or a message
+    for the Flight Director. It goes back to where the run is, which does that and comes back to the step."""
+    return driver_.stop_requested or bool(driver.pending_messages(driver_.state()))
+
+
 def _queue_empty(driver_, line):
-    finish_advance(driver_)  # after the plan's tasks, and again after a final-fix task's (PHASE finish)
+    # The final checks come next, after the plan's tasks and again after a final-fix task's (PHASE finish).
+    if not _comes_first(driver_):
+        finish_advance(driver_)
 
 
 def _escalate(driver_, line):
@@ -643,7 +669,10 @@ def _loop_consult(driver_, line):
 
 
 def _yielded(driver_, line):
-    pass  # back to where the run is, whose rule 9 sends the message
+    # Back to where the run is, whose rule 9 sends the message. The loop yields only before it starts a task, so no job
+    # it asked for is open: a WAITING_ON left by a job that was cut off must not keep the message waiting, and the loop
+    # yielding, forever.
+    driver_.state().set(WAITING_ON=None)
 
 
 def _prompt_parts(line):
@@ -703,7 +732,8 @@ def station_task_loop(driver_):
 
 def _verified(driver_, line):
     driver_.state().set(STEP="5 4", VERIFY_LOG=_after(line, "VERIFIED"))
-    landing(driver_)
+    if not _comes_first(driver_):
+        landing(driver_)
 
 
 def _run_queue(driver_, line):
@@ -890,7 +920,10 @@ def _clean_up(driver_):
         for repo, result in _landing_results(r, _landed_answer(driver_) or []):
             if result == "merged-local":
                 _delete_branch(driver_, r.repo_checkout(repo), r.repo_feature_branch(repo))
-    report(driver_)
+    driver_.state().set(STEP="5 7")
+    driver_.read_inbox()  # what came while the landing ran goes to the Flight Director before it writes the report
+    if not _comes_first(driver_):
+        report(driver_)
 
 
 def _delete_branch(driver_, checkout, branch):
@@ -1011,7 +1044,8 @@ driver.STATIONS.update({"1": station_intake, "2": station_design, "run_design": 
                         "5": station_landing, "report": report})
 driver.PROMPTS.update({"director-failed": _failed_twice_answered, "usage": _usage_answered,
                        "base-drift": _base_moved_answered})
-driver.RULES.update({"test-launch": rule_test_launch, "saved-result": rule_saved_result, "fallback": rule_fallback})
+driver.RULES.update({"test-launch": rule_test_launch, "saved-result": rule_saved_result, "fallback": rule_fallback,
+                     "message": rule_message})
 
 
 def _deliver_relay(driver_, question, answer):

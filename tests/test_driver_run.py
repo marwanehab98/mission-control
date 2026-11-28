@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import sys
+import threading
 import time
 import unittest
 import unittest.mock
@@ -17,6 +18,8 @@ from helpers import META, sh
 sys.path.insert(0, str(SCRIPTS))
 import common  # noqa: E402
 import driver  # noqa: E402
+import run_finish  # noqa: E402
+import run_task  # noqa: E402
 import runbox  # noqa: E402
 import stations  # noqa: E402
 
@@ -745,6 +748,276 @@ class MultiRepoLanding(RunBase):
                     self.behave(self.fd(f"RESULT: PR_READY {self.tmp / 'pr-manifest.txt'}"))
                 self.drive()
                 self.assertEqual(self.landing_file()["MODE"], mode)
+
+
+class Messages(RunBase):
+    """A message the user sends while a run is under way goes to the Flight Director as job user-message."""
+
+    def message(self, n=1, text="Also cover the empty case.\n"):
+        path = self.relay / f"{n:03d}-from-user.md"
+        path.write_text(text, encoding="utf-8")
+        return str(path)
+
+    def send(self, path):
+        runbox.request(self.run_dir, "message", [path], session="test")
+
+    def drive_bounded(self, rounds=40):
+        """drive(), failing rather than hanging when the driver goes round and round."""
+        real, went = driver.Driver.where, []
+
+        def where(d):
+            went.append(1)
+            if len(went) > rounds:
+                raise driver.Stop("error", "round and round")
+            real(d)
+
+        with unittest.mock.patch.object(driver.Driver, "where", where):
+            self.drive()
+        self.assertLessEqual(len(went), rounds, f"the driver went round and round\n{self.items()}")
+
+    def after_the_worker(self, spec_part, *requests):
+        """Write these requests once the worker whose spec's name holds spec_part has settled: they come after the
+        last worker launch before whatever comes next."""
+        real = common.WorkerRunner.run
+
+        def run(runner, spec, *args, **kwargs):
+            result = real(runner, spec, *args, **kwargs)
+            if spec_part in Path(str(spec)).name:
+                for kind, *values in requests:
+                    runbox.request(self.run_dir, kind, values, session="test")
+            return result
+
+        patcher = unittest.mock.patch.object(common.WorkerRunner, "run", run)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def loop_calls(self):
+        """The moved argument of each task loop call."""
+        seen, real = [], run_task.Loop.advance
+
+        def advance(loop, director_result=None, reply_word=None, answer_path=None, moved=False):
+            seen.append(moved)
+            return real(loop, director_result, reply_word, answer_path, moved)
+
+        patcher = unittest.mock.patch.object(run_task.Loop, "advance", advance)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return seen
+
+    def order(self):
+        """What each worker call was: a Flight Director job, or the task a Crew or a reviewer worked on."""
+        found = []
+        for call in self.calls():
+            m = JOB.search(call["prompt"])
+            task = re.search(r"\b(?:Task|Summary) (01|02|F1)\b", call["prompt"])  # stage 2 takes the summary
+            found.append((m.group(1) or m.group(2)) if m else task.group(1) if task else "final" if
+                         "final reviewer" in call["prompt"] else "?")
+        return found
+
+    def test_message_queued_during_task_1_is_sent_before_task_2_starts(self):
+        moved = self.loop_calls()
+        self.stop_at("finish_advance")
+        message = self.message()
+
+        def send_while_the_crew_sleeps():
+            self.wait_until(lambda: len(self.calls()) == 1, "task 01's Crew")
+            self.send(message)
+
+        sender = threading.Thread(target=send_while_the_crew_sleeps)
+        sender.start()
+        self.behave({"do": "response", "text": "done\n", "sleep": 1.5, "edit": "work01.py"}, "commit-all", "pass",
+                    "pass", self.fd("RESULT: NOTED"), *self.passes())
+        self.drive_bounded()
+        sender.join()
+        self.assert_stopped("done")
+        # Task 01 finishes every round and merges; the Flight Director hears of the message before task 02's Crew.
+        self.assertEqual(self.order(), ["01", "01", "01", "01", "user-message", "02", "02", "02"], self.output)
+        self.assertEqual(self.director_calls(), [("user-message", message)])
+        self.assertEqual(moved, [False, True])  # task 02's loop call is told the docs moved
+        self.assertEqual((self.merged(), driver.pending_messages(self.st()), self.st("DOCS_MOVED")),
+                         (["01", "02"], [], None))
+
+    def test_message_with_no_loop_running_is_sent_at_the_next_start(self):
+        moved = self.loop_calls()
+        self.stop_at("finish_advance")
+        message = self.message()
+        self.send(message)  # while no driver runs
+        self.behave(self.fd("RESULT: NOTED"), *self.passes(2))
+        self.drive_bounded()
+        self.assert_stopped("done")
+        self.assertEqual(self.order()[:2], ["user-message", "01"], self.output)
+        self.assertEqual((self.director_calls(), moved), ([("user-message", message)], [True]))
+
+    def test_a_message_that_comes_during_a_tasks_last_review_is_sent_before_the_next_task(self):
+        # No worker of task 01 starts after it: only the task loop's yield can still see it in time.
+        self.stop_at("finish_advance")
+        message = self.message()
+        self.after_the_worker("01-s2-", ("message", message))
+        self.behave(*self.passes(), self.fd("RESULT: NOTED"), *self.passes())
+        self.drive_bounded()
+        self.assert_stopped("done")
+        self.assertEqual(self.order(), ["01"] * 3 + ["user-message"] + ["02"] * 3, self.output)
+
+    def test_two_messages_are_both_sent_in_order_before_the_next_task(self):
+        self.stop_at("finish_advance")
+        first, second = self.message(1), self.message(2)
+        self.after_the_worker("01-s2-", ("message", first), ("message", second))
+        self.behave(*self.passes(), self.fd("RESULT: NOTED"), self.fd("RESULT: NOTED"), *self.passes())
+        self.drive_bounded()
+        self.assert_stopped("done")
+        self.assertEqual(self.director_calls(), [("user-message", first), ("user-message", second)], self.output)
+        self.assertEqual(self.order()[3:6], ["user-message", "user-message", "02"])
+
+    def test_a_cut_off_message_job_at_a_tasks_start_is_sent_again(self):
+        # A driver killed while the job ran left WAITING_ON=director: the task loop yields, and the job must be sent
+        # rather than yielded to forever.
+        self.stop_at("finish_advance")
+        message = self.message()
+        self.set_state(PENDING_MESSAGES=driver.join_messages([message]), WAITING_ON="director",
+                       LAST_JOB="user-message", LAST_JOB_INPUT=message)
+        self.behave(self.fd("RESULT: NOTED"), *self.passes(2))
+        self.drive_bounded()
+        self.assert_stopped("done")
+        self.assertEqual(self.order()[:2], ["user-message", "01"], self.output)
+
+    def test_a_message_during_the_last_task_is_sent_before_the_final_checks(self):
+        message = self.message()
+        self.after_the_worker("02-s2-", ("message", message))
+        reply, _ = self.pr_ready()
+        self.behave(*self.passes(2), self.fd("RESULT: NOTED"), "pass", reply)
+        self.drive_bounded()
+        self.assert_stopped("needs-user")
+        self.assertEqual(self.order()[6:], ["user-message", "final", "pr"], self.output)
+
+    def test_messages_during_the_final_review_are_sent_before_landing(self):
+        self.at_final_checks()
+        first, second = self.message(1), self.message(2)
+        self.after_the_worker("final-review-", ("message", first), ("message", second))
+        reply, _ = self.pr_ready()
+        self.behave("pass", self.fd("RESULT: NOTED"), self.fd("RESULT: NOTED"), reply)
+        self.drive_bounded()
+        self.assert_stopped("needs-user")
+        self.assertEqual(self.jobs(), ["user-message", "user-message", "pr"], self.output)
+        self.assertEqual(self.items()[-1][0], "LANDING")
+
+    def message_during_landing(self, worker):
+        """A message that comes while this job of landing runs goes to the Flight Director before the report."""
+        self.at_landing(REQUIREMENTS_SOURCE="jira", JIRA_KEY="PAY-1")
+        message = self.message()
+        self.after_the_worker(worker, ("message", message))
+        reply, _ = self.pr_ready()
+        self.behave(reply)
+        self.drive_bounded()
+        self.answer("landed", "pr=https://example.test/pr/1")
+        closing, report = self.report_reply()
+        self.behave(self.fd("RESULT: JIRA_DONE done"), self.fd("RESULT: NOTED"), closing)
+        self.drive_bounded()
+        self.assert_stopped("done")
+        self.assertEqual(self.jobs(), ["pr", "jira-close", "user-message", "report"], self.output)
+        self.assertEqual(self.items()[-1], ("DONE", [report]))
+
+    def test_a_message_that_comes_during_the_pr_job_is_sent_before_the_report(self):
+        # It comes before the LANDING is answered; the answer is delivered first, as rule 3 comes before rule 9.
+        self.message_during_landing("director-pr-")
+
+    def test_a_message_that_comes_during_jira_close_is_sent_before_the_report(self):
+        # jira-close is the last worker before the report: nothing else reads the request in time.
+        self.message_during_landing("director-jira-close-")
+
+    def test_a_half_written_request_met_at_the_yield_stops_the_driver_with_one_error(self):
+        bad = self.run_dir / "inbox" / "0001.json"
+        real = common.WorkerRunner.run
+
+        def run(runner, spec, *args, **kwargs):
+            result = real(runner, spec, *args, **kwargs)
+            if "01-s2-" in Path(str(spec)).name:
+                bad.parent.mkdir(exist_ok=True)
+                bad.write_text('{"v": 1, "n": 1, "kind": "mess', encoding="utf-8")
+            return result
+
+        self.behave(*self.passes(2))
+        with unittest.mock.patch.object(common.WorkerRunner, "run", run):
+            self.drive_bounded()
+        self.assert_stopped("error")
+        self.assertEqual([args for kind, args in self.items() if kind == "ERROR"], [[f"BAD_RECORD {bad}"]])
+        self.assertEqual((self.merged(), len(self.calls())), (["01"], 3), self.output)
+
+    def test_a_stop_read_as_the_final_checks_end_goes_to_the_report(self):
+        self.at_final_checks()
+        self.set_state(START_HOW="no-remote")  # nothing else would start a worker before the LANDING
+        real = run_finish.Finish.advance
+
+        def advance(finish, *args, **kwargs):
+            try:
+                return real(finish, *args, **kwargs)
+            finally:
+                runbox.request(self.run_dir, "stop", session="test")
+
+        closing, report = self.report_reply()
+        self.behave("pass", closing)
+        with unittest.mock.patch.object(run_finish.Finish, "advance", advance):
+            self.drive_bounded()
+        self.assert_stopped("done")
+        self.assertNotIn("LANDING", self.kinds(), self.output)
+        self.assertEqual((self.items()[-1], self.jobs()), (("DONE", [report]), ["report"]))
+
+    def test_a_message_waiting_when_a_final_fix_is_queued_does_not_skip_the_fix(self):
+        self.at_final_checks()
+        self.task("F1", "none")
+        message = self.message()
+        self.after_the_worker("director-final-review-", ("message", message))
+        reply, _ = self.pr_ready()
+        self.behave("fix", self.fd("RESULT: FINAL_FIX F1"), self.fd("RESULT: NOTED"), *self.passes(), "pass", reply)
+        self.drive_bounded()
+        self.assert_stopped("needs-user")
+        self.assertEqual(self.order(), ["final", "final-review", "user-message", "F1", "F1", "F1", "final", "pr"],
+                         self.output)
+        self.assertEqual(self.merged(), ["F1"])
+
+    def test_no_message_is_sent_while_the_design_flight_directors_first_job_is_open(self):
+        # At STEP 2 design the job has led nowhere yet: the station resends it through a fallback. A message sent
+        # first would become that job, and every fallback after it would resend it forever.
+        self.set_state(PHASE="design", STEP="2 design", LAST_JOB="lens-done", LAST_JOB_INPUT="/r/lens-1.md",
+                       DIRECTOR_CONVERSATION_ID="dir_1", DIRECTOR_KEEP_OPEN="yes", WAITING_ON=None)
+        message = self.message()
+        self.send(message)
+        relay = self.relay / "001-to-user.md"
+        relay.write_text("Pick one.\n", encoding="utf-8")
+        self.behave(self.fd("RESULT: RESUMED", conv_id="dir_2"), self.fd(f"RESULT: RELAY {relay}", conv_id="dir_2"))
+        self.drive_bounded()
+        self.assert_stopped("needs-user")
+        self.assertEqual(self.jobs(), ["resume", "lens-done"], self.output)
+        self.assertEqual(driver.pending_messages(self.st()), [message])
+
+    def test_a_saved_noted_result_leaves_no_job_open_so_the_next_message_goes_before_landing(self):
+        # A driver stopped between the Flight Director's NOTED, at the end of the final checks, and acting on it.
+        self.at_landing()
+        sent, queued = self.message(1), self.message(2)
+        saved = self.run_dir / "results" / "director-1.md"
+        saved.write_text("RESULT: NOTED\n", encoding="utf-8")
+        self.set_state(LAST_JOB="user-message", LAST_JOB_INPUT=sent, LAST_DIRECTOR_RESULT=f"RESULT {saved}",
+                       PENDING_MESSAGES=driver.join_messages([sent, queued]), WAITING_ON="director")
+        reply, _ = self.pr_ready()
+        self.behave(self.fd("RESULT: NOTED"), reply)
+        self.drive_bounded()
+        self.assert_stopped("needs-user")
+        self.assertEqual(self.director_calls(), [("user-message", queued), self.director_calls()[-1]], self.output)
+        self.assertEqual(self.jobs(), ["user-message", "pr"])
+
+    def test_noted_drops_only_the_message_that_was_sent(self):
+        # A 1.6.0 session sent its own user-message job, which no PENDING_MESSAGES names: a message queued since must
+        # still be sent.
+        self.stop_at("finish_advance")
+        message = self.message()
+        saved = self.run_dir / "results" / "director-1.md"
+        saved.write_text("RESULT: NOTED\n", encoding="utf-8")
+        self.set_state(LAST_JOB="user-message", LAST_JOB_INPUT="/r/000-from-user.md",
+                       LAST_DIRECTOR_RESULT=f"RESULT {saved}", PENDING_MESSAGES=driver.join_messages([message]),
+                       WAITING_ON="director")
+        self.behave(self.fd("RESULT: NOTED"), *self.passes(2))
+        self.drive_bounded()
+        self.assert_stopped("done")
+        self.assertEqual(self.director_calls(), [("user-message", message)], self.output)
 
 
 if __name__ == "__main__":
