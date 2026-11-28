@@ -681,6 +681,8 @@ class BeforeAWorker(UsageBase):
                 d = driver.Driver(self.state)
                 d.reporting, d.probing = going_on == "reporting", going_on == "probing"
                 d.retry_asked = going_on == "retrying"
+                # What a call that must not be held back asks before it is made (stations._owed_launch_first).
+                self.assertEqual(d.holds_for_probe(), why == "probe-owed")
                 try:
                     d.launch_decision("w")
                     got = None
@@ -1025,6 +1027,31 @@ class AnswersAndNotices(HandedOverBase):
         acknowledged = self.claude_calls()[3]
         self.assertEqual((acknowledged["resume"], acknowledged["prompt"].split()[0], routed),
                          ("dir_1", "SHOWN.", ["RESULT: COMMITTED"]), self.output)
+
+    def test_a_stop_that_comes_first_leaves_the_launch_to_the_next_start(self):
+        # Rows 3 and 4 stop the run before row 5, so nothing is done about the owed launch before those stops. The
+        # harness versions are unchanged here: made early, the launch would be paid without a worker to show for it.
+        for after, listens, reason in (("stop", True, "limit"), ("continue", False, "unattended")):
+            with self.subTest(reason):
+                if reason != "limit":
+                    self.doCleanups()
+                    self.setUp()
+                self.set_state(AFTER_LIMIT=after)
+                self.claude("ask", OVERLOADED)
+                self.paused_as_it_waits()
+                runbox.request(self.run_dir, "attach", session="another")
+                self.claude(self.answered)
+                real = driver.Driver.wait_out
+
+                def wait_out(d):
+                    if not listens:
+                        runbox.beat(d.run_dir, now=time.time() - 700)  # the session stopped listening during the wait
+                    real(d)
+
+                with unittest.mock.patch.object(driver.Driver, "wait_out", wait_out):
+                    self.drive_bounded()
+                self.assert_stopped(reason)
+                self.assertEqual((len(self.claude_calls()), self.st("RESUME_PROBE_OWED")), (3, "yes"), self.output)
 
     def test_the_answer_goes_on_after_a_limit_at_the_launch_is_waited_out(self):
         started = self.continued_while_the_consult_waits(self.answered, OVERLOADED, "ok", "commit", "pass", "pass")

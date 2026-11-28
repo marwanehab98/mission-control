@@ -426,23 +426,36 @@ class Driver:
             # or the Flight Director's STOP, a prompt's "stop"): the stop wins, and the rows below still apply.
             if not self.reporting:
                 raise common.Halt("limit")
-        beat = runbox.read_listener(self.run_dir)["beat"]
-        grace = runbox.setting("LISTEN_GRACE", self.state().s)
-        silent = self.clock() - beat
-        if silent > grace:
+        unheard = self._unheard()
+        if unheard:
+            silent, beat, grace = unheard
             minutes = int((silent if beat > 0 else grace) // 60)  # no beat at all says nothing about how long
             self.state().log(f"driver stopped: no session has listened for {max(1, minutes)} minutes")
             raise common.Halt("unattended")
-        if not retrying and self.probe_due():
+        if not retrying and self._probe_due():
             # The loop call ends here (_drive), rule 2 makes the launch, and the loop then runs again from where it
             # stopped, as after a crash there. The user's retry comes first, as the driver's own does (row 2).
             raise common.Halt(PROBE_OWED)
 
-    def probe_due(self):
+    def holds_for_probe(self):
+        """Whether launch_decision would hold the next worker back for the owed test launch: none of the rows before
+        that one applies to it, and it is not the retry the user asked for."""
+        return not self.retry_asked and self._probe_due() and not self.stop_requested \
+            and self.state().get("LIMIT_RETRY") is None and not self._unheard()
+
+    def _probe_due(self):
         """Whether the test launch a run owes comes before its next worker: rule 2 would make it the next time the
         driver looks where the run is, and the worker is neither one of a stop's report nor one of a test launch of the
         driver's own. Those would be held back for ever: rule 1 comes before rule 2, and rule 2 starts that launch."""
         return not (self.reporting or self.probing) and self._rule("probe-due")
+
+    def _unheard(self):
+        """(seconds since the last beat, that beat, LISTEN_GRACE) when no session has listened for longer than
+        LISTEN_GRACE, else None."""
+        beat = runbox.read_listener(self.run_dir)["beat"]
+        grace = runbox.setting("LISTEN_GRACE", self.state().s)
+        silent = self.clock() - beat
+        return (silent, beat, grace) if silent > grace else None
 
     def message_waits(self):
         """common.yield_hook: whether the task loop is to yield before it starts a task, because a message waits for
