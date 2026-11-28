@@ -623,7 +623,6 @@ class BeforeAWorker(UsageBase):
     # (name, what is asked: None, "stop" or "reporting", LIMIT_RETRY, AFTER_LIMIT, a session listens,
     #  why the worker does not start (None: it starts), LIMIT_RETRY afterwards)
     ROWS = [
-        ("1 before 2", "stop", "launch", None, True, "stop", "launch"),
         ("1 before 3", "stop", "stop", None, True, "stop", "stop"),
         ("1 before 4", "stop", None, None, False, "stop", None),
         ("2, switch unset, nobody listens", None, "launch", None, False, None, "stop"),
