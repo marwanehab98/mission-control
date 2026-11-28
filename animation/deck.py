@@ -35,6 +35,8 @@ PORT_FILE = "observation-deck.port"
 HOST = "127.0.0.1"  # served to this machine only; the link says localhost
 DONE_LINGER = 600   # seconds a finished run's deck stays up after the last look at its page
 TAKEN_GRACE = 2.0   # seconds the deck on a port just found taken has to answer: it may not be listening yet
+# Players on this machine are asked directly: urlopen would send the request to an HTTP_PROXY, even for 127.0.0.1.
+_DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 def url(port):
@@ -91,7 +93,7 @@ def claim_port(run_dir, port):
 def serves_this_run(port, run_dir):
     """True when this run's deck is already answering on the port (and not some other program)."""
     try:
-        with urllib.request.urlopen(f"http://{HOST}:{port}/deck.json", timeout=1.0) as r:
+        with _DIRECT.open(f"http://{HOST}:{port}/deck.json", timeout=1.0) as r:
             return json.loads(r.read().decode("utf-8")).get("run") == ident(run_dir)
     except (OSError, ValueError):
         return False
@@ -104,7 +106,7 @@ def pane_link():
     if not mark:
         return None
     try:
-        with urllib.request.urlopen(f"http://{HOST}:{mark['port']}/deck.json", timeout=1.0) as r:
+        with _DIRECT.open(f"http://{HOST}:{mark['port']}/deck.json", timeout=1.0) as r:
             up = json.loads(r.read().decode("utf-8")).get("pane") is True
     except (OSError, ValueError):
         up = False

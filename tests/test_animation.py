@@ -708,6 +708,18 @@ class Displays(unittest.TestCase):
         self.assertIn("already open", proc.stdout.read())
         self.assertEqual(deck.saved_port(run), port)
 
+    def test_the_run_s_deck_is_asked_directly_even_with_a_proxy_set(self):
+        run = self._run_folder()
+        port = int(self._serve(web.make_handler(web.Hub(), deck.ident(run))).rsplit(":", 1)[1])
+        env = {k: v for k, v in os.environ.items() if k.lower() != "no_proxy"}
+        env.update(http_proxy="http://127.0.0.1:9", HTTP_PROXY="http://127.0.0.1:9")  # no proxy answers there
+        code = "import sys; sys.path.insert(0, sys.argv[1]); import deck; " \
+               "print(deck.serves_this_run(int(sys.argv[2]), sys.argv[3]))"
+        # In a process of its own: urllib reads the proxy settings once, when it is first used.
+        r = subprocess.run([sys.executable, "-I", "-c", code, str(ROOT / "animation"), str(port), str(run)], env=env,
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.stdout.strip(), "True", r.stderr)
+
     def test_a_deck_moves_from_a_port_another_program_holds(self):
         run = self._run_folder()
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as other:
