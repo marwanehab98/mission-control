@@ -264,4 +264,4 @@ A 1.6.0 run's open prompt (rule 5) comes with no reset time, so it is always ask
 
 ## Runs started on 1.6.0
 
-A state without `STATE_VERSION` is adopted by the first driver that runs it. It sets the version, test-launches the run's pairs when needed (rule 2), and then carries on from the same keys 1.6.0's "Resume a run" read: an open relay is shown (rule 6), a usage prompt asked again (rule 5), a saved result routed (rule 7), and otherwise `STEP` picks the station. A pair 1.6.0 never test-launched is test-launched when a call first needs it (`ERROR NOT_PROBED`, or before an answer to its question).
+A state without `STATE_VERSION` is adopted by the first driver that runs it. It sets the version, test-launches the run's pairs when needed (rule 2), and then carries on from the same keys 1.6.0's "Resume a run" read: an open relay is shown (rule 6), a usage prompt asked again (rule 5), a saved result routed (rule 8), and otherwise `STEP` picks the station. A pair 1.6.0 never test-launched is test-launched when a call first needs it (`ERROR NOT_PROBED`, or before an answer to its question).

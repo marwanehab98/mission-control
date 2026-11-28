@@ -116,8 +116,8 @@ def job_pair(r, job):
 
 
 def director(driver_, op, job=None, input=None, file=None, keep_open=None, spec=None):
-    """One Flight Director call (run_director.run_cmd) and the routing of its result. A test launch the run owes comes
-    first when it is due (_owed_launch_first)."""
+    """One Flight Director call (run_director.run_cmd) and the routing of its result. Where the owed test launch would
+    hold the call's worker back, it is made before the call (_owed_launch_first)."""
     if not _owed_launch_first(driver_):
         return
     r = driver_.state()

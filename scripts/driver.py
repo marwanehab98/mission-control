@@ -247,8 +247,8 @@ class Driver:
                 except common.Halt as halt:
                     if halt.reason not in ("stop", PROBE_OWED):
                         raise
-                    # A worker was held back as it was about to start. After a stop was read, the report is next. Else
-                    # the test launch the run owes is, which rule 2 makes before the loop runs again.
+                    # A worker was held back as it was about to start. What comes first is the report, when a stop was
+                    # read, else the test launch the run owes, which rule 2 makes before the loop runs again.
                 self.read_inbox()  # a station has returned to the driver
         except common.Interrupted:
             raise
