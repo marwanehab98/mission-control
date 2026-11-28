@@ -13,6 +13,11 @@ Stop reasons (runbox.STOP_REASONS), recorded in driver.json:
   error       it emitted ERROR
   fatal       it emitted FATAL
 
+Before any worker starts, Driver.launch_decision (common.launch_hook) reads the inbox and then, in this order: a stop
+was asked for, so the report station is next; no session has listened for LISTEN_GRACE seconds, so it stops as
+unattended; otherwise the worker starts. A worker already running is never stopped by this. A driver also launches only
+pairs with a recorded launch style (common.strict_launch).
+
 Output: `ERROR RUN_BUSY ...` or `ERROR MISSING_FILE <state>` when it cannot hold the run, and then it writes nothing.
 Driver.run always returns 0; everything else is in driver.json and the outbox.
 
@@ -129,6 +134,7 @@ class Driver:
         self.clock = clock
         self.adopted = False  # this start adopted a run that no driver had run before
         self.attached = False  # an attach request was read: another session may be continuing the run
+        self.reporting = False  # the report station is running because a stop was asked for
         self.answers = {}  # an outbox number -> the inbox item that answers it, as read_inbox met them
 
     # -- the driver's life
@@ -163,11 +169,16 @@ class Driver:
 
     def _drive(self, identity):
         """Start up, then go where the run is until something stops the driver: (reason, detail)."""
-        hook = common.yield_hook
+        hooks = common.launch_hook, common.strict_launch, common.yield_hook
         try:
             self._start(identity)
             while True:
-                self.where()
+                try:
+                    self.where()
+                except common.Halt as halt:
+                    if halt.reason != "stop":
+                        raise
+                    # A stop was read as a worker was about to start: the next step is the report.
                 self.read_inbox()  # a station has returned to the driver
         except common.Interrupted:
             raise
@@ -181,7 +192,7 @@ class Driver:
             traceback.print_exc()
             return self._failed(common._error_line(e)[len("ERROR "):])
         finally:
-            common.yield_hook = hook
+            common.launch_hook, common.strict_launch, common.yield_hook = hooks
 
     def _failed(self, what):
         self.emit("ERROR", what)
@@ -199,6 +210,7 @@ class Driver:
             self.adopted = True
             self.state().set(STATE_VERSION=STATE_VERSION)
         runbox.write_driver(self.run_dir, **identity, state="running", reason="", detail="")
+        common.launch_hook, common.strict_launch = self.launch_decision, True
         common.yield_hook = lambda: bool(pending_messages(self.state()))
         self.read_inbox()
         seam = os.environ.get(TEST_STATIONS)
@@ -256,10 +268,32 @@ class Driver:
             f.write(_one_line(f"{_now_iso()} {old} -> {new}; {picks}; STEP={r.get('STEP', '')}") + "\n")
         r.log(f"hand-over: {old} -> {new}")
 
+    # -- before a worker starts
+
+    def launch_decision(self, label):
+        """common.launch_hook: whether the worker a loop is about to start may start. It raises Halt, never Stop,
+        because it runs inside a loop, where a Stop would be taken for a failed worker."""
+        try:
+            self.read_inbox()
+        except Stop as stop:
+            raise common.Halt(stop.reason) from None
+        if self.stop_requested and not self.reporting:
+            raise common.Halt("stop")
+        beat = runbox.read_listener(self.run_dir)["beat"]
+        grace = runbox.setting("LISTEN_GRACE", self.state().s)
+        silent = self.clock() - beat
+        if silent > grace:
+            minutes = int((silent if beat > 0 else grace) // 60)  # no beat at all says nothing about how long
+            self.state().log(f"driver stopped: no session has listened for {max(1, minutes)} minutes")
+            raise common.Halt("unattended")
+
     # -- where the run is
 
     def where(self):
         """Do the first thing the run is waiting for. The rules are tried in this order."""
+        if self.stop_requested:
+            self._report()
+            return
         if runbox.open_question(self.run_dir) is not None:
             raise Stop("needs-user")  # the session that follows the run has it (attach sees to that)
         step = str(self.state().get("STEP", ""))
@@ -268,6 +302,23 @@ class Driver:
         if station is None:
             self._unrouted(f"state STEP={step}")
         station(self)
+
+    def _report(self):
+        """The report station, for a run that was asked to stop. While it runs, its own workers may start: the report
+        is what the stop asks for. The request is done with once the report ends the run or asks the user something;
+        a driver that stops for anything else comes back to the report."""
+        station = STATIONS.get("report")
+        if station is None:
+            self._unrouted("state report")
+        self.reporting = True
+        try:
+            station(self)
+        except Stop as stop:
+            if stop.reason in ("done", "needs-user"):
+                self.stop_requested = False
+            raise
+        finally:
+            self.reporting = False
 
     def _unrouted(self, what):
         """Nothing is guessed: a status or a state with no route stops the driver."""

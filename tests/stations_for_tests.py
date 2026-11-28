@@ -8,7 +8,10 @@ one has got to its sleep.
   t2       one fake worker (label t2-worker); then the driver stops, done
   sleep    one fake worker that sleeps TEST_SLEEP seconds (default 60); then the driver stops, done
   idle     sleeps TEST_SLEEP seconds with no worker, changing nothing; then the driver stops, done
-  report   writes <RUN_DIR>/reported; then the driver stops, done
+  report   writes <RUN_DIR>/reported; then the driver stops, done. With TEST_REPORT_WORKS set it runs one worker
+           first; with TEST_REPORT_TURNS=<n> it returns n-1 times before it stops
+  read     waits for a new request, reads the inbox and sleeps, so a test can kill a driver that has read a request
+           and not yet acted on it
   done     the driver stops, done
 """
 import json
@@ -17,6 +20,7 @@ import time
 from pathlib import Path
 
 import common
+import runbox
 
 driver = driver  # noqa: F821 - given by the test seam (runpy's init_globals)
 
@@ -82,9 +86,26 @@ def done(d):
 
 def report(d):
     trace(d, "report")
+    if d.state().get("TEST_REPORT_WORKS"):
+        work(d, "report-worker")
+    turns = int(d.state().get("TEST_REPORT_TURNS", "1"))
+    if turns > 1:
+        d.state().set(TEST_REPORT_TURNS=turns - 1)
+        return
     (d.run_dir / "reported").write_text("reported\n", encoding="utf-8")
     raise driver.Stop("done")
 
 
+def read_then_sleep(d):
+    deadline = time.monotonic() + 20
+    while not runbox.inbox_after(d.run_dir, int(d.state().get("INBOX_POS", "0"))):
+        if time.monotonic() > deadline:
+            raise driver.Stop("error", "no new request came")
+        time.sleep(0.05)
+    d.read_inbox()
+    trace(d, "read")
+    time.sleep(sleep_seconds(d))
+
+
 driver.STATIONS.update({"t": station_t, "t2": station_t2, "sleep": sleeping_worker, "idle": idle, "report": report,
-                        "done": done})
+                        "done": done, "read": read_then_sleep})

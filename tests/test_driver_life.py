@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import unittest.mock
 from pathlib import Path
@@ -279,6 +280,134 @@ class Inbox(DriverBase):
         self.drive()
         self.assertEqual(asked, [False, True], self.output)
         self.assertIsNone(common.yield_hook)  # the driver's hooks end with its life
+
+
+class Listening(DriverBase):
+    """Nobody listening: nothing new starts, while what runs finishes."""
+
+    def beat_ago(self, seconds):
+        runbox.beat(self.run_dir, now=time.time() - seconds)
+
+    def test_fresh_beat_lets_workers_start(self):
+        runbox.beat(self.run_dir)
+        self.drive()
+        self.assertEqual((self.trace(), len(self.calls())), (["t", "t2"], 2), self.output)
+        self.assertEqual(self.stopped(), ("stopped", "done"))
+        for label in ("t-worker", "t2-worker"):
+            self.assertEqual((self.run_dir / "results" / f"{label}.md").read_text(), "OK\n")
+
+    def test_stale_beat_stops_before_the_next_worker(self):
+        self.beat_ago(700)
+        self.drive()
+        self.assertEqual(self.stopped(), ("stopped", "unattended"), self.output)
+        self.assertEqual((self.calls(), self.st("STEP")), ([], "t"))
+        self.assertRegex(self.progress(), r"(?m)\[progress\] driver stopped: no session has listened for 11 minutes$")
+        self.assertIn(" driver stopped: no session has listened for 11 minutes\n",
+                      (self.run_dir / "mission-log.md").read_text(encoding="utf-8"))
+        self.assertEqual(self.outbox(), [])
+
+    def test_a_worker_starts_until_the_beat_is_older_than_the_grace(self):
+        beat = 1_000_000.0
+        cases = [({}, 600, "done"), ({}, 601, "unattended"), ({"LISTEN_GRACE": "30"}, 31, "unattended"),
+                 ({"LISTEN_GRACE": "3600"}, 700, "done")]
+        for settings, silent, reason in cases:
+            with self.subTest(settings=settings, silent=silent):
+                self.set_state(STEP="t", LISTEN_GRACE=settings.get("LISTEN_GRACE"))
+                runbox.beat(self.run_dir, now=beat)
+                self.drive(clock=lambda: beat + silent)
+                self.assertEqual(self.stopped(), ("stopped", reason), self.output)
+
+    def test_a_run_no_session_ever_listened_to_starts_nothing(self):
+        (self.run_dir / ".listener").unlink()
+        self.drive()
+        self.assertEqual((self.stopped(), self.calls()), (("stopped", "unattended"), []), self.output)
+        self.assertIn("no session has listened for 10 minutes\n", self.progress())
+
+    def test_a_running_worker_is_not_stopped(self):
+        self.behave({"do": "response", "text": "slow but done\n", "sleep": 2})
+        proc = self.drive_process()
+        self.wait_until(lambda: len(self.calls()) == 1, "the first worker")
+        self.beat_ago(700)
+        self.assertEqual(proc.wait(timeout=30), 0, proc.output.read_text())
+        self.assertEqual(self.stopped(), ("stopped", "unattended"), proc.output.read_text())
+        self.assertEqual((self.run_dir / "results" / "t-worker.md").read_text(), "slow but done\n")
+        self.assertEqual((self.st("STEP"), len(self.calls())), ("t2", 1))
+
+    def test_a_driver_launches_only_pairs_with_a_recorded_launch_style(self):
+        self.clear_styles("antigravity:g@high")
+        self.drive()
+        self.assertEqual(self.items(), [("ERROR", ["NOT_PROBED antigravity:g@high"])], self.output)
+        self.assertEqual(self.calls(), [])
+        self.assertIs(common.strict_launch, False)  # the driver's switches end with its life
+        self.assertIsNone(common.launch_hook)
+
+
+class StopRequests(DriverBase):
+    def test_a_stop_item_goes_to_the_report_station(self):
+        runbox.request(self.run_dir, "stop")
+        self.drive()
+        self.assertEqual((self.trace(), self.calls()), (["report"], []), self.output)
+        self.assertTrue((self.run_dir / "reported").is_file())
+        self.assertEqual(self.stopped(), ("stopped", "done"))
+
+    def test_a_stop_read_as_a_worker_is_about_to_start_goes_to_the_report_station(self):
+        def stop_then_work(d):
+            runbox.request(d.run_dir, "stop")
+            driver.STATIONS["t"](d)
+
+        driver.STATIONS["stop-then-work"] = stop_then_work
+        self.set_state(STEP="stop-then-work")
+        self.drive()
+        self.assertEqual((self.trace(), self.calls()), (["t", "report"], []), self.output)
+        self.assertEqual(self.stopped(), ("stopped", "done"))
+
+    def test_the_report_can_start_its_own_workers_after_a_stop(self):
+        runbox.request(self.run_dir, "stop")
+        self.set_state(TEST_REPORT_WORKS="yes", TEST_REPORT_TURNS=2)
+        self.drive()
+        self.assertEqual((self.trace(), len(self.calls())), (["report", "report"], 2), self.output)
+        self.assertEqual(self.stopped(), ("stopped", "done"))
+
+    def test_a_stop_stays_requested_until_the_report_ends_the_run_or_asks_something(self):
+        self.set_state(STEP="done")
+        cases = [("done", False), ("needs-user", False), ("error", True), ("fatal", True)]
+        for reason, kept in cases:
+            with self.subTest(reason=reason):
+                runbox.request(self.run_dir, "stop")
+                d = driver.Driver(self.state)
+                d.read_inbox()
+                with unittest.mock.patch.dict(driver.STATIONS, {"report": lambda _d: (_ for _ in ()).throw(
+                        driver.Stop(reason))}):
+                    with self.assertRaises(driver.Stop):
+                        d.where()
+                self.assertEqual(d.stop_requested, kept)
+                d.stop_requested = False
+
+    def test_a_stop_request_survives_the_driver_that_read_it(self):
+        self.set_state(STEP="read")
+        proc = self.drive_process()
+        self.wait_until(lambda: (self.record() or {}).get("state") == "running", "the driver")
+        runbox.request(self.run_dir, "stop")
+        self.wait_until(lambda: "read" in self.trace(), "the driver to read the request")
+        proc.kill()
+        proc.wait(timeout=10)
+        self.drive()
+        self.assertEqual(self.trace(), ["read", "report"], self.output)
+        self.assertEqual(self.stopped(), ("stopped", "done"))
+
+    def test_a_bad_record_met_as_a_worker_is_about_to_start_stops_the_driver(self):
+        def bad_then_work(d):
+            bad = d.run_dir / "inbox" / "0001.json"
+            bad.parent.mkdir(exist_ok=True)
+            bad.write_text('{"v": 1, "n"', encoding="utf-8")
+            driver.STATIONS["t"](d)
+
+        driver.STATIONS["bad-then-work"] = bad_then_work
+        self.set_state(STEP="bad-then-work")
+        self.drive()
+        self.assertEqual(self.stopped(), ("stopped", "error"), self.output)
+        self.assertEqual(self.items(), [("ERROR", [f"BAD_RECORD {self.run_dir / 'inbox' / '0001.json'}"])])
+        self.assertEqual(self.calls(), [])
 
 
 class PluginVersion(unittest.TestCase):
