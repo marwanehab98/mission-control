@@ -16,8 +16,8 @@ each time. A route that goes on into the task loop or the final checks (a result
 RUN_QUEUE) hands that call to Driver.then instead of making it.
 
 Status lines it emits (outbox items, through the driver):
-  SAY <text>                       a task merged, the plan approved and where to follow it, a pause the user replied,
-                                   or what a script said that does not stop the run (base-drift.sh, remove-impl,
+  SAY <text>                       the plan approved and where to follow it, a pause the user replied, or what a
+                                   script said that does not stop the run (base-drift.sh, remove-impl,
                                    costs.py, git branch -d)
   RELAY <path>, NOTIFY <path>      a file the Flight Director wrote, as its path; no file it wrote is rewritten
   PROMPT <file> <word>...          a loop's question as it wrote it, or one of the driver's own (driver.ask)
@@ -928,35 +928,14 @@ def station_setup(driver_):
 # -- the task loop and the final checks ("The task loop" and "The final checks" in references/driver.md)
 
 def _loop_call(driver_, source, advance, again):
-    """One call of the task loop or the final checks, advance(events, moved), and the routing of its status. Each task
-    the call merged is said and logged before the status is routed, also when the call ends without one because the
-    driver stops before a worker starts."""
+    """One call of the task loop or the final checks, advance(events, moved), and the routing of its status. A task the
+    call merged needs no word from the driver: the loop's own "merged" line in progress.log is the milestone wait shows."""
     moved = driver_.state().get("DOCS_MOVED") == "yes"
-    printed = []
-
-    def body(events):
-        nonlocal printed
-        printed = events
-        return advance(events, moved)
-
-    try:
-        code, line, _ = common.call(body)
-    finally:
-        _say_merged(driver_, printed)
+    code, line, _ = common.call(lambda events: advance(events, moved))
     if moved:
         driver_.state().set(DOCS_MOVED=None)  # after the call, as design_advance does
     driver_.read_inbox()  # a loop has returned to the driver
     route(driver_, source, code, line, again=again)
-
-
-def _say_merged(driver_, events):
-    """Each MERGED <id> <head> a loop call printed: said to the user, and a line of the mission log."""
-    for event in events:
-        words = event.split()
-        if words[:1] == ["MERGED"] and len(words) == 3:
-            text = f"Merged task {words[1]} at {words[2]}."
-            driver_.say(text)
-            driver_.state().log(text)
 
 
 def task_advance(driver_, director_result=None, reply_word=None, answer_path=None):

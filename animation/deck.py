@@ -18,7 +18,8 @@ prune), or the run is done and nobody has looked at the page for DONE_LINGER sec
 its run for long, even where nothing stops a background command when the session that started it ends. A deck that
 autopilot.py start starts is detached, so no session ends it: it is given an idle exit as well (play.py
 --idle-exit), and closes once no driver holds the run and no page has been open for that long. The next start begins
-a new one."""
+a new one. Both count from the later of the last look and the moment the deck first saw the run done or its driver
+gone, so a deck nobody watched while the run worked still stays up for the link in the message that stopped it."""
 import hashlib
 import json
 import os
@@ -35,7 +36,7 @@ import runbox  # noqa: E402
 NAME = "Observation deck"
 PORT_FILE = "observation-deck.port"
 HOST = "127.0.0.1"  # served to this machine only; the link says localhost
-DONE_LINGER = 600   # seconds a finished run's deck stays up after the last look at its page
+DONE_LINGER = 600   # seconds a finished run's deck stays up after the last look at its page, or after it ended
 TAKEN_GRACE = 2.0   # seconds the deck on a port just found taken has to answer: it may not be listening yet
 # Players on this machine are asked directly: urlopen would send the request to an HTTP_PROXY, even for 127.0.0.1.
 _DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -132,15 +133,23 @@ def run_over(run_dir, hub, idle_exit=None):
         return True
     if hub.viewers > 0:
         return False
-    unwatched = time.monotonic() - hub.looked
+    now = time.monotonic()
     # The driver is looked for last, and only once nobody has looked for long enough: looking takes its lock a moment.
-    if idle_exit is not None and unwatched > idle_exit and runbox.driver_pid(run_dir) is None:
-        return True
+    if idle_exit is not None and now - hub.looked > idle_exit:
+        if runbox.driver_pid(run_dir) is None:
+            hub.free_since = hub.free_since or now
+            if now - max(hub.looked, hub.free_since) > idle_exit:
+                return True
+        else:
+            hub.free_since = None
     try:
         done = json.loads((run_dir / "state.json").read_text(encoding="utf-8")).get("PHASE") == "done"
     except (OSError, ValueError, AttributeError):
         return False
-    return done and unwatched > DONE_LINGER
+    if not done:
+        return False
+    hub.done_since = hub.done_since or now
+    return now - max(hub.looked, hub.done_since) > DONE_LINGER
 
 
 def taken_by_this_run(port, run_dir):

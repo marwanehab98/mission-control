@@ -423,7 +423,7 @@ class Driver:
         picks = " ".join(f"{role.lower()}={r.get(f'ROLE_{role}')}" for role in ("DIRECTOR", "SAFETY", "CREW"))
         with (self.run_dir / "handovers.md").open("a", encoding="utf-8") as f:
             f.write(_one_line(f"{_now_iso()} {old} -> {new}; {picks}; STEP={r.get('STEP', '')}") + "\n")
-        r.log(f"hand-over: {old} -> {new}")
+        # Not in progress.log: a session label means nothing to the user there, and the line would wake wait.
 
     # -- before a worker starts
 

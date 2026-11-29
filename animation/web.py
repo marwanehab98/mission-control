@@ -124,6 +124,10 @@ class Hub:
         self.version = version()
         self.viewers = 0
         self.looked = time.monotonic()
+        # When the deck first saw its run done, and its driver gone (deck.run_over): a linger counts from the later of
+        # these and the last look, so an unwatched deck stays up for the link in the message that stopped the run.
+        self.done_since = None
+        self.free_since = None
 
     def publish(self, frame):
         payload = json.dumps({"v": self.version, "c": frame.caption, "p": base64.b64encode(frame.pixels).decode("ascii")})

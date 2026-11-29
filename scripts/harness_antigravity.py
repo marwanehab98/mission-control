@@ -38,8 +38,12 @@ class AntigravityAdapter(Adapter):
         return now + overload_retry if "overloaded_error" in text.lower() else None
     # A command run in an agy session is a descendant of the agy process (live 2026-11-26, 1.5.18, an interactive
     # session; a -p worker's too: common.py stops them through it). No variable is known to be set by agy for its
-    # commands: ANTIGRAVITY_* and AGY_* are settings a user exports.
+    # commands: other ANTIGRAVITY_* and AGY_* names are settings a user exports. The Antigravity IDE's agent runs its
+    # commands under antigravity -> language_server -> bash, with no agy among them, and sets these two for them
+    # (seen live in an Antigravity session, 2026-11-29); "antigravity" is no session process, since a plain IDE
+    # terminal runs under it too.
     session_procs = ("agy",)
+    session_env = ("ANTIGRAVITY_AGENT", "ANTIGRAVITY_CONVERSATION_ID")
     env_keep = (r"^GEMINI_", r"^ANTIGRAVITY_", r"^AGY_", r"^GOOGLE_CLOUD_PROJECT$", r"^GOOGLE_API_KEY$", r"^GOOGLE_GENAI_")
     provider_env = (("AGY_ADC_AUTH", r"^(GOOGLE_|GCLOUD_|CLOUDSDK_)"),)
     cumulative_usage = True  # live run 2026-11-23: a resumed turn reported turns=2 and the first turn's tokens too
