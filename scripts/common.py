@@ -915,16 +915,18 @@ class ConversationLost(tuple):
     kept open). Equal to the plain tuple."""
 
 
-def overload_retry_seconds():
-    """The seconds after which a worker held up by an overloaded service is retried."""
+def overload_retry_seconds(state=None):
+    """The seconds after which a worker held up by an overloaded service is retried: the environment's
+    OVERLOAD_RETRY_SECONDS, else the run's state (check_settings accepts it there), else the default."""
     import runbox
-    return runbox.setting("OVERLOAD_RETRY_SECONDS", {}, os.environ)
+    return runbox.setting("OVERLOAD_RETRY_SECONDS", state or {}, os.environ)
 
 
-def usage_limit(harness, text, now=None, rate_event=None):
-    """The UsageLimit (line, resets_at) the harness's adapter finds in text, or None when text is no usage limit."""
+def usage_limit(harness, text, now=None, rate_event=None, state=None):
+    """The UsageLimit (line, resets_at) the harness's adapter finds in text, or None when text is no usage limit.
+    state: the run's state, for its OVERLOAD_RETRY_SECONDS."""
     return get_adapter(harness).usage_limit(text, time.time() if now is None else now, rate_event,
-                                            overload_retry=overload_retry_seconds())
+                                            overload_retry=overload_retry_seconds(state))
 
 
 def _drain_chunks(stream, tag, out_q):
@@ -1049,7 +1051,9 @@ class WorkerRunner:
         (cost: the process's latest total_cost_usd, not the two-decimal text). A record is "tokens,turns,secs" with
         ",cost" after it when a cost was reported (readers of the three-field form ignore the fourth). A conversation
         whose previous turn left no cost in its record (it ran before costs were recorded) cannot be split: its
-        first resumed turn logs the running total."""
+        first resumed turn logs the running total. A running total only grows, so the record keeps each field's
+        highest value: a resumed turn that ends in an error reports no usage (or a cost of 0), and writing that over
+        the record would make the next turn log the whole conversation as its own share."""
         cost = cost if isinstance(cost, (int, float)) and not isinstance(cost, bool) else None
         if not conv_id or not self.r.get("RUN_DIR"):
             return
@@ -1071,6 +1075,7 @@ class WorkerRunner:
                     stats[field] = now[k] - prev[k]
             if isinstance(now["secs"], int) and isinstance(prev.get("secs"), int) and now["secs"] >= prev["secs"]:
                 stats["model_time"] = f"{now['secs'] - prev['secs']}s"
+        prev_cost = None
         if getattr(adapter, "cumulative_cost", False) and cost is not None and len(saved) > 3:
             try:
                 prev_cost = float(saved[3])
@@ -1078,7 +1083,14 @@ class WorkerRunner:
                 prev_cost = None
             if prev_cost is not None and 0 <= prev_cost <= cost:
                 stats["cost"] = f"${cost - prev_cost:.2f}"
-        totals[conv_id] = ",".join("" if now[k] is None else str(now[k]) for k in ("tokens", "turns", "secs")) + (
+        keep = dict(now)
+        if adapter.cumulative_usage:
+            for k in keep:
+                if isinstance(prev.get(k), int) and not (isinstance(now[k], int) and now[k] >= prev[k]):
+                    keep[k] = prev[k]
+        if prev_cost is not None and prev_cost > cost:
+            cost = prev_cost
+        totals[conv_id] = ",".join("" if keep[k] is None else str(keep[k]) for k in ("tokens", "turns", "secs")) + (
             "" if cost is None else f",{cost!r}")
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -1503,7 +1515,7 @@ class WorkerRunner:
                 since = [(kind, text) for t, kind, text in recent if t >= last_turn - RECENT_MARGIN]
                 recent_errors = error_text("".join(x for k, x in since if k == "out").splitlines(),
                                            "".join(x for k, x in since if k == "err"))
-                limit = usage_limit(harness, recent_errors, rate_event=stream_acc.get("rate_event"))
+                limit = usage_limit(harness, recent_errors, rate_event=stream_acc.get("rate_event"), state=self.r.s)
                 if limit:
                     # Held up by a usage limit since its latest activity, not stuck: the caller's usage handling.
                     finish_log("usage limit")
@@ -1573,15 +1585,18 @@ class WorkerRunner:
                         pair_text=pair_text,
                         mcp=mcp,
                     )
-                limit = usage_limit(harness, errors, rate_event=stream_acc.get("rate_event"))
+                # No result, but the stream may have named the conversation (its init event): hand it back, as a
+                # timeout does, so the work can be resumed in it.
+                seen = stream_acc.get("conversation_id") or conversation_id or ""
+                limit = usage_limit(harness, errors, rate_event=stream_acc.get("rate_event"), state=self.r.s)
                 if limit:
                     finish_log("usage limit")
-                    return self._usage_result(limit, errors, harness, pair_text, label or tag, "")
+                    return self._usage_result(limit, errors, harness, pair_text, label or tag, seen)
                 if conversation_id and RESUME_ERR_RE.search(errors):
                     finish_log("resume failed")
                     return ("resume_failed", errors[:800], "", "")
                 finish_log(f"stopped rc={proc.returncode}")
-                return ("stopped", f"{exe} exited {proc.returncode}: {combined[:800]}", "", "")
+                return ("stopped", f"{exe} exited {proc.returncode}: {combined[:800]}", "", seen)
 
             stats.update(envelope_stats(results or data))
             rc = 0 if stopped_after_result else proc.returncode
@@ -1592,7 +1607,7 @@ class WorkerRunner:
 
             if not env["ok"]:
                 detail = env["detail"]
-                limit = usage_limit(harness, detail, rate_event=stream_acc.get("rate_event"))
+                limit = usage_limit(harness, detail, rate_event=stream_acc.get("rate_event"), state=self.r.s)
                 if limit:
                     finish_log("usage limit")
                     return self._usage_result(limit, detail, harness, pair_text, label or tag, conv_id)
