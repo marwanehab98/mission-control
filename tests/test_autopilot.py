@@ -676,7 +676,8 @@ class Attaching(AutopilotBase):
         lines = self.wait()
         self.assertEqual(lines[-1], "RELAY /r/001-to-user.md")
         self.assertNotIn("a note", lines)
-        self.assertIn("hand-over:", "\n".join(lines[:-1]))  # the new driver's record of it
+        self.assertNotIn("hand-over", "\n".join(lines))  # recorded in handovers.md, not shown to the user
+        self.assertEqual(len((self.run_dir / "handovers.md").read_text(encoding="utf-8").splitlines()), 1)
         self.assertEqual(self.wait(), ["IDLE"])
 
     def test_attach_never_skips_what_was_not_delivered_yet(self):
