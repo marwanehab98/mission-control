@@ -1,10 +1,12 @@
-"""Wait for news worth a turn from the long call running on a run, for the Capsule Communicator to show the user.
+"""Wait for news worth a turn from the long call running on a run.
 
 Usage:
   python3 -I watch.py --state <RUN_DIR>/state.json [--wait 300] [--batch 20]
 
-The Capsule Communicator starts this in the background next to the call, and its harness wakes it when this script
-exits. Every wake-up is a model turn, so the script exits only when:
+A session no longer runs this: it follows a run with autopilot.py wait, which formats progress.log with this module's
+functions and holds the same .watch.lock, so only one of the two follows a run at a time. This script still works
+from a terminal. It was made for a session that its harness wakes when the script exits, where every wake-up is a
+model turn, so it exits only when:
   - a task merged, or something did not go the routine way (a failed gate, a reviewer verdict other than PASS, an
     escalation, a worker that stopped, timed out or was interrupted, any milestone not listed as routine in ROUTINE), and --batch
     more seconds have passed for lines that follow;

@@ -1,11 +1,13 @@
 """The observation deck of one run: the web player on a port of its own, and the link to it.
 
-The Capsule Communicator runs two commands per session (references/capsule-communicator.md, "Observation deck"):
-  play.py --link <RUN_DIR>   picks the port, saves it in <RUN_DIR>/observation-deck.port and prints the one line to
-                             show the user: a Markdown link named "Observation deck" to http://localhost:<port>.
-                             With --pill (Antigravity), and while the side pane (pane.py) is up, the link opens
-                             that pane instead: sidecar://<plugin>/observation_deck/
-  play.py --deck <RUN_DIR>   serves the run's animation on that port until it is stopped (started in the background)
+Two commands per run (references/capsule-communicator.md, "Observation deck"):
+  play.py --link <RUN_DIR>   the Capsule Communicator runs it: it picks the port, saves it in
+                             <RUN_DIR>/observation-deck.port and prints the one line to show the user: a Markdown link
+                             named "Observation deck" to http://localhost:<port>. With --pill (Antigravity), and while
+                             the side pane (pane.py) is up, the link opens that pane instead:
+                             sidecar://<plugin>/observation_deck/
+  play.py --deck <RUN_DIR>   serves the run's animation on that port until it is stopped; autopilot.py start starts it,
+                             detached, never the session
 The port is picked before the player starts because nobody reads a background command's output until it ends.
 A run resumed while its deck is still up keeps its link: --link prints it again and --deck ends at once. So do all
 but one of the decks started for a run at the same moment: the first to save a port wins (claim_port), and a deck
