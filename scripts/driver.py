@@ -49,7 +49,8 @@ Questions: the newest outbox item that awaits an answer is the question the run 
 answer on (DELIVERED_ANSWER); an older one still unanswered was given up, since a driver stops at every question it
 asks. runbox.open_question is not enough here: it leaves out a question as soon as the inbox answers it, which is just
 when the answer is to be handed on. An answer goes to PROMPTS[DRIVER_PROMPT] when the driver asked the question itself
-(Driver.ask), else to Driver.deliver.
+(Driver.ask), else to Driver.deliver. An answer may be a `taken-over` item the driver wrote itself when a fallback took
+a relay over (stations.rule_fallback_first); it hands nothing on.
 
 State keys it writes: STATE_VERSION; INBOX_POS; PENDING_MESSAGES (the paths of messages not yet sent, separated by
 spaces and quoted as shell words, since a run folder's path may contain a space: pending_messages reads them);
@@ -399,6 +400,10 @@ class Driver:
                 changes.update(USAGE_WAIT_UNTIL=None, LIMIT_RETRY=None)
         elif kind == "fallback":
             changes["FALLBACK_REQUESTED"] = "yes"
+        elif kind == "taken-over":
+            # The driver wrote this itself (stations.rule_fallback_first) when a fallback took a relay over, and the
+            # relay already counts as answered (DELIVERED_ANSWER): reading it only moves INBOX_POS.
+            pass
         r.set(**changes)
 
     def _record_hand_over(self, r, old, new):

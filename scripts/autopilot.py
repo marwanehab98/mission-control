@@ -9,7 +9,8 @@ Usage: python3 -I autopilot.py <subcommand> --state <RUN_DIR>/state.json [...]
   reply --file <path> | --word <word> | --landed <result>...
                                answers the open question, then does what start does: a RELAY with a file the session
                                wrote in RELAY_DIR, a PROMPT with one of its words, a LANDING with pr=<url>,
-                               merged-local or kept, each after <repo>: in a multi-repo run
+                               merged-local or kept, each after <repo>: in a multi-repo run; a `reply --file` to a
+                               relay a fallback took over writes a `message` item instead, then as start
   message --file <path>        queues a user message that answers nothing, a file in RELAY_DIR; starts no driver
   after-limit continue|stop    queues what the run is to do after a usage limit
   attach                       makes this session the one that follows the run: the wait of the session that followed
@@ -25,7 +26,8 @@ Usage: python3 -I autopilot.py <subcommand> --state <RUN_DIR>/state.json [...]
 While a driver runs, none of them writes state.json. A request reaches the driver as an item in the run folder's inbox,
 which it takes up at its next read of it. wait writes only .listener, .outbox.pos and .wait.pos (and holds
 .watch.lock, so that wait and watch.py never run together). A delivery by wait, attach's take-over and reply's check
-and answer each happen under .session.lock, so that none comes in the middle of another.
+and answer each happen under .session.lock, so that none comes in the middle of another; so does the driver's take-over
+of a relay, when a fallback is asked for (stations.rule_fallback_first).
 
 The last line of stdout is the status; earlier lines are notes. A path with a space is in double quotes.
   start   STARTED <pid>                     a driver was started
@@ -96,7 +98,6 @@ DRIVER_LOG_LIMIT = 5 * 1024 * 1024  # a larger driver.log is set aside as driver
 DECK_IDLE_EXIT = 3600  # the idle exit, in seconds, of the deck start starts (play.py --idle-exit)
 TICK = 0.5  # seconds between wait's looks at the run
 BEAT_EVERY = 5  # seconds between wait's beats in .listener
-SESSION_LOCK = ".session.lock"  # see session_lock
 FILE_KINDS = ("NOTIFY", "RELAY", "PROMPT", "LANDING", "DONE", "FATAL")  # their first argument is a file's path
 ANSWER_WITH = {"RELAY": "--file", "PROMPT": "--word", "LANDING": "--landed"}  # how reply answers each question
 LANDED = re.compile(r"pr=\S+|merged-local|kept")  # one result of reply --landed, after <repo>: in a multi-repo run
@@ -128,8 +129,9 @@ def session_label():
 def session_lock(run_dir):
     """The lock a session command holds while it checks and writes what another may be changing at the same moment: a
     wait's delivery and attach's take-over, so that an attach comes wholly before a delivery or after it; and a
-    reply's check and its answer, so that two replies at the same moment answer a question once."""
-    return common._FileLock(run_dir / SESSION_LOCK)
+    reply's check and its answer, so that two replies at the same moment answer a question once. The driver takes it
+    too, when a fallback takes a relay over (stations.rule_fallback_first)."""
+    return common._FileLock(run_dir / runbox.SESSION_LOCK)
 
 
 # ---------------------------------------------------------------- start
@@ -395,14 +397,21 @@ def not_in_relay(given):
 
 
 def checked_answer(state_path, ns):
-    """What reply was given, checked against the open question: (the question, the request's kind, its args)."""
+    """What reply was given, checked against the open question: (the question, the request's kind, its args). A relay
+    that a fallback took over (the driver's taken-over item answers it) has no conversation waiting for an answer, so
+    the file the user gives for it is a message, which the fallback Flight Director takes up; a word or a landing
+    result answers nothing that is open."""
     run_dir = state_path.parent
     question = driver.newest_question(run_dir)  # an older one still unanswered was given up
     if question is None:
         raise Rejected("no question is open")
-    if runbox.answer_for(run_dir, question["n"]) is not None:
+    answer = runbox.answer_for(run_dir, question["n"])
+    taken_over = answer is not None and answer["kind"] == "taken-over"
+    if answer is not None and not taken_over:
         raise Rejected("the question is answered already")
     option = "--file" if ns.file is not None else "--word" if ns.word is not None else "--landed"
+    if taken_over and option != "--file":
+        raise Rejected("no question is open")
     wanted = ANSWER_WITH[question["kind"]]
     if option != wanted:
         raise Rejected(f"the open question is a {question['kind']}: answer it with reply {wanted}")
@@ -410,7 +419,7 @@ def checked_answer(state_path, ns):
         path = relay_file(read_state(state_path), ns.file)
         if path is None:
             raise Rejected(not_in_relay(ns.file))
-        return question, "reply-file", [path]
+        return question, "message" if taken_over else "reply-file", [path]
     if option == "--word":
         words = (question.get("args") or [])[1:]  # after the prompt's file
         if ns.word not in words:
@@ -448,7 +457,8 @@ def cmd_reply(state_path, ns):
     try:
         with session_lock(run_dir):
             question, kind, args = checked_answer(state_path, ns)
-            runbox.request(run_dir, kind, args, session=label, answers=question["n"])
+            # A message answers nothing: the relay it was given for was taken over already.
+            runbox.request(run_dir, kind, args, session=label, answers=None if kind == "message" else question["n"])
     except Rejected as why:
         return [one_line(f"REJECTED {why}")]
     return [start(state_path)]

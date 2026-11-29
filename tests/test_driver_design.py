@@ -1053,6 +1053,29 @@ class SwitchAndAttach(DesignBase):
         self.assert_the_fallback_took_over(relay, again, asked)
         self.assertEqual([item["kind"] for item in self.inbox()], ["taken-over", "fallback"])
 
+    def test_the_item_is_written_before_the_relay_counts_as_answered(self):
+        # A driver stopped between the two (here by a signal, as the relay is set down as answered) leaves the request,
+        # the relay and its item. The next one finds the item, writes no second, and starts the same fallback.
+        relay = self.stopped_at_a_relay()
+        asked = self.outbox()[-1]["n"]
+        runbox.request(self.run_dir, "fallback", session="test")
+        real = common.Run.set
+
+        def stopped_by_a_signal(run, **values):
+            if "DELIVERED_ANSWER" in values:
+                raise common.Interrupted("SIGTERM")
+            return real(run, **values)
+
+        with unittest.mock.patch.object(common.Run, "set", stopped_by_a_signal):
+            self.drive()
+        self.assertEqual(self.stopped(), ("stopped", "paused"), self.output)
+        self.assertEqual([item["kind"] for item in self.inbox()], ["fallback", "taken-over"])
+        self.assertEqual((self.st("FALLBACK_REQUESTED"), self.st("DELIVERED_ANSWER")), ("yes", None))
+        again = self.fallback_that_asks_again()
+        self.drive()
+        self.assert_the_fallback_took_over(relay, again, asked)
+        self.assertEqual([item["kind"] for item in self.inbox()], ["fallback", "taken-over"])
+
     def test_a_relay_taken_over_and_reached_again_hands_nothing_on(self):
         # The same kill, and the next driver no longer meets the rule that takes a relay over (no fallback is asked
         # for any more, say a stop was read): the item is the answer the question rule finds, and nothing is handed on.
@@ -1080,6 +1103,7 @@ class SwitchAndAttach(DesignBase):
                 self.assertEqual(self.stopped(), ("stopped", "needs-user"), self.output)
                 self.assertEqual([(kind, args[1:]) for kind, args in self.items()], [("PROMPT", ["retry", "stop"])])
         self.assertEqual(self.calls(), [])
+        self.assertEqual([item["kind"] for item in self.inbox()], ["fallback"])  # only a relay is taken over
         self.answer("reply-word", "retry")
         self.behave({"do": "response", "text": "RESULT: RESUMED\n", "conv_id": "dir_2"},
                     {"do": "response", "text": f"RESULT: RELAY {self.relay_file()}\n", "conv_id": "dir_2"})

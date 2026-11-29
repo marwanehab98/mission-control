@@ -627,12 +627,12 @@ def rule_message(driver_):
 
 def rule_fallback_first(driver_):
     """Rule 3: a fallback asked for in the design phase is the driver's next action, ahead of an open relay, which is
-    the usual reason to ask for one. The fallback takes that relay over, so the relay counts as answered
-    (DELIVERED_ANSWER). The fallback's input names it (OPEN_RELAY stays), and the fallback reads the user's answer in
-    RELAY_DIR if there is one. A waiting prompt is not taken over: the third fallback in a row asks one, which every
-    start would then ask again without ever reading the reply. Nor does a fallback start during a usage wait or at a
-    usage prompt: it would run on the same sign-in as the limited call and meet the same limit. rule_fallback takes
-    what this rule leaves."""
+    the usual reason to ask for one. The fallback takes that relay over: an inbox item answers it (when none does yet),
+    so the session no longer sees it as open, and the relay counts as answered (DELIVERED_ANSWER). The fallback's input
+    names it (OPEN_RELAY stays), and the fallback reads the user's answer in RELAY_DIR if there is one. A waiting prompt
+    is not taken over: the third fallback in a row asks one, which every start would then ask again without ever
+    reading the reply. Nor does a fallback start during a usage wait or at a usage prompt: it would run on the same
+    sign-in as the limited call and meet the same limit. rule_fallback takes what this rule leaves."""
     if not driver_.fallback_requested:
         return False
     r = driver_.state()
@@ -642,8 +642,15 @@ def rule_fallback_first(driver_):
     if question is not None:
         if question["kind"] != "RELAY":
             return False
-        # Nothing else is written: a driver killed before the fallback's call returns leaves the request and
-        # OPEN_RELAY, so the next one starts the same fallback.
+        # reply checks that no inbox item answers the relay, and writes its answer, under this lock. So either its
+        # answer comes first, and the fallback reads the file the session wrote in RELAY_DIR before it ran reply, or the
+        # item comes first, and a reply after it is queued as a message (autopilot.checked_answer): no answer is lost,
+        # and none is sent twice.
+        with common._FileLock(driver_.run_dir / runbox.SESSION_LOCK):
+            if runbox.answer_for(driver_.run_dir, question["n"]) is None:
+                runbox.request(driver_.run_dir, "taken-over", session="driver", answers=question["n"])
+        # The item comes before DELIVERED_ANSWER: a driver killed between the two leaves the request, the relay and its
+        # item, and the next one finds the item, writes no second, and starts the same fallback.
         r.set(DELIVERED_ANSWER=question["n"])
     director_failed(driver_)
     return True
@@ -1425,5 +1432,12 @@ def _deliver_landing(driver_, question, answer):
     _landed(driver_, answer.get("args") or [])
 
 
+def _deliver_taken_over(driver_, question, answer):
+    """The relay's answer is the item this driver wrote when a fallback took the relay over (rule_fallback_first). A
+    driver killed after it wrote the item and before it set DELIVERED_ANSWER reaches the question rule with it when the
+    next start no longer meets that rule. The Flight Director that asked is gone, so there is nothing to hand on."""
+    driver_.state().log("a relay a fallback took over needs no answer")
+
+
 driver.DELIVERIES.update({("RELAY", "reply-file"): _deliver_relay, ("PROMPT", "reply-word"): _deliver_prompt,
-                          ("LANDING", "landed"): _deliver_landing})
+                          ("LANDING", "landed"): _deliver_landing, ("RELAY", "taken-over"): _deliver_taken_over})

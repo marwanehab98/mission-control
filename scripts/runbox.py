@@ -33,8 +33,12 @@ from pathlib import Path
 RECORD_V = 1
 OUTBOX_KINDS = ("SAY", "NOTIFY", "RELAY", "PROMPT", "SWITCH", "LANDING", "DONE", "FATAL", "ERROR")
 AWAITING_KINDS = ("RELAY", "PROMPT", "LANDING")  # the user must answer these
-INBOX_KINDS = ("reply-file", "reply-word", "landed", "message", "after-limit", "stop", "fallback", "attach")
+# taken-over is the one kind the driver writes itself, when a fallback takes a relay over
+# (stations.rule_fallback_first): it answers the relay, so that the session no longer sees it as open.
+INBOX_KINDS = ("reply-file", "reply-word", "landed", "message", "after-limit", "stop", "fallback", "attach",
+               "taken-over")
 STOP_REASONS = ("needs-user", "done", "paused", "unattended", "limit", "error", "fatal")  # driver.json's "reason"
+SESSION_LOCK = ".session.lock"  # the session commands and the driver's take-over of a relay share this lock
 READ_GRACE, READ_RETRY = 2.0, 0.1  # seconds a record that does not parse is taken to be still on its way
 _RECORD_NAME = re.compile(r"([0-9]{4,})\.json")
 
