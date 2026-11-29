@@ -10,8 +10,12 @@ The session never runs a loop script or `run_director.py` itself. It reads what 
 
 1. checks the settings (`LISTEN_GRACE`, `WAIT_HOLD`, `USAGE_WAIT_MAX`, `USAGE_RESET_MARGIN`, `OVERLOAD_RETRY_SECONDS`); a bad one is `ERROR BAD_SETTING`;
 2. adds 1 to `DRIVER_CRASHES` when `driver.json` still says `running`: the driver before it ended without saying why;
-3. adopts a 1.6.0 run (below), records itself in `driver.json` and reads the inbox;
-4. when `DRIVER_CRASHES` has reached 2 and no question waits, asks its own prompt `crash` instead of running on: "The run's driver stopped unexpectedly twice in a row, so it was not started a third time. Its log is <log>. If this follows every start, your harness may be stopping background processes. Reply "retry" to start it again, or "stop" to end the run." `retry` sets `DRIVER_CRASHES=0` and carries on; `stop` goes to the report.
+3. adopts a 1.6.0 run (below);
+4. records the conversation of a worker that did not settle where it is resumed from. A pause or a kill leaves it in `WORKER_CONV`. Every new worker's start clears `WORKER_CONV` and `WORKER_TAG`. A new worker may start before the interrupted work goes on: a test launch (rule 2 of "Where the run is", or the task loop's after a switch of picks) or a waiting message's job (rule 11). So the driver does this before any worker starts. A key that already holds a conversation stays as it is:
+   - `IMPL_CONVERSATION_ID_<id>`, when the current task `<id>` is in its implement or fix round and `WORKER_TAG` is the round's tag, or that tag with `-resume`;
+   - `DIRECTOR_CONVERSATION_ID`, when `STEP` is `2 design`, `WORKER_TAG` starts with `director-` and `ROLE_DIRECTOR` is `DIRECTOR_PAIR`. A conversation of another pick is left out, because `switch.py` drops it.
+5. records itself in `driver.json` and reads the inbox;
+6. when `DRIVER_CRASHES` has reached 2 and no question waits, asks its own prompt `crash` instead of running on: "The run's driver stopped unexpectedly twice in a row, so it was not started a third time. Its log is <log>. If this follows every start, your harness may be stopping background processes. Reply "retry" to start it again, or "stop" to end the run." `retry` sets `DRIVER_CRASHES=0` and carries on; `stop` goes to the report.
 
 When it stops, it records why in `driver.json`: `needs-user` (it asked the user something, or a question is still unanswered), `done`, `paused` (a signal; its worker is stopped first), `unattended`, `limit`, `error` or `fatal`.
 
@@ -100,7 +104,7 @@ A driver that starts at `2 design` with no saved result first resumes the interr
 - `ROLE_DIRECTOR` is `DIRECTOR_PAIR`, the pair that conversation was started on, which every `start` and `send` records (a `start` also drops the conversation it replaces);
 - `DIRECTOR_RESUMED` is not `<LAST_JOB>:<LAST_JOB_INPUT>`: a job's resume is tried once. A resume held back before its worker started ("Before a worker starts") was not tried.
 
-It sets `DIRECTOR_CONVERSATION_ID`, builds the job's spec as a `send` does, and writes `<that spec's name>-resumed.txt` next to it: the line "You were interrupted while working on this job. Carry on with it.", an empty line and the spec. That file becomes `LAST_DIRECTOR_SPEC` (so a retry after a usage limit repeats it) and is sent. `LOST` or `FAILED` is "A failed Flight Director call", and so is a driver that finds nothing to resume. A driver paused by a signal during a `start` keeps `WORKER_CONV`, so the next driver resumes that conversation as it does after a kill.
+It sets `DIRECTOR_CONVERSATION_ID`, builds the job's spec as a `send` does, and writes `<that spec's name>-resumed.txt` next to it: the line "You were interrupted while working on this job. Carry on with it.", an empty line and the spec. That file becomes `LAST_DIRECTOR_SPEC` (so a retry after a usage limit repeats it) and is sent. `LOST` or `FAILED` is "A failed Flight Director call", and so is a driver that finds nothing to resume. A driver paused by a signal during a `start` keeps `WORKER_CONV`, so the next driver resumes that conversation as it does after a kill. A test launch the next driver makes first does not lose it ("When a driver starts").
 
 ### The design loop (`run_design ...`)
 
@@ -235,7 +239,7 @@ The file of a `PROMPT` is printed unquoted, so a run folder with a space in its 
 
 ### A Crew round that was interrupted
 
-A task found in its implement or fix round (the call or driver before this one ended while the Crew's worker ran, or was about to), and a `retry` at the usage-limit prompt of such a round, the driver's own retry included, keep the worktree as it is: nothing is discarded. The loop resumes the round's conversation (`IMPL_CONVERSATION_ID_<id>`, or `WORKER_CONV` when `WORKER_TAG` is the round's) with a message that says why it was interrupted, once for each round (`RESUMED_ROUND_<id>`) and only while the task's pair is unchanged. Otherwise, or when the resume fails, a new worker gets the round's spec. When a worker of the round had started or the worktree has uncommitted changes, that spec ends with a hand-over note of at most 4000 characters built from git and `progress.log` (`<RUN_DIR>/specs/<id>-handoff-<n>.md`, framed by `references/templates/handoff.txt`). Reviewers and commit rounds are not resumed this way: a reviewer is started fresh with the tree put back to the reviewed commit.
+A task found in its implement or fix round (the call or driver before this one ended while the Crew's worker ran, or was about to), and a `retry` at the usage-limit prompt of such a round, the driver's own retry included, keep the worktree as it is: nothing is discarded. The loop resumes the round's conversation (`IMPL_CONVERSATION_ID_<id>`, or `WORKER_CONV` when `WORKER_TAG` is the round's) with a message that says why it was interrupted, once for each round (`RESUMED_ROUND_<id>`) and only while the task's pair is unchanged. A starting driver records that `WORKER_CONV` in `IMPL_CONVERSATION_ID_<id>` ("When a driver starts"), so a worker that comes first does not lose it. Otherwise, or when the resume fails, a new worker gets the round's spec. When a worker of the round had started or the worktree has uncommitted changes, that spec ends with a hand-over note of at most 4000 characters built from git and `progress.log` (`<RUN_DIR>/specs/<id>-handoff-<n>.md`, framed by `references/templates/handoff.txt`). Reviewers and commit rounds are not resumed this way: a reviewer is started fresh with the tree put back to the reviewed commit.
 
 ## The final checks' statuses
 
