@@ -469,6 +469,30 @@ class Displays(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    def test_the_deck_says_the_run_waits_while_the_driver_s_own_question_is_open(self):
+        # The driver asks some questions itself (a crash, a lost Flight Director, a usage limit) without setting
+        # WAITING_ON: the boxes say they are open, and the deck only reads them.
+        with tempfile.TemporaryDirectory() as d:
+            run_dir = Path(d)
+            log = run_dir / "progress.log"
+            log.write_text("", encoding="utf-8")
+            (run_dir / "state.json").write_text('{"WAITING_ON": "director"}', encoding="utf-8")
+            follower = sources.Follower(log)
+            self.assertFalse(follower.waiting_on_user())
+            runbox.emit(run_dir, "SAY", "Setting up.")
+            self.assertFalse(follower.waiting_on_user())
+            prompt = runbox.emit(run_dir, "PROMPT", str(run_dir / "prompt.md"), "retry", "stop")
+
+            def files():
+                return {str(f.relative_to(run_dir)): f.read_bytes() for f in run_dir.rglob("*") if f.is_file()}
+            before = files()
+            self.assertTrue(follower.waiting_on_user())
+            self.assertEqual(files(), before)  # looking writes nothing
+            runbox.request(run_dir, "reply-word", ["retry"], answers=prompt)
+            self.assertFalse(follower.waiting_on_user())
+            runbox.emit(run_dir, "RELAY", str(run_dir / "relay.md"))
+            self.assertTrue(follower.waiting_on_user())
+
     def test_the_deck_says_when_the_run_waits_for_the_user(self):
         with tempfile.TemporaryDirectory() as d:
             log = Path(d) / "progress.log"
