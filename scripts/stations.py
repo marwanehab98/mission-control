@@ -165,8 +165,9 @@ def send_job(driver_, job, input):
 
 
 def _director_settled(driver_, line):
-    # WAITING_ON goes too: no job is open now, which rule 11 waits for.
-    driver_.state().set(JOB_RETRIES=0, OPEN_RELAY=None, OPEN_USAGE_PROMPT=None, LAST_DIRECTOR_OP=None,
+    # WAITING_ON goes too: no job is open now, which rule 11 waits for. JOB_RETRIES stays: a result no row takes is
+    # a failure of the job that counts (director_result).
+    driver_.state().set(OPEN_RELAY=None, OPEN_USAGE_PROMPT=None, LAST_DIRECTOR_OP=None,
                         LAST_DIRECTOR_ARG=None, LAST_DIRECTOR_RESULT=None, WAITING_ON=None)
     director_result(driver_, rest_path(result_words(line), 1))
 
@@ -224,6 +225,24 @@ def _resumed(driver_, saved, words):
     send_job(driver_, r.need("LAST_JOB"), r.get("LAST_JOB_INPUT") or "none")
 
 
+def _names_file(words):
+    """Whether the result names an existing file after its word."""
+    path = rest_path(words, 2)
+    return bool(path) and Path(path).is_file()
+
+
+def _names_files(words):
+    """Whether the result names at least one file after its word, and every one exists (PR_READY's title and body,
+    or its multi-repo manifest)."""
+    return len(words) > 2 and all(Path(w).is_file() for w in words[2:])
+
+
+# The words whose result hands a file on (to a loop, the set-up, the session or the user): a result that names no
+# file, or one that is not there, is a result no row takes. Taken, it would go on with nothing: a loop that asked
+# for an answer asks again, for ever, and a report or a landing would show an empty path.
+RESULT_FILES = {"ANSWER": _names_file, "PLAN_APPROVED": _names_file, "PR_READY": _names_files,
+                "REPORT": _names_file}
+
 ANY = object()  # a row for every word: the loop that asked for the job judges the line itself
 # The rows of director_result: (word after RESULT:, where the run must be, action(driver, saved, words)). The first
 # row whose word and place match acts.
@@ -259,13 +278,19 @@ def director_result(driver_, saved):
     words = common.first_words(saved)
     word = words[1] if len(words) > 1 and words[0] == "RESULT:" else ""
     r = driver_.state()
+    if not RESULT_FILES.get(word, lambda words: True)(words):
+        word = ""
+    # A user-message job ends in NOTED; no loop asked for anything else it returns. A fallback's RESUMED leaves
+    # LAST_JOB as it was, so it may come while LAST_JOB is user-message.
+    if r.get("LAST_JOB") == "user-message" and word not in ("NOTED", "RESUMED"):
+        word = ""
     for row_word, where, action in RESULT_ROWS:
         if word and row_word in (word, ANY) and where(r):
-            if row_word != "RESUMED":
-                # The job got somewhere, which ends the fallbacks in a row. A fallback's RESUMED says only that it
-                # read the documents: were it to end them, a job that always loses its Flight Director would never
-                # have the user asked. Nor does a result no row takes, which is a loss itself.
-                r.set(FALLBACKS=0)
+            # The job got somewhere, which ends its failures (JOB_RETRIES) and the fallbacks in a row. A fallback's
+            # RESUMED says only that it read the documents: were it to end the fallbacks, a job that always loses its
+            # Flight Director would never have the user asked. A result no row takes ends neither: it is a failure
+            # itself.
+            r.set(JOB_RETRIES=0, **({} if row_word == "RESUMED" else {"FALLBACKS": 0}))
             action(driver_, saved, words)
             return
     r.log(f"Flight Director result not taken here (STEP={r.get('STEP', '')}): {' '.join(words)[:200]}")
@@ -450,11 +475,14 @@ def rule_saved_result(driver_):
     saved = str(r.get("LAST_DIRECTOR_RESULT") or "")
     words = result_words(saved)
     if words[:1] == ["RESULT"] and Path(rest_path(words, 1)).is_file():
-        r.set(LAST_DIRECTOR_RESULT=None, OPEN_USAGE_PROMPT=None, LAST_DIRECTOR_OP=None, LAST_DIRECTOR_ARG=None,
-              WAITING_ON=None)
+        # As _director_settled: the conversation has gone on, so no relay of it is open, and director_result
+        # settles JOB_RETRIES.
+        r.set(LAST_DIRECTOR_RESULT=None, OPEN_RELAY=None, OPEN_USAGE_PROMPT=None, LAST_DIRECTOR_OP=None,
+              LAST_DIRECTOR_ARG=None, WAITING_ON=None)
         director_result(driver_, rest_path(words, 1))
         return True
     if words[:1] == ["NOTIFY"] and len(words) > 2:
+        r.set(OPEN_RELAY=None)  # as _director_notify
         if not any(item["kind"] == "NOTIFY" and item.get("args") == [words[1]]
                    for item in runbox.outbox_after(driver_.run_dir, 0)):
             driver_.emit("NOTIFY", words[1])
