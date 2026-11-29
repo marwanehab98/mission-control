@@ -99,9 +99,10 @@ PROMPTS = {}
 # to what the Flight Director or a loop asked goes (stations.py fills it).
 DELIVERIES = {}
 # A rule of "where the run is" whose work is a station's (stations.py fills it): name -> rule(driver), which returns
-# true when it applied and did its work. Without one, the rule does not apply. Two more are station's work asked for
-# elsewhere: "limit-retry", with which wait_out ends, and "probe-due" (launch_decision), which only says whether the
-# rule "test-launch" would make the test launch a run owes the next time it is tried.
+# true when it applied and did its work. Without one, the rule does not apply. Three more are station's work asked for
+# elsewhere: "keep-conversation", which a driver runs as it starts; "limit-retry", with which wait_out ends; and
+# "probe-due" (launch_decision), which only says whether the rule "test-launch" would make the test launch a run owes
+# the next time it is tried.
 RULES = {}
 
 
@@ -285,6 +286,8 @@ class Driver:
             self.state().incr("DRIVER_CRASHES")
         if self.state().get("STATE_VERSION") is None:
             self.state().set(STATE_VERSION=STATE_VERSION, RESUME_PROBE_OWED="yes")  # an adopted 1.6.0 run
+        # Before this driver starts any worker: a worker's start drops the conversation an unsettled one left.
+        self._rule("keep-conversation")
         # This record replaces the one in which the driver before this one said why it stopped, and an interrupted
         # round is told why it was (run_task.interrupted_why), so the reason is kept. A driver that died gave none.
         stopped = previous is not None and previous.get("state") == "stopped"

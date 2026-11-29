@@ -33,7 +33,8 @@ Exit codes: none of its own; driver.json records why a driver stopped (driver.py
 State keys it writes: STEP and PHASE (the set-up's, "5 <item>" in landing, done); those of a Flight Director call
 (JOB_RETRIES, FALLBACKS, WAITING_ON, OPEN_RELAY, OPEN_USAGE_PROMPT, LAST_DIRECTOR_OP, LAST_DIRECTOR_ARG,
 LAST_DIRECTOR_RESULT, DIRECTOR_PAIR, DIRECTOR_RESUMED, and the LAST_DIRECTOR_SPEC of a resume); DELIVERED_ANSWER (a
-relay a requested fallback takes over); the set-up's
+relay a requested fallback takes over); DIRECTOR_CONVERSATION_ID and IMPL_CONVERSATION_ID_<id> (a conversation a
+worker that did not settle left, recorded as a driver starts); the set-up's
 (FLIGHT_MANIFEST and the values it holds, BASELINE_OK, BASELINE_FAILS, META_FAILS, STEP3_PROBED), SWITCH_PROBE and
 RESUME_PROBE_OWED (cleared once its test launch passed); those of a usage limit: USAGE_RETRY_CALL (the call a retry
 repeats), USAGE_LAST_STEP (the step the retries are counted against), USAGE_AUTO_RETRIES and USAGE_WAIT_UNTIL (usage);
@@ -346,6 +347,30 @@ def _resume_director(driver_):
     # LAST_DIRECTOR_SPEC: a retry after a usage limit repeats the resumed spec.
     driver_.state().set(LAST_DIRECTOR_SPEC=str(spec), DIRECTOR_RESUMED=mark)
     director(driver_, "send", spec=str(spec), held=lambda: driver_.state().set(DIRECTOR_RESUMED=None))
+    return True
+
+
+def keep_conversation(driver_):
+    """Run as a driver starts, before it starts any worker. A worker that did not settle (paused or killed) left its
+    conversation in WORKER_CONV, which the next worker's start drops, and that worker may come before the interrupted
+    work: a test launch (rule 2, or the task loop's after a switch of picks) or a waiting message's job (rule 11). So
+    the conversation is recorded where it is resumed from: IMPL_CONVERSATION_ID_<id> for the current task's implement or
+    fix round (Loop.resume_interrupted), or DIRECTOR_CONVERSATION_ID for the Flight Director that STEP 2 design resumes
+    (_resume_director). One started on another pick is not recorded, since switch.py drops that pick's conversation. A
+    conversation recorded there already stays. Returns whether it recorded one."""
+    r = driver_.state()
+    conv, tag = r.get("WORKER_CONV"), str(r.get("WORKER_TAG") or "")
+    t = r.get("CURRENT_TASK")
+    spec = r.get(f"LAST_IMPL_SPEC_{t}")
+    if r.get("STEP") == "2 design" and tag.startswith("director-") and r.get("DIRECTOR_PAIR") == r.get("ROLE_DIRECTOR"):
+        key = "DIRECTOR_CONVERSATION_ID"
+    elif spec and r.get(f"LOOP_{t}") in ("impl", "fixing") and tag in run_task.round_tags(Path(spec).stem):
+        key = f"IMPL_CONVERSATION_ID_{t}"
+    else:
+        return False
+    if not conv or r.get(key):
+        return False
+    r.set(**{key: conv})
     return True
 
 
@@ -1372,6 +1397,7 @@ driver.PROMPTS.update({"director-failed": _failed_twice_answered, "usage": _usag
                        "base-drift": _base_moved_answered, "fallbacks": _fallbacks_answered})
 driver.RULES.update({"limit-retry": lambda driver_: repeat_call(driver_, driver_.state().get("USAGE_RETRY_CALL")),
                      "probe-due": lambda driver_: _resume_probe_due(driver_.state()),
+                     "keep-conversation": keep_conversation,
                      "test-launch": rule_test_launch, "fallback-first": rule_fallback_first,
                      "old-usage-prompt": rule_old_usage_prompt, "saved-result": rule_saved_result,
                      "fallback": rule_fallback, "message": rule_message})
