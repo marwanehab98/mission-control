@@ -2,7 +2,8 @@
 import json
 from pathlib import Path
 
-from cues import Cue, parse_line, parse_lines, task_ids
+from cues import Cue, parse_line, parse_lines, task_ids  # cues puts scripts/ on sys.path
+import runbox  # noqa: E402 - standard library only, and it only reads here
 
 GAP_CAP = 1.2    # seconds: the longest pause a replay keeps between two cues, before --speed
 
@@ -117,12 +118,26 @@ class Follower:
         return [c for c in (parse_line(ln) for ln in self.read_lines()) if c is not None]
 
     def waiting_on_user(self):
-        """True while the run's state file (next to progress.log) says the run is waiting for the user: the Capsule
-        Communicator sets WAITING_ON=user before every turn it ends on a relay or a fixed prompt."""
+        """True while the run waits for the user, as the run folder (next to progress.log) says: the state's
+        WAITING_ON=user, which the driver sets for a Flight Director's relay, or a question the driver asked that no
+        answer in the inbox has answered yet. The driver asks some itself (after a crash, a lost Flight Director, a
+        usage limit) without that mark, and the deck never sets it: a view writes nothing to the run."""
         try:
             state = json.loads((self.path.parent / "state.json").read_text(encoding="utf-8"))
-            return state.get("WAITING_ON") == "user"
+            if state.get("WAITING_ON") == "user":
+                return True
         except (OSError, ValueError, AttributeError):
+            pass
+        return self._question_open()
+
+    def _question_open(self):
+        """Whether the newest outbox item that awaits an answer has none, as driver.open_question decides it (that
+        module is the driver itself, too much to load for a view)."""
+        run_dir = self.path.parent
+        try:
+            question = next((i for i in reversed(runbox.outbox_after(run_dir, 0)) if i.get("awaits")), None)
+            return question is not None and runbox.answer_for(run_dir, question["n"]) is None
+        except (runbox.BadRecord, OSError, KeyError):
             return False
 
     def queued_ids(self):
