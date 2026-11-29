@@ -215,6 +215,40 @@ class ProbeTest(Base):
         self.assertEqual(len(self.calls()), before + 4)
         self.assertEqual(self.st("PROBE_HARNESS_VERSIONS"), "antigravity:9.9.9")
 
+    def test_a_recheck_left_for_a_pair_no_longer_used_does_not_skip_the_version_check(self):
+        # A resume re-probe cut short (a usage limit, a failed pair) leaves PROBE_RECHECK_<key> for the pairs it did
+        # not reach; a later pick switch can drop such a pair from the set. That key must not stop the next resume
+        # from noticing a new harness version, nor make it report PROBED without probing anything.
+        self.behave("ok", "ok", "ok", "ok")
+        self.expect_probe(0, "PROBED", "--set", "step1")
+        self.expect_probe(0, "PROBED", "--set", "step3")
+        before = len(self.calls())
+        cat_path = self.run_dir / "catalog-bumped.json"
+        cat = json.loads(Path(self.st("CATALOG")).read_text())
+        cat["harnesses"]["antigravity"]["version"] = "9.9.9"
+        cat_path.write_text(json.dumps(cat))
+        s = self.st()
+        s.update({"CATALOG": str(cat_path), "PROBE_RECHECK_antigravity_dropped_low": "yes"})
+        self.state.write_text(json.dumps(s))
+        self.behave("ok", "ok", "ok", "ok")
+        self.expect_probe(0, "PROBED", "--set", "resume", "--if-changed")
+        self.assertEqual(len(self.calls()), before + 4)
+        self.assertNotIn("PROBE_RECHECK_antigravity_dropped_low", self.st())
+        self.assertFalse([k for k in self.st() if k.startswith("PROBE_RECHECK_")])
+
+    def test_an_interrupted_resume_reprobe_carries_on_with_the_pairs_it_did_not_reach(self):
+        self.behave("ok", "ok", "ok", "ok")
+        self.expect_probe(0, "PROBED", "--set", "step1")
+        self.expect_probe(0, "PROBED", "--set", "step3")
+        before = len(self.calls())
+        s = self.st()
+        s["PROBE_RECHECK_antigravity_g_high"] = "yes"  # versions unchanged, but this pair was not re-probed yet
+        self.state.write_text(json.dumps(s))
+        self.behave("ok")
+        self.expect_probe(0, "PROBED", "--set", "resume", "--if-changed")
+        self.assertEqual(len(self.calls()), before + 1)
+        self.assertNotIn("PROBE_RECHECK_antigravity_g_high", self.st())
+
 
 if __name__ == "__main__":
     unittest.main()
