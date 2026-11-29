@@ -1,8 +1,8 @@
 {
   "name": "mission-control",
   "displayName": "Mission Control",
-  "version": "1.6.0",
-  "description": "Self-contained multi-agent workflow suite for Antigravity and Claude Code: standalone spec drafting, planning, TDD, adversarial reviews, verification, branch landing, plan execution, and full end-to-end orchestration via headless agy -p / claude -p workers.",
+  "version": "2.0.0",
+  "description": "Self-contained multi-agent workflow suite for Antigravity and Claude Code: standalone spec drafting, planning, TDD, adversarial reviews, verification, branch landing, plan execution, and full end-to-end orchestration via a detached run driver and headless agy -p / claude -p workers.",
   "logo": "assets/logo.svg",
   "category": "Developer Tools",
   "keywords": [

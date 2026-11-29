@@ -4,6 +4,7 @@ it does with each line autopilot.py prints, and the fixed lines it says.
 Usage:
   python3 -I -m unittest discover -s tests -p "test_instructions.py"
 """
+import json
 import re
 import subprocess
 import sys
@@ -130,6 +131,11 @@ class Documents(unittest.TestCase):
         for rel in ("step-2-design.md", "step-3-setup.md", "step-4-tasks.md", "step-5-finish.md"):
             with self.subTest(removed=rel):
                 self.assertFalse((REFS / "capcom" / rel).exists(), rel)
+
+    def test_manifests_say_2_0_0(self):
+        for rel in ("plugin.json", ".claude-plugin/plugin.json"):
+            with self.subTest(file=rel):
+                self.assertEqual(json.loads(read(ROOT / rel))["version"], "2.0.0")
 
 
 if __name__ == "__main__":
