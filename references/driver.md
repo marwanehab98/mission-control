@@ -14,7 +14,7 @@ Every time a station returns, the driver reads the inbox and then does the first
    - The `resume` test launch is put off while a limited call is still to be made: `USAGE_WAIT_UNTIL` is set, `LIMIT_RETRY` is `launch`, the driver's usage prompt has no answer handed on (`DRIVER_PROMPT` is `usage`), or `OPEN_USAGE_PROMPT` is `yes`. So it neither starts before that call's retry nor takes its place as `USAGE_RETRY_CALL`. It is made the next time the driver looks where the run is with none of these. After the retry it comes before the next worker: row 5 of "Before a worker starts" holds that worker back, the loop call ends there, this launch is made, and the station runs the loop again, which carries on from where it stopped, as after a crash there. Before a call that must not be held back, the launch is made first (below that table). With the switch off, or with nobody listening, the run stops after the retry instead (rows 3 and 4), and a later start makes the launch here.
    - A usage limit at the `resume` test launch is retried by the same launch: with `--if-changed`, settling no step, and clearing `RESUME_PROBE_OWED` once it returns `PROBED`, so that one `probe.py` call after the wait pays what the run owes.
 3. A question is open and an inbox item answers it: the answer goes to what asked.
-   - A relay answered with a file goes back to the Flight Director's conversation (`run_director reply --file`, after `OPEN_RELAY` and `LAST_DIRECTOR_RESULT` are cleared and `WAITING_ON` is `director`).
+   - A relay answered with a file goes back to the Flight Director's conversation (`run_director reply --file`, after `LAST_DIRECTOR_RESULT` is cleared and `WAITING_ON` is `director`). `OPEN_RELAY` stays until that conversation has gone on (a `RESULT`, a `NOTIFY` or its next `RELAY`), so that a fallback for a conversation that never does names the relay.
    - A prompt the driver asked itself goes to that prompt's handler.
    - A prompt a loop asked goes to the loop `STEP` names: the task loop for `run_task ...`, the final checks for `run_finish ...`, with the word as the loop's reply.
    - A `LANDING` answered with `reply --landed` goes to landing, which carries on at item 5.
@@ -23,8 +23,8 @@ Every time a station returns, the driver reads the inbox and then does the first
 6. `OPEN_RELAY` is set and no outbox item carries it (a relay a 1.6.0 session was showing, or one a driver was killed before it showed): emit `RELAY <OPEN_RELAY>` and stop with `needs-user`.
 7. `USAGE_WAIT_UNTIL` is set (a usage wait whose driver did not see it out): wait out the rest and retry ("Usage limits"). A driver that starts after that time retries at once.
 8. `LAST_DIRECTOR_RESULT` is `RESULT <saved>` and the file exists (a driver stopped between the Flight Director's answer and its routing): clear `WAITING_ON` and route `<saved>` as in "The Flight Director's result". `NOTIFY <path> <saved>`: emit `NOTIFY <path>` unless an outbox item already carries it, then `notify-ack`.
-9. A `fallback` item was read: in the design phase, start a fallback Flight Director ("A failed Flight Director call" below). The request stays recorded until that fallback's own call has returned a status other than `ERROR`, so a driver killed before then, or a call that ends in an error, leaves it to the next one; what the fallback's result leads to afterwards is the run going on, and never starts a second fallback. After plan approval it is logged and skipped.
-10. A message waits (`PENDING_MESSAGES`) and no Flight Director job is open (`WAITING_ON` is not `director`): send job `user-message` with the first one. Not at `STEP` `2 design`: the design job there has led nowhere yet and the station resends it through a fallback, which would then resend the message over and over. Nor while a loop held back for the owed test launch (row 5 of "Before a worker starts") has yet to run again.
+9. A `fallback` item was read: in the design phase, start a fallback Flight Director ("A failed Flight Director call" below). The request stays recorded until that fallback's own call has returned a status other than `ERROR`, so a driver killed before then, or a call that ends in an error, leaves it to the next one; what the fallback's result leads to afterwards is the run going on, and never starts a second fallback. When this would be the third fallback in a row, the driver asks first, as there. After plan approval it is logged and skipped.
+10. A message waits (`PENDING_MESSAGES`) and no Flight Director job is open (`WAITING_ON` is not `director`): send job `user-message` with the first one. Not at `STEP` `2 design`: the design job there has led nowhere yet and the station resumes it or has a fallback resend it; a message sent first would become the job a fallback resends, over and over. Nor while a loop held back for the owed test launch (row 5 of "Before a worker starts") has yet to run again.
 11. By `STEP`, the station below. A `STEP` with no station is `ERROR UNROUTED state STEP=<STEP>`.
 
 A route that goes on into the task loop or the final checks (a result the loop asked for, `QUEUE_EMPTY`, `RUN_QUEUE`) hands that call over (`Driver.then`) instead of making it. The driver makes it as soon as everything that led there has returned, before it reads the inbox or looks where the run is again. So however many Flight Director round trips a run takes, its loop calls never pile up on Python's stack.
@@ -64,7 +64,7 @@ A message that arrives while the report is being written stays in `PENDING_MESSA
 | `STEP` | Station |
 | --- | --- |
 | `1 probe` | Test launch at intake |
-| `2 design` | Design, entered when the Flight Director's job had no saved result |
+| `2 design` | Design, entered when the Flight Director's job had no saved result: its Flight Director was interrupted |
 | `run_design ...` | The design loop |
 | `3 setup` | Set up execution, entered again at item 2 |
 | `run_task ...` | The task loop |
@@ -78,7 +78,14 @@ Test-launch the picks (`probe` set `step1`: the Flight Director, Range Safety, t
 
 ### Design (`2 design`)
 
-A driver that starts at `2 design` with no saved result does what "A failed Flight Director call" says for the design phase: the job it sent may never have reached the conversation.
+A driver that starts at `2 design` with no saved result first resumes the interrupted Flight Director, when all of these hold:
+
+- `LAST_JOB` names the job;
+- a conversation is known: `DIRECTOR_CONVERSATION_ID`, or else `WORKER_CONV` when `WORKER_TAG` starts with `director-` (a driver killed during a start);
+- `ROLE_DIRECTOR` is `DIRECTOR_PAIR`, the pair that conversation was started on, which every `start` and `send` records (a `start` also drops the conversation it replaces);
+- `DIRECTOR_RESUMED` is not `<LAST_JOB>:<LAST_JOB_INPUT>`: a job's resume is tried once. A resume held back before its worker started ("Before a worker starts") was not tried.
+
+It sets `DIRECTOR_CONVERSATION_ID`, builds the job's spec as a `send` does, and writes `<that spec's name>-resumed.txt` next to it: the line "You were interrupted while working on this job. Carry on with it.", an empty line and the spec. That file becomes `LAST_DIRECTOR_SPEC` (so a retry after a usage limit repeats it) and is sent. `LOST` or `FAILED` is "A failed Flight Director call", and so is a driver that finds nothing to resume. A driver paused by a signal during a `start` has dropped `WORKER_CONV`, so it has nothing to resume.
 
 ### The design loop (`run_design ...`)
 
@@ -163,15 +170,15 @@ The pair: in the design phase, `ROLE_DIRECTOR`. After plan approval, `ROLE_DIREC
 | Result line | The driver |
 | --- | --- |
 | `RESULT <saved>` | `JOB_RETRIES=0`, `FALLBACKS=0`; clear `OPEN_RELAY`, `OPEN_USAGE_PROMPT`, `LAST_DIRECTOR_OP`, `LAST_DIRECTOR_ARG`, `LAST_DIRECTOR_RESULT` and `WAITING_ON`; route `<saved>` (the table above). |
-| `RELAY <path> <saved>` | `WAITING_ON=user`; emit `RELAY <path>` and stop with `needs-user`. The user's answer goes back to the conversation (rule 3). |
-| `NOTIFY <path> <saved>` | Emit `NOTIFY <path>`, then `notify-ack` at once. |
+| `RELAY <path> <saved>` | `OPEN_RELAY=<path>`, `WAITING_ON=user`; emit `RELAY <path>` and stop with `needs-user`. The user's answer goes back to the conversation (rule 3). |
+| `NOTIFY <path> <saved>` | Clear `OPEN_RELAY`, emit `NOTIFY <path>`, then `notify-ack` at once. |
 | `LOST ...`, `FAILED ...` | A failed Flight Director call (below). |
 | `USAGE_LIMIT <detail>` | Record the call (`LAST_DIRECTOR_OP`; `LAST_DIRECTOR_ARG`: the spec for `start` and `send`, the user's file for `reply`), then "Usage limits"; the retry repeats that call. |
 | `ERROR ...` | Emit it; stop with `error`. |
 
 Relay and notice files reach the session as their paths, never rewritten. A path with a space is in double quotes on `run_director`'s line; the outbox item holds it as it is, and `wait` quotes it again.
 
-**A failed Flight Director call.** In the design phase ("Flight Director lost"): start a fallback Flight Director with job `resume`, input `none`, kept open; `LAST_JOB` and `LAST_JOB_INPUT` stay as they were, and its `RESULT: RESUMED` sends that job again. After plan approval ("A fresh Flight Director fails"): `JOB_RETRIES` + 1; at 1 the same job is sent again; at 2 the driver asks "The Flight Director failed twice on job <LAST_JOB>. Reply "retry" to try again, or "stop" to stop the run." `retry` sets `JOB_RETRIES=0` and sends the job again; `stop` goes to the report.
+**A failed Flight Director call.** In the design phase ("Flight Director lost"): start a fallback Flight Director with job `resume`, kept open, whose input is `open-relay=<OPEN_RELAY>` when a relay is open, else `none`; it reads the relay files, which hold the whole conversation with the user. `LAST_JOB` and `LAST_JOB_INPUT` stay as they were, and its `RESULT: RESUMED` sends that job again. `FALLBACKS` counts the fallbacks in a row: it goes up by 1 for each that ran (not one held back before it started, and not again for a retry of its call after a usage limit), and any `RESULT` sets it to 0. Instead of starting the third, the driver asks its own prompt `fallbacks`: "The Flight Director was lost three times in a row. Reply "retry" to start another, or "stop" to end the run." `retry` sets `FALLBACKS=0` and starts one; `stop` goes to the report. After plan approval ("A fresh Flight Director fails"): `JOB_RETRIES` + 1; at 1 the same job is sent again; at 2 the driver asks "The Flight Director failed twice on job <LAST_JOB>. Reply "retry" to try again, or "stop" to stop the run." `retry` sets `JOB_RETRIES=0` and sends the job again; `stop` goes to the report.
 
 ## Test launches
 
@@ -208,6 +215,10 @@ Relay and notice files reach the session as their paths, never rewritten. A path
 | `ERROR ...` | Emit it; stop with `error`. |
 
 The file of a `PROMPT` is printed unquoted, so a run folder with a space in its path is told apart from the words by the file that exists.
+
+### A Crew round that was interrupted
+
+A task found in its implement or fix round (the call or driver before this one ended while the Crew's worker ran, or was about to), and a `retry` at the usage-limit prompt of such a round, the driver's own retry included, keep the worktree as it is: nothing is discarded. The loop resumes the round's conversation (`IMPL_CONVERSATION_ID_<id>`, or `WORKER_CONV` when `WORKER_TAG` is the round's) with a message that says why it was interrupted, once for each round (`RESUMED_ROUND_<id>`) and only while the task's pair is unchanged. Otherwise, or when the resume fails, a new worker gets the round's spec. When a worker of the round had started or the worktree has uncommitted changes, that spec ends with a hand-over note of at most 4000 characters built from git and `progress.log` (`<RUN_DIR>/specs/<id>-handoff-<n>.md`, framed by `references/templates/handoff.txt`). Reviewers and commit rounds are not resumed this way: a reviewer is started fresh with the tree put back to the reviewed commit.
 
 ## The final checks' statuses
 

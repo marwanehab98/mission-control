@@ -120,7 +120,11 @@ If you fixed any Blocker, settle `RESULT: NEED plan-review` again for one more r
 
 ## JOB: resume
 
-An earlier design-phase Flight Director was lost, and you replace it. Read every file in `DOCS_DIR` and the mission log in `RUN_DIR`. Settle `RESULT: RESUMED`, then handle the jobs that follow as normal.
+An earlier design-phase Flight Director was lost, and you replace it. Read every file in `DOCS_DIR`, every file in `RELAY_DIR` in number order, and the mission log in `RUN_DIR`. The relay files are the whole conversation with the user so far: each `<NNN>-to-user.md` is something the user was shown, and `<NNN>-from-user.md` is their answer to it.
+
+The input is `none`, or `open-relay=<path>`: the relay the lost Flight Director was waiting on. If `<path>`'s answer file exists, the user has answered it: treat that answer as given. If it does not, the question is still open; do not write it again. Ask it again only if, after reading everything, you still need the answer.
+
+Settle `RESULT: RESUMED`, then handle the jobs that follow as normal.
 
 ## JOB: prepare-plan
 

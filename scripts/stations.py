@@ -32,10 +32,10 @@ Exit codes: none of its own; driver.json records why a driver stopped (driver.py
 
 State keys it writes: STEP and PHASE (the set-up's, "5 <item>" in landing, done); those of a Flight Director call
 (JOB_RETRIES, FALLBACKS, WAITING_ON, OPEN_RELAY, OPEN_USAGE_PROMPT, LAST_DIRECTOR_OP, LAST_DIRECTOR_ARG,
-LAST_DIRECTOR_RESULT); the set-up's (FLIGHT_MANIFEST and the values it holds, BASELINE_OK, BASELINE_FAILS,
-META_FAILS, STEP3_PROBED), SWITCH_PROBE and RESUME_PROBE_OWED (cleared once its test launch passed); those of a usage
-limit: USAGE_RETRY_CALL (the call a retry repeats), USAGE_LAST_STEP (the step the retries are counted against),
-USAGE_AUTO_RETRIES and USAGE_WAIT_UNTIL (usage);
+LAST_DIRECTOR_RESULT, DIRECTOR_PAIR, DIRECTOR_RESUMED, and the LAST_DIRECTOR_SPEC of a resume); the set-up's
+(FLIGHT_MANIFEST and the values it holds, BASELINE_OK, BASELINE_FAILS, META_FAILS, STEP3_PROBED), SWITCH_PROBE and
+RESUME_PROBE_OWED (cleared once its test launch passed); those of a usage limit: USAGE_RETRY_CALL (the call a retry
+repeats), USAGE_LAST_STEP (the step the retries are counted against), USAGE_AUTO_RETRIES and USAGE_WAIT_UNTIL (usage);
 DOCS_MOVED and PENDING_MESSAGES; and landing's VERIFY_LOG and BASE_DRIFT_OK.
 """
 import argparse
@@ -115,23 +115,39 @@ def job_pair(r, job):
     return r.need("ROLE_DIRECTOR")
 
 
-def director(driver_, op, job=None, input=None, file=None, keep_open=None, spec=None):
+def director(driver_, op, job=None, input=None, file=None, keep_open=None, spec=None, held=None):
     """One Flight Director call (run_director.run_cmd) and the routing of its result. Where the owed test launch would
-    hold the call's worker back, it is made before the call (_owed_launch_first)."""
+    hold the call's worker back, it is made before the call (_owed_launch_first). held() is called when the worker is
+    held back before it starts (common.Halt)."""
     if not _owed_launch_first(driver_):
         return
     r = driver_.state()
     named = job if op in ("start", "send") and job else r.get("LAST_JOB")
     pair = job_pair(r, named)
+    if op == "start":
+        # A new conversation replaces the old one. Left behind (a start that is held back records none), the old one
+        # would be taken for one started on this pair, and resumed on it.
+        tag = str(r.get("WORKER_TAG") or "")
+        gone = {"WORKER_CONV": None, "WORKER_TAG": None} if tag.startswith("director-") else {}
+        r.set(DIRECTOR_CONVERSATION_ID=None, **gone)
     if op in ("start", "send"):
+        r.set(DIRECTOR_PAIR=pair)  # before the call: a driver killed during it must find it (_resume_director)
         r.log(f"Flight Director job {named} ({pair})")
     ns = argparse.Namespace(op=op, state=str(driver_.state_path), pair=pair, job=None if spec else job,
                             input=None if spec else input, spec=spec, keep_open=bool(keep_open), file=file)
-    code, line, _ = common.call(lambda events: run_director.run_cmd(ns))
-    if op == "start" and job == "resume" and _first_word(line) != "ERROR" and driver_.fallback_requested:
-        # The fallback a request asked for has run. What its result leads to (the job sent again, the design
-        # workers after it) is the run going on, and a driver stopped there must not start another fallback.
-        driver_.fallback_requested = False
+    try:
+        code, line, _ = common.call(lambda events: run_director.run_cmd(ns))
+    except common.Halt:
+        if held:
+            held()
+        raise
+    if op == "start" and job == "resume" and _first_word(line) != "ERROR":
+        # Counted once it has run: one that was held back was not lost.
+        driver_.state().incr("FALLBACKS")
+        if driver_.fallback_requested:
+            # The fallback a request asked for has run. What its result leads to (the job sent again, the design
+            # workers after it) is the run going on, and a driver stopped there must not start another fallback.
+            driver_.fallback_requested = False
     driver_.director_call = {"op": op, "spec": spec, "file": file}
     route(driver_, "director", code, line,
           again=lambda: director(driver_, op, job=job, input=input, file=file, keep_open=keep_open, spec=spec))
@@ -161,6 +177,7 @@ def _director_relay(driver_, line):
 
 
 def _director_notify(driver_, line):
+    driver_.state().set(OPEN_RELAY=None)  # the conversation has gone on: it has the answer to any relay it asked
     driver_.emit("NOTIFY", result_words(line)[1])
     director(driver_, "notify-ack")
 
@@ -247,16 +264,23 @@ def director_result(driver_, saved):
 
 
 FAILED_TWICE = 'The Flight Director failed twice on job {job}. Reply "retry" to try again, or "stop" to stop the run.'
+FALLBACK_LIMIT = 3  # the fallback that would be this one in a row is not started: the user is asked
+LOST_REPEATEDLY = ('The Flight Director was lost three times in a row. Reply "retry" to start another, or "stop" to '
+                   'end the run.')
 
 
 def director_failed(driver_):
     """A Flight Director call that was lost, failed, or returned a result no route takes. In the design phase a
-    fallback Flight Director takes over the conversation ("Flight Director lost"); after plan approval the job is
-    sent once more, and a second failure asks the user ("A fresh Flight Director fails")."""
+    fallback Flight Director takes over the conversation ("Flight Director lost"), and instead of a third in a row
+    the user is asked; after plan approval the job is sent once more, and a second failure asks the user ("A fresh
+    Flight Director fails")."""
     r = driver_.state()
     if _design(r):
+        if int(r.get("FALLBACKS") or 0) + 1 >= FALLBACK_LIMIT:
+            driver_.ask("fallbacks", LOST_REPEATEDLY, ["retry", "stop"])
         # run_director.py leaves LAST_JOB and LAST_JOB_INPUT as they are for job resume: RESUMED sends that job again.
-        director(driver_, "start", job="resume", input="none", keep_open=True)
+        relay = r.get("OPEN_RELAY")
+        director(driver_, "start", job="resume", input=f"open-relay={relay}" if relay else "none", keep_open=True)
         return
     job = r.need("LAST_JOB")
     if r.incr("JOB_RETRIES") < 2:
@@ -274,6 +298,47 @@ def _failed_twice_answered(driver_, word):
         driver_.stop_requested = True
     else:
         driver_._unrouted(f"prompt director-failed {word}")
+
+
+def _fallbacks_answered(driver_, word):
+    if word == "retry":
+        driver_.state().set(FALLBACKS=0)
+        director_failed(driver_)
+    elif word == "stop":
+        driver_.stop_requested = True
+    else:
+        driver_._unrouted(f"prompt fallbacks {word}")
+
+
+RESUMED_SPEC = "You were interrupted while working on this job. Carry on with it.\n\n"
+
+
+def _resume_director(driver_):
+    """Resume the conversation of a design-phase Flight Director that was interrupted, once for each job, with the
+    job's spec. Returns False when there is none to resume: no job or conversation is known, the conversation was
+    started on another pair, or this job's resume was tried already. A resume that fails ends in director_failed,
+    as any call does."""
+    r = driver_.state()
+    job, text = r.get("LAST_JOB"), r.get("LAST_JOB_INPUT") or "none"
+    conv = r.get("DIRECTOR_CONVERSATION_ID") or (
+        r.get("WORKER_CONV") if str(r.get("WORKER_TAG") or "").startswith("director-") else None)
+    mark = f"{job}:{text}"
+    if not job or not conv or r.get("DIRECTOR_PAIR") != r.get("ROLE_DIRECTOR") or r.get("DIRECTOR_RESUMED") == mark:
+        return False
+    # Recorded first: the owed test launch's worker would drop WORKER_CONV.
+    r.set(DIRECTOR_CONVERSATION_ID=conv)
+    if not _owed_launch_first(driver_):
+        return True  # where the run is leads here again
+    try:
+        built = Path(run_director.build_job_spec(driver_.state(), "send", job, text))
+    except common.Done as d:
+        _error(driver_, d.line)
+    spec = built.with_name(f"{built.stem}-resumed.txt")
+    common.write_atomic(spec, RESUMED_SPEC + built.read_text(encoding="utf-8"))
+    # LAST_DIRECTOR_SPEC: a retry after a usage limit repeats the resumed spec.
+    driver_.state().set(LAST_DIRECTOR_SPEC=str(spec), DIRECTOR_RESUMED=mark)
+    director(driver_, "send", spec=str(spec), held=lambda: driver_.state().set(DIRECTOR_RESUMED=None))
+    return True
 
 
 # -- the design phase
@@ -308,7 +373,8 @@ def _design_usage(driver_, line):
 
 def station_design(driver_):
     """STEP 2 design, entered when a driver starts and the Flight Director's job had no saved result."""
-    director_failed(driver_)
+    if not _resume_director(driver_):
+        director_failed(driver_)
 
 
 def station_design_loop(driver_):
@@ -1236,7 +1302,7 @@ driver.STATIONS.update({"1": station_intake, "2": station_design, "run_design": 
                         "3": station_setup, "run_task": station_task_loop, "run_finish": station_finish_loop,
                         "5": station_landing, "report": report})
 driver.PROMPTS.update({"director-failed": _failed_twice_answered, "usage": _usage_answered,
-                       "base-drift": _base_moved_answered})
+                       "base-drift": _base_moved_answered, "fallbacks": _fallbacks_answered})
 driver.RULES.update({"limit-retry": lambda driver_: repeat_call(driver_, driver_.state().get("USAGE_RETRY_CALL")),
                      "probe-due": lambda driver_: _resume_probe_due(driver_.state()),
                      "test-launch": rule_test_launch, "old-usage-prompt": rule_old_usage_prompt,
@@ -1244,8 +1310,9 @@ driver.RULES.update({"limit-retry": lambda driver_: repeat_call(driver_, driver_
 
 
 def _deliver_relay(driver_, question, answer):
-    """The user answered a relay: the answer goes to the conversation that asked."""
-    driver_.state().set(OPEN_RELAY=None, LAST_DIRECTOR_RESULT=None, WAITING_ON="director")
+    """The user answered a relay: the answer goes to the conversation that asked. OPEN_RELAY stays until that
+    conversation has gone on (a result, a notice or its next relay): a fallback for one that never does names it."""
+    driver_.state().set(LAST_DIRECTOR_RESULT=None, WAITING_ON="director")
     director(driver_, "reply", file=(answer.get("args") or [""])[0])
 
 

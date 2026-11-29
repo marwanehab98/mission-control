@@ -34,6 +34,10 @@ Rules the loop enforces:
   (COMMIT_ROUNDS_<id>); whatever it leaves uncommitted is removed with discard-changes.sh and logged.
 - One task at a time. A fresh crew worker per task, kept across fix/commit rounds via session resumption
   (falling back to a fresh worker run if resume fails).
+- An interrupted implement or fix round (the task is found in that phase, or "retry" answers its usage-limit prompt)
+  keeps the worktree as it is. Its conversation is resumed, once for each round (RESUMED_ROUND_<id>) and only on the
+  same pair; otherwise, or when that fails, a new worker gets the round's spec, followed by a hand-over note
+  (specs/<id>-handoff-<n>.md, from git and progress.log) when there is something to hand over.
 - The gate (gate.py) runs before every review; a failing gate goes straight to a fix round with the log.
 - Stage 1 review, then Stage 2. After a gate fix passes, the review resumes at REVIEW_STAGE_<id>.
 - A review that follows a fix round of the same stage is a re-review: its spec adds re-review.txt with the previous

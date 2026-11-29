@@ -421,6 +421,203 @@ class DesignLoop(DesignBase):
 
 
 
+class InterruptedDirector(DesignBase):
+    """The design phase's Flight Director after an interruption (STEP 2 design with no saved result), and what takes
+    its place once it is lost."""
+
+    LOST_THRICE = ('The Flight Director was lost three times in a row. Reply "retry" to start another, or "stop" to '
+                   'end the run.')
+
+    def fd(self, text, conv="dir_1"):
+        return {"do": "response", "text": text + "\n", "conv_id": conv}
+
+    def interrupted(self, **state):
+        """What a driver killed while job lens-done was open leaves behind."""
+        self.set_state(**{"STEP": "2 design", "LAST_JOB": "lens-done", "LAST_JOB_INPUT": "/r/lens-1.md",
+                          "DIRECTOR_CONVERSATION_ID": "dir_1", "DIRECTOR_KEEP_OPEN": "yes",
+                          "DIRECTOR_PAIR": DIRECTOR, **state})
+
+    def expire(self, conv):
+        world = json.loads(self.world.read_text(encoding="utf-8"))
+        world["expired_conversations"] = [conv]
+        self.world.write_text(json.dumps(world), encoding="utf-8")
+
+    def made(self):
+        """Each call as (what it was, the conversation it resumed): "resumed", "reply", or the job its prompt gave."""
+        found = []
+        for call in self.calls():
+            prompt = call["prompt"]
+            job = re.search(r"""(?:starting with that file's "JOB: |Flight Director job: )([a-z-]+)""", prompt)
+            if prompt.startswith("You were interrupted"):
+                what = "resumed"
+            elif prompt.startswith("User reply"):
+                what = "reply"
+            else:
+                what = job.group(1) if job else prompt
+            found.append((what, call["conversation"]))
+        return found
+
+    def run_to_a_relay(self, conv="dir_1", *before):
+        self.behave(*before, self.fd(f"RESULT: RELAY {self.relay_file('009-to-user.md')}", conv))
+        self.drive()
+        self.assertEqual(self.stopped(), ("stopped", "needs-user"), self.output)
+
+    def test_interrupted_design_director_is_resumed_in_its_conversation(self):
+        self.set_state(STEP="1 probe")
+        self.behave({"do": "script", "session_id": "dir_1", "steps": [
+            {"event": {"event": "init", "conversation_id": "dir_1", "init": {}}}, {"sleep": 60}]})
+        proc = self.drive_process()
+        self.wait_until(lambda: self.st().get("WORKER_CONV") == "dir_1", "the Flight Director's conversation")
+        proc.kill()  # during the job's start: only WORKER_CONV names the conversation
+        proc.wait(timeout=10)
+        self.assertEqual((self.st("DIRECTOR_PAIR"), self.st().get("DIRECTOR_CONVERSATION_ID")), (DIRECTOR, None))
+        self.run_to_a_relay()
+        self.assertEqual(self.made(), [("start", ""), ("resumed", "dir_1")], self.output)
+        self.assertEqual((self.st("DIRECTOR_RESUMED"), self.st("DIRECTOR_CONVERSATION_ID")), ("start:none", "dir_1"))
+        spec = Path(self.st("LAST_DIRECTOR_SPEC"))
+        built = spec.with_name(spec.name.replace("-resumed.txt", ".txt"))
+        self.assertNotEqual(built, spec)
+        self.assertEqual(spec.read_text(encoding="utf-8"), "You were interrupted while working on this job. "
+                         "Carry on with it.\n\n" + built.read_text(encoding="utf-8"))
+        self.assertEqual(self.calls()[1]["prompt"], spec.read_text(encoding="utf-8"))
+        self.assertIn("mission-control Flight Director job: start", spec.read_text(encoding="utf-8"))
+
+    def test_what_is_resumed(self):
+        worker = {"DIRECTOR_CONVERSATION_ID": None, "WORKER_CONV": "dir_7"}
+        for name, state, first in (
+                ("the open conversation", {"WORKER_CONV": "dir_7", "WORKER_TAG": "director-x"}, ("resumed", "dir_1")),
+                ("a director worker's", {**worker, "WORKER_TAG": "director-start-1"}, ("resumed", "dir_7")),
+                ("another worker's", {**worker, "WORKER_TAG": "lens-1"}, ("resume", "")),
+                ("no conversation", {"DIRECTOR_CONVERSATION_ID": None}, ("resume", "")),
+                ("another pair", {"DIRECTOR_PAIR": GROUND}, ("resume", "")),
+                ("no pair recorded", {"DIRECTOR_PAIR": None}, ("resume", "")),
+                ("tried for this job", {"DIRECTOR_RESUMED": "lens-done:/r/lens-1.md"}, ("resume", "")),
+                ("tried for another job", {"DIRECTOR_RESUMED": "lens-done:/r/lens-0.md"}, ("resumed", "dir_1"))):
+            with self.subTest(name):
+                n = len(self.calls())
+                self.interrupted(**{"WORKER_CONV": None, "WORKER_TAG": None, "DIRECTOR_RESUMED": None,
+                                    "FALLBACKS": None, **state})
+                answers = [self.fd("RESULT: RESUMED", "dir_2")] if first[0] == "resume" else []
+                self.set_state(DELIVERED_ANSWER=len(self.outbox()), OPEN_RELAY=None)
+                self.run_to_a_relay(first[1] or "dir_2", *answers)
+                self.assertEqual(self.made()[n], first, self.output)
+
+    def test_a_failed_resume_starts_the_fallback(self):
+        for how in ("lost", "failed"):
+            with self.subTest(how):
+                n = len(self.calls())
+                self.interrupted(DIRECTOR_RESUMED=None, FALLBACKS=None)
+                self.set_state(DELIVERED_ANSWER=len(self.outbox()), OPEN_RELAY=None)
+                if how == "lost":
+                    self.expire("dir_1")
+                    failure = []
+                else:
+                    self.expire("nothing")
+                    failure = ["error"]
+                self.run_to_a_relay("dir_2", *failure, self.fd("RESULT: RESUMED", "dir_2"))
+                self.assertEqual(self.made()[n:], [("resumed", "dir_1"), ("resume", ""), ("lens-done", "dir_2")],
+                                 self.output)
+
+    def test_a_retry_after_a_usage_limit_repeats_the_resumed_spec(self):
+        self.interrupted()
+        self.behave("usage")
+        self.drive()
+        self.assertEqual(self.items()[-1][0], "PROMPT", self.output)
+        self.answer("reply-word", "retry")
+        self.run_to_a_relay()
+        first, retried = self.calls()
+        self.assertEqual(self.made(), [("resumed", "dir_1"), ("resumed", "dir_1")], self.output)
+        self.assertEqual(retried["prompt"], first["prompt"])
+
+    def test_a_resume_held_back_before_it_starts_is_still_to_be_tried(self):
+        self.interrupted()
+        runbox.beat(self.run_dir, now=time.time() - 10 ** 6)
+        self.drive()
+        self.assertEqual(self.stopped(), ("stopped", "unattended"), self.output)
+        self.assertEqual((self.calls(), self.st().get("DIRECTOR_RESUMED")), ([], None))
+        runbox.beat(self.run_dir)
+        self.run_to_a_relay()
+        self.assertEqual(self.made(), [("resumed", "dir_1")], self.output)
+
+    def test_a_fallback_held_back_is_not_counted_and_leaves_no_old_conversation_to_resume(self):
+        # The conversation was started on another pair: resumed later on the fallback's, it would be on the wrong one.
+        self.interrupted(DIRECTOR_PAIR=GROUND, WORKER_CONV="dir_7", WORKER_TAG="director-start-1")
+        runbox.beat(self.run_dir, now=time.time() - 10 ** 6)
+        for _ in range(3):
+            self.drive()
+            self.assertEqual(self.stopped(), ("stopped", "unattended"), self.output)
+        self.assertEqual((self.calls(), self.items(), self.st().get("FALLBACKS") or "0"), ([], [], "0"))
+        runbox.beat(self.run_dir)
+        self.run_to_a_relay("dir_2", self.fd("RESULT: RESUMED", "dir_2"))
+        self.assertEqual(self.made()[0], ("resume", ""), self.output)
+
+    def test_fallback_input_names_the_open_relay(self):
+        # The user answered, and the conversation that asked could not take the answer.
+        relay = self.run_dir / "relay" / "a relay with spaces-to-user.md"
+        relay.write_text("Pick one.\n", encoding="utf-8")
+        self.set_state(STEP="go")
+        self.calling(lambda d: stations.send_job(d, "lens-done", "/r/lens-1.md"))
+        self.behave(self.fd(f'RESULT: RELAY "{relay}"'))
+        self.drive()
+        reply = self.relay_file("001-from-user.md", "Approach A\n")
+        self.answer("reply-file", str(reply))
+        self.set_state(STEP="2 design")
+        self.expire("dir_1")
+        self.run_to_a_relay("dir_2", self.fd("RESULT: RESUMED", "dir_2"))
+        self.assertEqual(self.made()[1:], [("reply", "dir_1"), ("resume", ""), ("lens-done", "dir_2")], self.output)
+        self.assertIn(f"\nInput: open-relay={relay}\n", self.calls()[2]["prompt"])
+
+    def test_fallback_input_is_none_without_an_open_relay(self):
+        # A notice after the user's answer shows that the conversation took it: that relay is no longer open.
+        relay = self.relay_file()
+        notice = self.relay_file("notify-001.md", "Reviewing.\n")
+        self.interrupted()
+        self.set_state(OPEN_RELAY=str(relay), STEP="go")
+        self.calling(lambda d: stations._deliver_relay(d, {}, {"args": [str(self.relay_file("001-from-user.md"))]}))
+        self.behave(self.fd(f"RESULT: NOTIFY {notice}"), "error", self.fd("RESULT: RESUMED", "dir_2"),
+                    self.fd(f"RESULT: RELAY {self.relay_file('002-to-user.md')}", "dir_2"))
+        runbox.emit(self.run_dir, "RELAY", str(relay))
+        self.set_state(DELIVERED_ANSWER=len(self.outbox()))
+        self.drive()
+        self.assertEqual(self.made()[2][0], "resume", self.output)
+        self.assertIn("\nInput: none\n", self.calls()[2]["prompt"])
+
+    def test_third_fallback_in_a_row_asks(self):
+        for word in ("retry", "stop"):
+            with self.subTest(word):
+                n = len(self.calls())
+                self.interrupted(DIRECTOR_CONVERSATION_ID=None, FALLBACKS=None)
+                self.set_state(DELIVERED_ANSWER=len(self.outbox()), OPEN_RELAY=None)
+                self.behave("error", "error")
+                self.drive()
+                self.assertEqual(self.stopped(), ("stopped", "needs-user"), self.output)
+                self.assertEqual([what for what, _ in self.made()[n:]], ["resume", "resume"], self.output)
+                kind, args = self.items()[-1]
+                self.assertEqual((kind, args[1:]), ("PROMPT", ["retry", "stop"]))
+                self.assertEqual(Path(args[0]).read_text(encoding="utf-8"), self.LOST_THRICE + "\n")
+                self.assertEqual(self.st("DRIVER_PROMPT"), "fallbacks")
+                if word == "retry":
+                    self.answer("reply-word", "retry")
+                    # Another two may be lost before it asks again: the count began again.
+                    self.run_to_a_relay("dir_2", "error", self.fd("RESULT: RESUMED", "dir_2"))
+                    self.assertEqual([what for what, _ in self.made()[n + 2:]], ["resume", "resume", "lens-done"],
+                                     self.output)
+                    self.assertEqual(self.st("FALLBACKS"), "0")
+                else:
+                    d = self.driver()
+                    driver.PROMPTS["fallbacks"](d, "stop")
+                    self.assertTrue(d.stop_requested)
+                    self.assertEqual(len(self.calls()), n + 2)
+
+
+class ResumeJobText(unittest.TestCase):
+    def test_resume_job_tells_the_director_to_read_the_relays(self):
+        text = (SCRIPTS.parent / "references" / "flight-director" / "design.md").read_text(encoding="utf-8")
+        section = text.split("\n## JOB: resume\n", 1)[1].split("\n## ", 1)[0]
+        self.assertIn("RELAY_DIR", section)
+        self.assertIn("open-relay=", section)
+
+
 class SetUp(DesignBase):
     def setUp(self):
         super().setUp()
