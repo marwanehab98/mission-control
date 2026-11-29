@@ -4,6 +4,7 @@ directly. Run: bash tests/run_all.sh"""
 import json
 import re
 import shutil
+import subprocess
 import sys
 import time
 import unittest
@@ -1052,6 +1053,121 @@ class SwitchAndAttach(DesignBase):
         self.assertIsNone(self.st("FALLBACK_REQUESTED"))
         self.assertIn("fallback", self.progress())
 
+
+class PausedWork(DesignBase):
+    """Work a pause stopped, when the next driver starts another worker before it goes on: a test launch after a switch
+    of picks or a harness update, or a waiting message's job. A new worker's start drops WORKER_CONV, and the paused
+    work must still be resumed in its conversation."""
+
+    NEW_SAFETY = "antigravity:small@medium"  # no launch style is recorded for it, so a switch to it is test-launched
+
+    def paused(self, conv):
+        """A driver in a process of its own, paused while its worker, in conversation conv, is at work."""
+        self.behave({"do": "script", "session_id": conv,
+                     "steps": [{"event": {"event": "init", "conversation_id": conv, "init": {}}}, {"sleep": 60}]})
+        proc = self.drive_process()
+        # The runner logs this line after it has recorded WORKER_CONV, and then waits for more output. The signal must
+        # find it waiting: one that lands as the wait begins can leave Python's queue.get as a RuntimeError, which
+        # would end the driver as error instead of paused.
+        self.wait_until(lambda: f"init conv={conv}\n" in self.progress(), "the worker's first line")
+        time.sleep(0.2)
+        proc.terminate()  # the signal "capcom: pause" and "capcom: switch" send
+        self.assertEqual(proc.wait(timeout=20), 0, proc.output.read_text())
+        self.assertEqual(self.stopped(), ("stopped", "paused"), f"{self.items()}\n{proc.output.read_text()}")
+
+    def switch_safety(self):
+        """switch.py apply, as "capcom: switch" runs it once the run is paused, here with a new Safety pick only. Like
+        the two below, it returns the fake's script for the workers the next driver starts before the paused work."""
+        s = self.st()
+        done = subprocess.run([sys.executable, "-I", str(SCRIPTS / "switch.py"), "--state", str(self.state), "apply",
+                               "--director", s["ROLE_DIRECTOR"], "--safety", self.NEW_SAFETY, "--crew", s["ROLE_CREW"],
+                               "--session-harness", "antigravity"], capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        return ["ok"]  # the test launch of the new pick
+
+    def update_the_harness(self):
+        """A harness updated itself during the pause, and a session attaches: the resume set is test-launched."""
+        self.set_state(PROBE_HARNESS_VERSIONS="antigravity:0.1")
+        runbox.request(self.run_dir, "attach", session="other")
+        return ["ok"] * 4  # the resume set's pairs
+
+    def send_a_message(self):
+        """A message sent during the pause: after plan approval its job comes before the task loop."""
+        message = self.relay_file("001-from-user.md", "Also cover the empty case.\n")
+        runbox.request(self.run_dir, "message", [str(message)], session="test")
+        return [{"do": "response", "text": "RESULT: NOTED\n"}]
+
+    def test_a_paused_first_round_is_resumed_after_the_workers_that_start_first(self):
+        causes = (("a switch's test launch", self.switch_safety),
+                  ("a harness update's test launch", self.update_the_harness),
+                  ("a waiting message's job", self.send_a_message))
+        for n, (name, cause) in enumerate(causes):
+            with self.subTest(name):
+                if n:
+                    self.doCleanups()
+                    self.setUp()
+                self.set_state(PHASE="execution", STEP="run_task start", STEP3_PROBED="yes")
+                self.paused("conv_first")
+                first = cause()
+                self.behave(*first, "usage")  # the next Crew worker meets a limit, so the driver stops to ask
+                self.drive()
+                self.assertEqual(self.stopped(), ("stopped", "needs-user"), self.output)
+                self.assertEqual(len(self.calls()), len(first) + 2, self.output)  # they did start before it
+                crew = self.calls()[-1]
+                self.assertEqual(crew["conversation"], "conv_first", self.output)
+                self.assertIn("You were interrupted (the run was paused).", crew["prompt"])
+                self.assertEqual(list((self.run_dir / "specs").glob("01-handoff-*")), [])
+
+    def test_a_paused_design_flight_director_is_resumed_after_a_test_launch(self):
+        causes = (("a switch's test launch", self.switch_safety),
+                  ("a harness update's test launch", self.update_the_harness))
+        for n, (name, cause) in enumerate(causes):
+            with self.subTest(name):
+                if n:
+                    self.doCleanups()
+                    self.setUp()
+                self.set_state(STEP="1 probe")  # intake, which starts the Flight Director
+                self.paused("dir_1")
+                first = cause()
+                self.behave(*first, {"do": "response", "text": f"RESULT: RELAY {self.relay_file()}\n",
+                                     "conv_id": "dir_1"})
+                self.drive()
+                self.assertEqual(self.stopped(), ("stopped", "needs-user"), self.output)
+                self.assertEqual(len(self.calls()), len(first) + 2, self.output)
+                director = self.calls()[-1]
+                self.assertEqual((director["conversation"], director["prompt"].splitlines()[0]),
+                                 ("dir_1", "You were interrupted while working on this job. Carry on with it."),
+                                 self.output)
+
+    def test_a_starting_driver_records_a_kept_conversation_only_where_it_is_resumed_from(self):
+        specs = self.run_dir / "specs"
+        first_round = {"PHASE": "execution", "STEP": "run_task 01 impl", "CURRENT_TASK": "01", "LOOP_01": "impl",
+                       "LAST_IMPL_SPEC_01": str(specs / "01-implement.txt"), "WORKER_TAG": "01-implement"}
+        design = {"PHASE": "design", "STEP": "2 design", "WORKER_TAG": "director-start-1", "DIRECTOR_PAIR": DIRECTOR}
+        unset = dict.fromkeys([*first_round, *design, "IMPL_CONVERSATION_ID_01", "DIRECTOR_CONVERSATION_ID"])
+        # (the case, the state beside WORKER_CONV, (IMPL_CONVERSATION_ID_01, DIRECTOR_CONVERSATION_ID) after it)
+        for name, state, want in (
+                ("a first round", first_round, ("kept", None)),
+                ("a resumed fix round", {**first_round, "LOOP_01": "fixing", "WORKER_TAG": "01-fix-1-resume",
+                                         "LAST_IMPL_SPEC_01": str(specs / "01-fix-1.txt")}, ("kept", None)),
+                ("a round with a recorded conversation", {**first_round, "IMPL_CONVERSATION_ID_01": "recorded"},
+                 ("recorded", None)),
+                ("another worker's conversation during a round",
+                 {**first_round, "WORKER_TAG": "director-user-message-1", "DIRECTOR_PAIR": DIRECTOR}, (None, None)),
+                ("a commit round, which is not resumed so",
+                 {**first_round, "LOOP_01": "committing", "WORKER_TAG": "01-commit-1",
+                  "LAST_IMPL_SPEC_01": str(specs / "01-commit-1.txt")}, (None, None)),
+                ("the design Flight Director", design, (None, "kept")),
+                ("an open design conversation", {**design, "DIRECTOR_CONVERSATION_ID": "open"}, (None, "open")),
+                ("a Flight Director pick switched since", {**design, "DIRECTOR_PAIR": GROUND}, (None, None)),
+                ("a job of the design loop", {**design, "STEP": "run_design job"}, (None, None))):
+            with self.subTest(name):
+                self.set_state(**{**unset, **state, "WORKER_CONV": "kept"})
+                # The driver starts up, and stops before it does anything else.
+                with unittest.mock.patch.object(driver.Driver, "where", side_effect=driver.Stop("done")):
+                    self.drive()
+                self.assertEqual((self.st("IMPL_CONVERSATION_ID_01"), self.st("DIRECTOR_CONVERSATION_ID")), want,
+                                 self.output)
 
 
 class UsageLimits(DesignBase):
