@@ -77,7 +77,7 @@ Part of mission-control. Checked against the official Antigravity CLI headless m
   - `overageStatus` (`"rejected"`), `overageDisabledReason` (`"org_level_disabled"`) and `isUsingOverage` (`false`);
   - `unifiedWindows`, with `five_hour` and `seven_day`, each holding `utilization`, `resetsAt` and `status`.
 - The event also carries `uuid` and `session_id` beside `rate_limit_info`.
-- The recording is of a worker that met no limit, so no event with a rejected window is recorded. `ClaudeAdapter` takes the latest `resetsAt` among the windows and the top level whose status is `rejected`; without one, among those whose status is neither `allowed` nor `allowed_warning`. With none, it reads the reset time from the message text.
+- The recording is of a worker that met no limit, so no event with a rejected window is recorded. `ClaudeAdapter` takes the latest `resetsAt` among the windows and the top level whose status is `rejected`; without one, among those whose status is neither `allowed` nor `allowed_warning`. With none, or when that time is past or more than 8 days ahead, it reads the reset time from the message text, trying each `resets ...` form in turn, and an overloaded service (`overloaded_error`, in any case) is retried after `OVERLOAD_RETRY_SECONDS`.
 
 ## Detached processes
 
