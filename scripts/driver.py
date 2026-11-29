@@ -42,8 +42,8 @@ Output: `ERROR RUN_BUSY ...` or `ERROR MISSING_FILE <state>` when it cannot hold
 Driver.run always returns 0; everything else is in driver.json and the outbox.
 
 Crashes: a driver that ends without recording why (killed, or the machine stopped) leaves driver.json saying
-"running". The next one adds 1 to DRIVER_CRASHES; Driver.settled puts it back to 0. At 2, with no question waiting,
-the driver asks whether to carry on (the prompt "crash") instead of running on.
+"running". The next one adds 1 to DRIVER_CRASHES; Driver.settled puts it back to 0. At 2, with no question waiting
+and no stop asked for, the driver asks whether to carry on (the prompt "crash") instead of running on.
 
 Questions: the newest outbox item that awaits an answer is the question the run waits on until a driver has handed its
 answer on (DELIVERED_ANSWER); an older one still unanswered was given up, since a driver stops at every question it
@@ -55,12 +55,13 @@ a relay over (stations.rule_fallback_first); it hands nothing on.
 State keys it writes: STATE_VERSION; INBOX_POS; PENDING_MESSAGES (the paths of messages not yet sent, separated by
 spaces and quoted as shell words, since a run folder's path may contain a space: pending_messages reads them);
 AFTER_LIMIT; DRIVER_CRASHES; USAGE_WAIT_UNTIL (cleared when a wait ends or a stop is read), USAGE_AUTO_RETRIES (the
-retries after a usage limit that the driver made by itself) and LIMIT_RETRY ("launch": let the next worker start, it is
-the retry; "stop": stop before the one after it); and, for its own bookkeeping, LISTENER_LABEL (the label of the
-session that last attached), DRIVER_PROMPT (the name of a prompt it asked itself), DELIVERED_ANSWER (the number of the
-last question whose answer it handed on), RESUME_PROBE_OWED ("yes" from a start that read an attach or adopted the run
-until the test launch that owes has passed, stations.rule_test_launch), and STOP_REQUESTED and FALLBACK_REQUESTED (a
-request read from the inbox that a driver killed before it acted on it must leave to the next one).
+retries after a usage limit that the driver made by itself), USAGE_STEP (cleared once a step settles without a limit)
+and LIMIT_RETRY ("launch": let the next worker start, it is the retry; "stop": stop before the one after it); and, for
+its own bookkeeping, LISTENER_LABEL (the label of the session that last attached), DRIVER_PROMPT (the name of a
+prompt it asked itself), DELIVERED_ANSWER (the number of the last question whose answer it handed on),
+RESUME_PROBE_OWED ("yes" from a start that read an attach or adopted the run until the test launch that owes has
+passed, stations.rule_test_launch), and STOP_REQUESTED and FALLBACK_REQUESTED (a request read from the inbox that a
+driver killed before it acted on it must leave to the next one).
 
 For tests only: when MISSION_CONTROL_TEST_STATIONS names a Python file, Driver.run runs it with runpy.run_path before
 it first looks where the run is, with this module as the global `driver`, so that a test can register stations in a
@@ -301,7 +302,9 @@ class Driver:
             self.read_inbox()
         finally:
             self.starting = False
-        if _number(self.state().get("DRIVER_CRASHES")) >= CRASH_LIMIT and self._waiting_question() is None:
+        # A stop asked for meanwhile goes to the report instead (rule 1): asked, the question would only end in it.
+        if _number(self.state().get("DRIVER_CRASHES")) >= CRASH_LIMIT and self._waiting_question() is None \
+                and not self.stop_requested:
             self.ask("crash", CRASH_PROMPT.format(log=self.run_dir / "logs" / "driver.log"), ["retry", "stop"])
         seam = os.environ.get(TEST_STATIONS)
         if seam:
@@ -334,10 +337,16 @@ class Driver:
         runbox.emit(self.run_dir, "PROMPT", str(path), *words)  # not self.emit, which drops DRIVER_PROMPT
         raise Stop("needs-user")
 
-    def settled(self, limited=False):
+    def settled(self, limited=False, stopped=False):
         """A step settled: a loop or a Flight Director call returned a status other than ERROR. Unless that status is
-        a usage limit (limited), the step completed, so the retries counted against it are done with."""
-        self.state().set(DRIVER_CRASHES=0, **({} if limited else {"USAGE_AUTO_RETRIES": 0}))
+        a usage limit (limited), the step completed, so the retries counted against it are done with. So is the limit
+        that interrupted it (USAGE_STEP), which run_task.interrupted_why gives as the reason a round was interrupted,
+        unless the user left the step unfinished at a prompt (stopped: a pause or a switch there): its round is still
+        to be told it stopped for that limit."""
+        done = {} if limited else {"USAGE_AUTO_RETRIES": 0}
+        if not (limited or stopped):
+            done["USAGE_STEP"] = None
+        self.state().set(DRIVER_CRASHES=0, **done)
 
     def wait_out(self):
         """Wait until USAGE_WAIT_UNTIL, then retry the call a usage limit interrupted (USAGE_RETRY_CALL), on the same

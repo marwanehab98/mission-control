@@ -16,8 +16,9 @@ each time. A route that goes on into the task loop or the final checks (a result
 RUN_QUEUE) hands that call to Driver.then instead of making it.
 
 Status lines it emits (outbox items, through the driver):
-  SAY <text>                       a task merged, the plan approved and where to follow it, or what a script said that
-                                   does not stop the run (base-drift.sh, remove-impl, costs.py, git branch -d)
+  SAY <text>                       a task merged, the plan approved and where to follow it, a pause the user replied,
+                                   or what a script said that does not stop the run (base-drift.sh, remove-impl,
+                                   costs.py, git branch -d)
   RELAY <path>, NOTIFY <path>      a file the Flight Director wrote, as its path; no file it wrote is rewritten
   PROMPT <file> <word>...          a loop's question as it wrote it, or one of the driver's own (driver.ask)
   SWITCH                           the user asked at a usage-limit prompt to change the picks
@@ -66,8 +67,8 @@ ROUTES = {}
 # The first word of a retry string (usage) -> repeat(driver, rest): the call to make again after a usage limit.
 RETRY_CALLS = {}
 
-# The jobs that run on GROUND_CREW_PAIR after plan approval once Step 3 has test-launched it ("Flight Director job
-# models" in references/capsule-communicator.md); every other job runs on ROLE_DIRECTOR.
+# The jobs that run on GROUND_CREW_PAIR after plan approval once the set-up has test-launched it ("A Flight Director
+# call" in references/driver.md); every other job runs on ROLE_DIRECTOR.
 GROUND_CREW_JOBS = ("fix-meta", "pr", "jira-close", "report")
 
 
@@ -100,7 +101,7 @@ def route(driver_, source, code, line, again=None, settle=True):
         driver_._unrouted(f"{source} {line}")
     if word != "ERROR" and settle:
         limited = word == "USAGE_LIMIT" or (word == "PROMPT" and _prompt_parts(line)[1] == common.USAGE_REPLIES)
-        driver_.settled(limited)
+        driver_.settled(limited, stopped=word in ("PAUSED", "SWITCH"))
     handler(driver_, line)
 
 
@@ -723,7 +724,7 @@ def station_intake(driver_):
     send_job(driver_, r.get("FIRST_JOB") or "start", r.get("FIRST_JOB_INPUT") or "none")
 
 
-# -- the set-up of execution (references/capcom/step-3-setup.md)
+# -- the set-up of execution ("Set up execution" in references/driver.md)
 
 def _manifest(driver_):
     """The flight manifest's KEY=VALUE lines; an unreadable one stops the driver with an error."""
@@ -901,7 +902,7 @@ def station_setup(driver_):
     setup(driver_, 2)
 
 
-# -- the task loop and the final checks (references/capcom/step-4-tasks.md, and step-5-finish.md items 1 to 3)
+# -- the task loop and the final checks ("The task loop" and "The final checks" in references/driver.md)
 
 def _loop_call(driver_, source, advance, again):
     """One call of the task loop or the final checks, advance(events, moved), and the routing of its status. Each task
@@ -1045,7 +1046,17 @@ def _loop_prompt(source):
     return shown
 
 
+PAUSED = 'Paused. Say "capcom: switch" to change the picks, or "continue my mission run for {topic}" to carry on.'
+
+
+def _say_paused(driver_):
+    """The user replied "pause" to a prompt: the words CAPCOM says for "capcom: pause". The driver then stops as
+    paused, which wait reports as IDLE, on which the session says nothing, so this note is all the user is told."""
+    driver_.say(PAUSED.format(topic=driver_.state().get("TOPIC", "")))
+
+
 def _paused(driver_, line):
+    _say_paused(driver_)
     raise driver.Stop("paused")
 
 
@@ -1085,7 +1096,7 @@ def station_finish_loop(driver_):
         finish_advance(driver_)
 
 
-# -- landing and the report (references/capcom/step-5-finish.md items 4 to 7)
+# -- landing and the report ("Landing" and "The report" in references/driver.md)
 
 # Item 4's fixed text, with the targets that moved.
 BASE_MOVED = ('{targets} moved while this run worked. Reply "continue" to land the branch as it is (a PR will show any '
@@ -1323,9 +1334,11 @@ def _usage_reset(r):
 
 
 def _usage_step(r):
-    """The step a limit's retries are counted against: USAGE_STEP, a worker's label, without the number at its end.
-    A reviewer's label is its spec file's name, which gets the next free number each time the review is started."""
-    return re.sub(r"-[0-9]+$", "", str(r.get("USAGE_STEP") or ""))
+    """The step a limit's retries are counted against: USAGE_STEP, a worker's label, without the number at its end
+    and without the -resume or -resumed a resumed worker's label ends in (run_task.round_tags, _resume_director). A
+    reviewer's label is its spec file's name, which gets the next free number each time the review is started; and a
+    round's limits, resumed or not, are one step's, else each would start the automatic retries again."""
+    return re.sub(r"(-[0-9]+)?(-resumed?)?$", "", str(r.get("USAGE_STEP") or ""))
 
 
 def _wait_until(r, reset, retry):
@@ -1362,7 +1375,8 @@ def usage(driver_, who, detail, retry):
     r.set(USAGE_RETRY_CALL=retry)
     text, words = common.usage_prompt(who, detail), list(common.USAGE_REPLIES)
     if reset is not None:
-        text += f"\nThe limit resets at {time.strftime('%Y-%m-%d %H:%M', time.localtime(reset))}."
+        text += (f"\nThe limit resets at {time.strftime('%Y-%m-%d %H:%M', time.localtime(reset))}. "
+                 'Reply "wait" to wait until then and retry.')
         words.insert(1, "wait")
     driver_.ask("usage", text, words)
 
@@ -1392,6 +1406,7 @@ def _usage_answered(driver_, word):
             driver_.state().set(OPEN_USAGE_PROMPT="yes")
         if word == "switch":
             _switch_asked(driver_, word)
+        _say_paused(driver_)
         raise driver.Stop("paused")
     else:
         driver_._unrouted(f"prompt usage {word}")
