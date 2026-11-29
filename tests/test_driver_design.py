@@ -801,6 +801,21 @@ class SetUp(DesignBase):
         self.drive()
         self.assert_task_loop(times=2)
 
+    def test_what_a_killed_baseline_left_is_removed_before_it_runs_again(self):
+        # Killed where it could not put the worktree back (SIGKILL, a dead machine), the baseline leaves its build
+        # output; run again on the next start, it must not stop the run with TREE_DIRTY.
+        manifest = self.commit_plan()
+        self.set_state(PHASE="execution", STEP="3 setup", FLIGHT_MANIFEST=str(manifest), BASELINE_OK="yes")
+        self.drive()  # makes the implementation worktree
+        impl = Path(self.st("IMPL_WORKTREE"))
+        (impl / "build-artifact.out").write_text("built\n", encoding="utf-8")
+        self.set_state(STEP="3 setup", BASELINE_OK=None, GATE_RUNNING=f"{self.base} {impl}")
+        self.drive()
+        self.assert_task_loop(times=2)
+        self.assertEqual(self.st("BASELINE_OK"), "yes", self.output)
+        self.assertFalse((impl / "build-artifact.out").exists())
+        self.assertIsNone(self.st("GATE_RUNNING"))
+
     def test_a_failed_init_impl_is_an_error(self):
         sh("git", "-C", str(self.main), "branch", "mission-feature", self.base)  # a branch the user already has
         self.approve(self.commit_plan())

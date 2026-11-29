@@ -367,6 +367,36 @@ class TreeAndWorkers(Base):
         commit_calls = [c for c in self.calls() if "left uncommitted changes" in c["prompt"]]
         self.assertEqual(len(commit_calls), 2)
 
+    def test_what_a_killed_gate_left_is_removed_not_handed_to_a_commit_worker(self):
+        # A gate killed where it could not put the worktree back (SIGKILL, a dead machine) leaves its build output.
+        # The next start finds the phase still `check` and a fresh commit round: the output must be removed, not
+        # committed onto the feature branch as the Crew's uncommitted work.
+        (self.impl / "work.py").write_text("x = 1\n")
+        sh("git", "-C", str(self.impl), "add", "work.py")
+        sh("git", "-C", str(self.impl), "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "work")
+        head = self.impl_head()
+        self.state.write_text(json.dumps({
+            **self.st(), "CURRENT_TASK": "01", "LOOP_01": "check", "PAIR_01": "antigravity:g@high",
+            "BASE_SHA_01": self.base, "REVIEW_BASE_SHA_01": self.base, "COMMIT_ROUNDS_01": "0",
+            "GATE_RUNNING": f"{head} {self.impl}"}))
+        (self.impl / "build-artifact.out").write_text("built\n")
+        self.behave("pass", "pass")
+        self.expect(0, "QUEUE_EMPTY")
+        self.assertEqual([c for c in self.calls() if "left uncommitted changes" in c["prompt"]], [])
+        self.assertEqual(self.st("LAST_MERGED"), head)
+        self.assertFalse((self.impl / "build-artifact.out").exists())
+        self.assertIsNone(self.st("GATE_RUNNING"))
+
+    def test_a_gate_marks_its_worktree_while_it_runs(self):
+        seen = self.tmp / "seen"
+        rv = Path(self.st("FLIGHT_MANIFEST"))
+        rv.write_text(rv.read_text() + f"VERIFY_2=cp {self.state} {seen}\n")
+        self.behave("commit", "pass", "pass")
+        self.expect(0, "QUEUE_EMPTY")
+        head = self.st("LAST_MERGED")
+        self.assertEqual(json.loads(seen.read_text())["GATE_RUNNING"], f"{head} {self.impl}")
+        self.assertIsNone(self.st("GATE_RUNNING"))
+
     def test_no_commits_escalates(self):
         self.behave("nocommit")
         self.expect(20, "ESCALATE")

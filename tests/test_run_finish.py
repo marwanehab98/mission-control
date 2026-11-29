@@ -402,6 +402,17 @@ class Verify(Finish):
         again, _ = self.expect(30, "PROMPT", "--reply", "maybe")
         self.assertEqual(first, again)
 
+    def test_what_a_killed_verification_left_is_removed_before_it_runs_again(self):
+        # Killed where it could not put the worktree back (SIGKILL, a dead machine), the verification leaves its
+        # build output; run again, it must not stop the run with TREE_DIRTY.
+        self.state.write_text(json.dumps({**self.st(), "FIN_PHASE": "verify",
+                                          "GATE_RUNNING": f"{self.base} {self.impl}"}))
+        (self.impl / "build-artifact.out").write_text("built\n")
+        last, _ = self.expect(0, "VERIFIED")
+        self.assertEqual(last, f"VERIFIED {self.run_dir / 'verify-1.log'}")
+        self.assertFalse((self.impl / "build-artifact.out").exists())
+        self.assertIsNone(self.st("GATE_RUNNING"))
+
     def test_gate_that_cannot_run_is_an_error(self):
         Path(self.st("FLIGHT_MANIFEST")).write_text("FEATURE_BRANCH=feature\n")
         self.behave("pass")

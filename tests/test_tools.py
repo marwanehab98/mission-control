@@ -134,6 +134,25 @@ class GateTests(unittest.TestCase):
         self.assertLess(elapsed, 4.0)
         self.assertIn("VERIFY_1 timed out", out)
 
+    def test_a_stop_signal_still_puts_the_worktree_back(self):
+        # A pause sends TERM to whatever script runs; output a check already wrote must not be left behind, or the
+        # next gate run finds TREE_DIRTY and the next check-tree.sh takes it for a worker's uncommitted work.
+        import signal as _signal
+        import time as _time
+        self.rv.write_text(f"VERIFY_1=touch build-artifact.out && touch {self.d / 'started'} && sleep 30\n")
+        proc = subprocess.Popen([sys.executable, "-I", str(GATE), "--flight-manifest", str(self.rv),
+                                 "--worktree", str(self.wt), "--head", self.head,
+                                 "--log", str(self.d / "gates" / "baseline-{n}.log"), "--prefix", "VERIFY"],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        deadline = _time.monotonic() + 10
+        while not (self.d / "started").exists() and _time.monotonic() < deadline:
+            _time.sleep(0.05)
+        proc.send_signal(_signal.SIGTERM)
+        out, _ = proc.communicate(timeout=10)
+        self.assertEqual(proc.returncode, 128 + _signal.SIGTERM, out)
+        self.assertEqual(sh("git", "-C", str(self.wt), "status", "--porcelain", "--untracked-files=all"), "")
+        self.assertEqual(self.gate("--skip", "VERIFY_1")[0], 0)
+
 
 class MergeLocalTests(unittest.TestCase):
     """The user's "merge locally" choice at the end of a run: fast-forward only, never losing their work."""
