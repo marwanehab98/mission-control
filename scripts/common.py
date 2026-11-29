@@ -205,23 +205,35 @@ def write_atomic(path, text):
         raise
 
 
-class _FileLock:
-    """An flock on <path>; blocking by default, or Done(ERROR, busy_line) when non-blocking and held."""
+# Seconds a non-blocking lock keeps trying before it counts as held: readers (autopilot wait, status, the deck,
+# workspace) take the run's driver lock for a moment to see whether a driver holds it.
+BUSY_RETRY = 0.5
 
-    def __init__(self, path, blocking=True, busy_line=None):
-        self.path, self.blocking, self.busy_line, self.fh = Path(path), blocking, busy_line, None
+
+class _FileLock:
+    """An flock on <path>; blocking by default, or Done(ERROR, busy_line) when non-blocking and still held after
+    retry seconds."""
+
+    def __init__(self, path, blocking=True, busy_line=None, retry=0):
+        self.path, self.blocking, self.busy_line, self.retry, self.fh = Path(path), blocking, busy_line, retry, None
 
     def __enter__(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.fh = self.path.open("a+", encoding="utf-8")
         flags = fcntl.LOCK_EX | (0 if self.blocking else fcntl.LOCK_NB)
-        try:
-            fcntl.flock(self.fh, flags)
-        except BlockingIOError:
-            self.fh.seek(0)
-            holder = self.fh.read().strip()
-            self.fh.close()
-            raise Done(ERROR, (self.busy_line or "ERROR LOCKED {holder}").format(holder=holder or "?"))
+        deadline = time.monotonic() + self.retry
+        while True:
+            try:
+                fcntl.flock(self.fh, flags)
+                break
+            except BlockingIOError:
+                if time.monotonic() < deadline:
+                    time.sleep(0.05)  # whoever only looked at the lock lets go of it again in a moment
+                    continue
+                self.fh.seek(0)
+                holder = self.fh.read().strip()
+                self.fh.close()
+                raise Done(ERROR, (self.busy_line or "ERROR LOCKED {holder}").format(holder=holder or "?"))
         if not self.blocking:
             self.fh.seek(0)
             self.fh.truncate()
@@ -595,8 +607,9 @@ def _record_call(run_dir, call=None):
 @contextlib.contextmanager
 def hold_run(state_path):
     """Hold the run for the length of the block: stop every child on SIGINT/SIGTERM/SIGHUP, hold the run's driver
-    lock so two scripts never work on it at once (Done(ERROR, RUN_BUSY) when it is held), record the call for
-    watch.py, and stop an orphaned worker first. Any number of call(body) may run inside the block."""
+    lock so two scripts never work on it at once (Done(ERROR, RUN_BUSY) when it is still held after BUSY_RETRY
+    seconds, so a reader's brief look is waited out), record the call for watch.py, and stop an orphaned worker
+    first. Any number of call(body) may run inside the block."""
     old = {}
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         try:
@@ -607,7 +620,7 @@ def hold_run(state_path):
         if not Path(state_path).is_file():
             raise Done(ERROR, f"ERROR MISSING_FILE {state_path}")
         lock = Path(state_path).resolve().parent / ".driver.lock"
-        with _FileLock(lock, blocking=False,
+        with _FileLock(lock, blocking=False, retry=BUSY_RETRY,
                        busy_line="ERROR RUN_BUSY another mission-control script is running on this run ({holder}); "
                                  "wait for it to finish"):
             record = _record_call(lock.parent)
