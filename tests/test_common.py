@@ -83,6 +83,17 @@ class UsageLimitText(unittest.TestCase):
         got = common.usage_limit("claude", "API Error: 529 overloaded_error", now=1000.0)
         self.assertEqual(got.resets_at, 1300.0)
 
+    def test_the_overload_retry_set_in_the_runs_state_is_used(self):
+        # check_settings accepts OVERLOAD_RETRY_SECONDS in state.json, so the delay must honour it there too.
+        state = {"OVERLOAD_RETRY_SECONDS": "60"}
+        self.assertEqual(common.overload_retry_seconds(state), 60)
+        for harness, text in (("claude", "API Error: 529 overloaded_error"),
+                              ("antigravity", "RESOURCE_EXHAUSTED: 503 overloaded_error")):
+            with self.subTest(harness=harness):
+                self.assertEqual(common.usage_limit(harness, text, now=1000.0, state=state).resets_at, 1060.0)
+        with unittest.mock.patch.dict(os.environ, {"OVERLOAD_RETRY_SECONDS": "90"}):
+            self.assertEqual(common.overload_retry_seconds(state), 90)  # the environment still wins
+
 
 class StateAndLock(unittest.TestCase):
     def setUp(self):
@@ -656,6 +667,33 @@ class TurnStats(unittest.TestCase):
         runner._turn_stats(harnesses.ClaudeAdapter, "s-5", True, none)
         self.assertEqual(none, {"turns": 2})
         self.assertNotIn("s-5", json.loads(record.read_text()))
+
+    def test_a_turn_that_reports_nothing_keeps_the_running_totals(self):
+        # A resumed turn that ends in an error envelope reports no usage (Antigravity) or a cost of 0 (Claude Code);
+        # the totals recorded so far must stay, or the next turn logs the whole conversation as its own share.
+        d = Path(removed_after(self, tempfile.mkdtemp()))
+        st = d / "state.json"
+        st.write_text(json.dumps({"RUN_DIR": str(d)}))
+        runner = common.WorkerRunner(Run(st))
+        record = d / "logs" / "usage-so-far.json"
+        runner._turn_stats(harnesses.AntigravityAdapter, "c-1", False, {"tokens": 5000, "turns": 2,
+                                                                         "model_time": "10s"})
+        failed = common.envelope_stats({"status": "ERROR", "error": "RESOURCE_EXHAUSTED"})
+        runner._turn_stats(harnesses.AntigravityAdapter, "c-1", True, failed)
+        self.assertEqual(json.loads(record.read_text())["c-1"], "5000,2,10")
+        third = {"tokens": 8000, "turns": 3, "model_time": "15s"}
+        runner._turn_stats(harnesses.AntigravityAdapter, "c-1", True, third)
+        self.assertEqual(third, {"tokens": 3000, "turns": 1, "model_time": "5s"})
+        # Only some fields reported: each keeps its own highest value.
+        runner._turn_stats(harnesses.AntigravityAdapter, "c-1", True, {"tokens": 9000})
+        self.assertEqual(json.loads(record.read_text())["c-1"], "9000,3,15")
+
+        for resumed, cost in ((False, 0.5), (True, 0.0)):
+            runner._turn_stats(harnesses.ClaudeAdapter, "s-1", resumed, {"cost": f"${cost:.2f}"}, cost=cost)
+        self.assertEqual(json.loads(record.read_text())["s-1"], ",,,0.5")
+        last = {"cost": "$0.80"}
+        runner._turn_stats(harnesses.ClaudeAdapter, "s-1", True, last, cost=0.8)
+        self.assertEqual(last["cost"], "$0.30")
 
     def test_agy_record_stays_three_fields_without_a_cost(self):
         d = Path(removed_after(self, tempfile.mkdtemp()))

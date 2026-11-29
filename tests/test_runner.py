@@ -300,6 +300,32 @@ class RunnerUnitTests(MultiHarnessBase):
         self.assertEqual(runner.run("p2", pair="claude:opus@high", worktree=self.impl)[0], "usage")
         self.assertEqual(runner.run("p3", pair="claude:opus@high", worktree=self.impl)[0], "usage")
 
+    def test_a_worker_that_exits_without_a_result_keeps_its_conversation(self):
+        # The stream's init event named the conversation; a usage limit or a crash before any result must still
+        # hand it back, so the work can be resumed in it (as a timeout does).
+        init = {"event": {"type": "system", "subtype": "init", "session_id": "s_init"}}
+        self.claude_behave(
+            {"do": "script", "session_id": "s_init", "steps": [init, {"stderr": "Error: quota exceeded for this "
+                                                                                "project"}]},
+            {"do": "script", "session_id": "s_init", "steps": [init, {"stderr": "fatal: worker crashed"}]},
+        )
+        runner = self._runner()
+        usage = runner.run("p1", pair="claude:opus@high", worktree=self.impl)
+        self.assertEqual((usage[0], usage[3]), ("usage", "s_init"))
+        crash = runner.run("p2", pair="claude:opus@high", worktree=self.impl)
+        self.assertEqual((crash[0], crash[3]), ("stopped", "s_init"))
+
+    def test_the_overload_retry_set_in_the_runs_state_is_used(self):
+        s = self.st()
+        s["OVERLOAD_RETRY_SECONDS"] = "60"
+        self.state.write_text(json.dumps(s))
+        self.claude_behave({"do": "response", "raw_stdout": "", "raw_stderr": "API Error: 529 overloaded_error",
+                            "rc": 1})
+        before = time.time()
+        res = self._runner().run("p", pair="claude:opus@high", worktree=self.impl)
+        self.assertEqual(res[0], "usage")
+        self.assertLessEqual(int(self.st("USAGE_RESET")) - before, 61)
+
     def test_a_crash_is_not_a_failed_resume_because_the_stream_mentions_a_session(self):
         self.claude_behave(
             {"do": "response", "raw_stdout": self.INNOCUOUS + "\nfatal: worker crashed", "rc": 1},
