@@ -1097,7 +1097,9 @@ class WorkerRunner:
     def _abandon_worker(self, entry, kids, log_fh, line):
         """Clean up after exec_prompt is unwound by an exception: stop the worker and what it started (kids: listed
         while it ran), close its log, and drop it from _CHILDREN; WORKER_PID is cleared only once it has exited,
-        so reap_orphan_worker still finds one that could not be stopped. Never raises: the exception goes on."""
+        so reap_orphan_worker still finds one that could not be stopped. WORKER_CONV and WORKER_TAG are kept: the
+        worker did not settle, and its conversation is what an interrupted Crew round or design-phase Flight Director
+        is resumed in. The next worker's start clears them. Never raises: the exception goes on."""
         proc = entry[0]
         try:
             if proc.poll() is None or kids:
@@ -1108,8 +1110,8 @@ class WorkerRunner:
         try:
             if entry in _CHILDREN:
                 _CHILDREN.remove(entry)
-            if proc.poll() is not None:
-                self._forget_worker(entry)
+            if proc.poll() is not None and self.r.get("WORKER_PID") == str(proc.pid):
+                self.r.set(WORKER_PID=None, WORKER_EXE=None)
         except Exception:  # noqa: BLE001
             pass
         try:

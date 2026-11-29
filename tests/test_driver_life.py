@@ -20,6 +20,15 @@ import driver  # noqa: E402
 import runbox  # noqa: E402
 
 
+def setUpModule():
+    # These tests run a driver without the rules and deliveries of stations.py. Another test module run in the same
+    # process imports it, which registers them in driver.py's tables, so they are set aside while these tests run.
+    for table in (driver.RULES, driver.DELIVERIES):
+        patcher = unittest.mock.patch.dict(table, clear=True)
+        patcher.start()
+        unittest.addModuleCleanup(patcher.stop)
+
+
 class Start(DriverBase):
     def test_unrouted_step_stops_with_an_error(self):
         self.set_state(STEP="9 nowhere")

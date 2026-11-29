@@ -32,7 +32,8 @@ Exit codes: none of its own; driver.json records why a driver stopped (driver.py
 
 State keys it writes: STEP and PHASE (the set-up's, "5 <item>" in landing, done); those of a Flight Director call
 (JOB_RETRIES, FALLBACKS, WAITING_ON, OPEN_RELAY, OPEN_USAGE_PROMPT, LAST_DIRECTOR_OP, LAST_DIRECTOR_ARG,
-LAST_DIRECTOR_RESULT, DIRECTOR_PAIR, DIRECTOR_RESUMED, and the LAST_DIRECTOR_SPEC of a resume); the set-up's
+LAST_DIRECTOR_RESULT, DIRECTOR_PAIR, DIRECTOR_RESUMED, and the LAST_DIRECTOR_SPEC of a resume); DELIVERED_ANSWER (a
+relay a requested fallback takes over); the set-up's
 (FLIGHT_MANIFEST and the values it holds, BASELINE_OK, BASELINE_FAILS, META_FAILS, STEP3_PROBED), SWITCH_PROBE and
 RESUME_PROBE_OWED (cleared once its test launch passed); those of a usage limit: USAGE_RETRY_CALL (the call a retry
 repeats), USAGE_LAST_STEP (the step the retries are counted against), USAGE_AUTO_RETRIES and USAGE_WAIT_UNTIL (usage);
@@ -596,6 +597,30 @@ def rule_message(driver_):
     if not message_due(driver_):
         return False
     send_job(driver_, "user-message", driver.pending_messages(driver_.state())[0])
+    return True
+
+
+def rule_fallback_first(driver_):
+    """Rule 3: a fallback asked for in the design phase is the driver's next action, ahead of an open relay, which is
+    the usual reason to ask for one. The fallback takes that relay over, so the relay counts as answered
+    (DELIVERED_ANSWER). The fallback's input names it (OPEN_RELAY stays), and the fallback reads the user's answer in
+    RELAY_DIR if there is one. A waiting prompt is not taken over: the third fallback in a row asks one, which every
+    start would then ask again without ever reading the reply. Nor does a fallback start during a usage wait or at a
+    usage prompt: it would run on the same sign-in as the limited call and meet the same limit. rule_fallback takes
+    what this rule leaves."""
+    if not driver_.fallback_requested:
+        return False
+    r = driver_.state()
+    if not _design(r) or r.get("USAGE_WAIT_UNTIL") or r.get("OPEN_USAGE_PROMPT") == "yes":
+        return False
+    question = driver_._waiting_question()
+    if question is not None:
+        if question["kind"] != "RELAY":
+            return False
+        # Nothing else is written: a driver killed before the fallback's call returns leaves the request and
+        # OPEN_RELAY, so the next one starts the same fallback.
+        r.set(DELIVERED_ANSWER=question["n"])
+    director_failed(driver_)
     return True
 
 
@@ -1347,8 +1372,9 @@ driver.PROMPTS.update({"director-failed": _failed_twice_answered, "usage": _usag
                        "base-drift": _base_moved_answered, "fallbacks": _fallbacks_answered})
 driver.RULES.update({"limit-retry": lambda driver_: repeat_call(driver_, driver_.state().get("USAGE_RETRY_CALL")),
                      "probe-due": lambda driver_: _resume_probe_due(driver_.state()),
-                     "test-launch": rule_test_launch, "old-usage-prompt": rule_old_usage_prompt,
-                     "saved-result": rule_saved_result, "fallback": rule_fallback, "message": rule_message})
+                     "test-launch": rule_test_launch, "fallback-first": rule_fallback_first,
+                     "old-usage-prompt": rule_old_usage_prompt, "saved-result": rule_saved_result,
+                     "fallback": rule_fallback, "message": rule_message})
 
 
 def _deliver_relay(driver_, question, answer):

@@ -230,13 +230,16 @@ def last_crew_pair(run, t):
 
 
 def interrupted_why(run, tag, switched):
-    """Why the last worker of the round `tag` stopped; switched: the task's pair is no longer the one it ran on."""
+    """Why the last worker of the round `tag` stopped; switched: the task's pair is no longer the one it ran on. A pause
+    is read from driver.json. Under a driver that is the running driver's record, whose previous_reason says why the one
+    before it stopped; for a loop run with no driver it is the record of the driver that stopped."""
     if run.get("USAGE_STEP") in round_tags(tag):
         return "a usage limit"
     if switched:
         return "the run's picks were switched"
     record = runbox.read_driver(run.run_dir) or {}
-    return "the run was paused" if record.get("reason") == "paused" else "the run stopped unexpectedly"
+    reason = record.get("previous_reason") if record.get("state") == "running" else record.get("reason")
+    return "the run was paused" if reason == "paused" else "the run stopped unexpectedly"
 
 
 RESUME_INTERRUPTED = ("You were interrupted ({why}). The worktree is as you left it: run git status and git diff before "

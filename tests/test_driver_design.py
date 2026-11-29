@@ -934,8 +934,8 @@ class SwitchAndAttach(DesignBase):
         return again
 
     def assert_the_fallback_took_over(self, relay, again, asked):
-        """Since the relay: the fallback, told that it is open, then the job sent again to it, whose new relay the driver
-        waits on; no call went to dir_1. The relay taken over (outbox item asked) counts as answered."""
+        """Since the relay: the fallback, told that it is open, then the job sent again to it, whose new relay the
+        driver waits on; no call went to dir_1. The relay taken over (outbox item asked) counts as answered."""
         self.assertEqual(self.stopped(), ("stopped", "needs-user"), self.output)
         since = self.calls()[1:]
         self.assertEqual([(c["conversation"], "JOB: resume" in c["prompt"]) for c in since],

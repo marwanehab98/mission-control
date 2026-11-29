@@ -5,9 +5,10 @@ life. It holds the run (common.hold_run), then goes where the run is (Driver.whe
 records why in driver.json. It talks to the session only through the run folder's records (runbox.py).
 
 Driver.where does the first of these that holds (references/driver.md): a stop; the test launch after a switch, an
-attach or an adoption; an open question; a 1.6.0 run's usage-limit prompt, or a relay no outbox item carries; a usage
-wait; a saved Flight Director result; a fallback; a waiting message (not before a loop held back for an owed test
-launch, below, has run again); else the station of STEP. Before the task loop starts a task, Driver.message_waits
+attach or an adoption; a requested fallback that may go ahead of an open relay (stations.rule_fallback_first); an open
+question; a 1.6.0 run's usage-limit prompt, or a relay no outbox item carries; a usage wait; a saved Flight Director
+result; a requested fallback; a waiting message (not before a loop held back for an owed test launch, below, has run
+again); else the station of STEP. Before the task loop starts a task, Driver.message_waits
 (common.yield_hook) reads the inbox, and the loop yields while a message waits. A route that goes on into the task loop
 or the final checks hands that call to Driver.then, which makes it once the calls that led there have returned, so that
 a run's loop calls never pile up on Python's stack.
@@ -284,7 +285,11 @@ class Driver:
             self.state().incr("DRIVER_CRASHES")
         if self.state().get("STATE_VERSION") is None:
             self.state().set(STATE_VERSION=STATE_VERSION, RESUME_PROBE_OWED="yes")  # an adopted 1.6.0 run
-        runbox.write_driver(self.run_dir, **identity, state="running", reason="", detail="")
+        # This record replaces the one in which the driver before this one said why it stopped, and an interrupted
+        # round is told why it was (run_task.interrupted_why), so the reason is kept. A driver that died gave none.
+        stopped = previous is not None and previous.get("state") == "stopped"
+        runbox.write_driver(self.run_dir, **identity, state="running", reason="", detail="",
+                            previous_reason=(previous.get("reason") or "") if stopped else "")
         common.launch_hook, common.strict_launch = self.launch_decision, True
         common.yield_hook = self.message_waits
         self.starting = True
@@ -485,6 +490,8 @@ class Driver:
             self._report()
             return
         if self._rule("test-launch"):
+            return
+        if self._rule("fallback-first"):
             return
         question = self._waiting_question()
         if question is not None:
