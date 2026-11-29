@@ -202,7 +202,7 @@ class Driver:
         self.reporting = False  # the report station is running because a stop was asked for
         self.probing = False  # a test launch of the driver's own is under way (stations.probe)
         self.retry_asked = False  # the user replied "retry" at the usage prompt, and that retry's worker is still due
-        self.loop_held = False  # a loop held back for the owed test launch has not run again yet (rule 10 waits for it)
+        self.loop_held = False  # a loop held back for the owed test launch has not run again yet (rule 11 waits for it)
         self.answers = {}  # an outbox number -> the inbox item that answers it, as read_inbox met them
         self.next_call = None  # (call, its keyword arguments), left to be made once the calls under way return (then)
 

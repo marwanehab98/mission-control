@@ -164,7 +164,7 @@ def send_job(driver_, job, input):
 
 
 def _director_settled(driver_, line):
-    # WAITING_ON goes too: no job is open now, which rule 10 waits for.
+    # WAITING_ON goes too: no job is open now, which rule 11 waits for.
     driver_.state().set(JOB_RETRIES=0, OPEN_RELAY=None, OPEN_USAGE_PROMPT=None, LAST_DIRECTOR_OP=None,
                         LAST_DIRECTOR_ARG=None, LAST_DIRECTOR_RESULT=None, WAITING_ON=None)
     director_result(driver_, rest_path(result_words(line), 1))
@@ -383,7 +383,7 @@ def _design_consult(driver_, line):
 
 def _held_for_message(driver_, what):
     """Whether the design loop's next job or consult (what, as the log names it) waits for a message that goes first;
-    a wait is logged. Sending nothing is enough: the calls that led here return, rule 10 sends the message, and the
+    a wait is logged. Sending nothing is enough: the calls that led here return, rule 11 sends the message, and the
     station run_design has the design loop print the job or consult again."""
     if not message_due(driver_):
         return False
@@ -582,15 +582,15 @@ def _owed_launch_first(driver_):
 
 
 def message_due(driver_):
-    """Whether rule 10 sends a waiting message now. The design loop's routes ask the same, and must ask just this: a
-    job they held back while rule 10 sent nothing would be printed and held back again for ever."""
+    """Whether rule 11 sends a waiting message now. The design loop's routes ask the same, and must ask just this: a
+    job they held back while rule 11 sent nothing would be printed and held back again for ever."""
     r = driver_.state()
     return bool(driver.pending_messages(r)) and not driver_.loop_held and r.get("WAITING_ON") != "director" \
         and r.get("STEP") != "2 design"
 
 
 def rule_message(driver_):
-    """Rule 10: a message the user sent goes to the Flight Director as job user-message once none of its jobs is open
+    """Rule 11: a message the user sent goes to the Flight Director as job user-message once none of its jobs is open
     (WAITING_ON). At STEP 2 design one always is: the design job has led nowhere yet, and sending it again is the
     station's. A message sent first would become the job a fallback resends, over and over. A loop held back for the
     owed test launch runs again first (Driver.loop_held), so the message still waits for the task in progress."""
@@ -903,7 +903,7 @@ def _loop_consult(driver_, line):
 
 
 def _yielded(driver_, line):
-    # Back to where the run is, whose rule 10 sends the message. The loop yields only before it starts a task, so no job
+    # Back to where the run is, whose rule 11 sends the message. The loop yields only before it starts a task, so no job
     # it asked for is open: a WAITING_ON left by a job that was cut off must not keep the message waiting, and the loop
     # yielding, forever.
     driver_.state().set(WAITING_ON=None)
@@ -1289,7 +1289,7 @@ def _usage_answered(driver_, word):
         driver_.stop_requested = True
     elif word in ("switch", "pause"):
         if retry == "director":
-            # Nothing was done: the call stays to be asked about again (rule 5), unless a switch of the Flight
+            # Nothing was done: the call stays to be asked about again (rule 6), unless a switch of the Flight
             # Director pick drops it. A test launch or the design loop is made again by its step.
             driver_.state().set(OPEN_USAGE_PROMPT="yes")
         if word == "switch":
@@ -1300,7 +1300,7 @@ def _usage_answered(driver_, word):
 
 
 def rule_old_usage_prompt(driver_):
-    """Rule 5: the Flight Director's usage-limit prompt a 1.6.0 session was paused at (OPEN_USAGE_PROMPT). It recorded
+    """Rule 6: the Flight Director's usage-limit prompt a 1.6.0 session was paused at (OPEN_USAGE_PROMPT). It recorded
     the call in LAST_DIRECTOR_OP and LAST_DIRECTOR_ARG as the driver does, so the prompt is asked again, and retry
     makes that call. The driver keeps the key too when a switch or a pause leaves its own prompt unanswered."""
     if driver_.state().get("OPEN_USAGE_PROMPT") != "yes":
