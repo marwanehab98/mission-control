@@ -164,14 +164,16 @@ def send_job(driver_, job, input):
 
 def _director_settled(driver_, line):
     # WAITING_ON goes too: no job is open now, which rule 10 waits for.
-    driver_.state().set(JOB_RETRIES=0, FALLBACKS=0, OPEN_RELAY=None, OPEN_USAGE_PROMPT=None, LAST_DIRECTOR_OP=None,
+    driver_.state().set(JOB_RETRIES=0, OPEN_RELAY=None, OPEN_USAGE_PROMPT=None, LAST_DIRECTOR_OP=None,
                         LAST_DIRECTOR_ARG=None, LAST_DIRECTOR_RESULT=None, WAITING_ON=None)
     director_result(driver_, rest_path(result_words(line), 1))
 
 
 def _director_relay(driver_, line):
-    # run_director has set OPEN_RELAY and LAST_DIRECTOR_RESULT.
-    driver_.state().set(WAITING_ON="user", OPEN_USAGE_PROMPT=None, LAST_DIRECTOR_OP=None, LAST_DIRECTOR_ARG=None)
+    # run_director has set OPEN_RELAY and LAST_DIRECTOR_RESULT. A question for the user is the job getting somewhere,
+    # so no fallbacks in a row any more.
+    driver_.state().set(FALLBACKS=0, WAITING_ON="user", OPEN_USAGE_PROMPT=None, LAST_DIRECTOR_OP=None,
+                        LAST_DIRECTOR_ARG=None)
     driver_.emit("RELAY", result_words(line)[1])
     raise driver.Stop("needs-user")
 
@@ -257,6 +259,11 @@ def director_result(driver_, saved):
     r = driver_.state()
     for row_word, where, action in RESULT_ROWS:
         if word and row_word in (word, ANY) and where(r):
+            if row_word != "RESUMED":
+                # The job got somewhere, which ends the fallbacks in a row. A fallback's RESUMED says only that it
+                # read the documents: were it to end them, a job that always loses its Flight Director would never
+                # have the user asked. Nor does a result no row takes, which is a loss itself.
+                r.set(FALLBACKS=0)
             action(driver_, saved, words)
             return
     r.log(f"Flight Director result not taken here (STEP={r.get('STEP', '')}): {' '.join(words)[:200]}")

@@ -609,6 +609,45 @@ class InterruptedDirector(DesignBase):
                     self.assertTrue(d.stop_requested)
                     self.assertEqual(len(self.calls()), n + 2)
 
+    def test_a_job_that_keeps_losing_the_flight_director_asks_although_every_fallback_resumes(self):
+        # A fallback's RESUMED says only that it read the documents: the job it takes over has got no further.
+        resumed = self.fd("RESULT: RESUMED", "dir_2")
+        notice = {"do": "response", "text": f"RESULT: NOTIFY {self.relay_file('notify-001.md', 'On it.')}\n"}
+        for how, loss in (("the call fails", ["error"]),
+                          ("a result nothing takes", [{"do": "response", "text": "RESULT: BOGUS\n"}]),
+                          ("a notice, then the call fails", [notice, "error"])):
+            with self.subTest(how):
+                n = len(self.calls())
+                self.interrupted(STEP="go", FALLBACKS=None)
+                self.set_state(DELIVERED_ANSWER=len(self.outbox()), OPEN_RELAY=None)
+                self.calling(lambda d: stations.send_job(d, "lens-done", "/r/lens-1.md"))
+                self.behave(*loss, resumed, *loss, resumed, *loss)
+                self.drive()
+                self.assertEqual(self.stopped(), ("stopped", "needs-user"), self.output)
+                self.assertEqual(self.st("DRIVER_PROMPT"), "fallbacks", self.output)
+                jobs = [what for what, _ in self.made()[n:] if what in ("resume", "lens-done")]
+                # A notice's acknowledgement is neither: it is left out.
+                self.assertEqual(jobs, ["lens-done", "resume", "lens-done", "resume", "lens-done"], self.output)
+
+    def test_a_result_that_takes_the_job_onward_ends_the_count(self):
+        # Two fallbacks ran, the job then got somewhere, and a later loss gets a fallback again.
+        concepts = self.tmp / "concepts.md"
+        concepts.write_text("concepts\n", encoding="utf-8")
+        with self.subTest("a result the run takes"):
+            self.interrupted(STEP="go", FALLBACKS="2")
+            self.calling(lambda d: stations.send_job(d, "lens-done", "/r/lens-1.md"))
+            self.behave(self.fd(f"RESULT: NEED lens {concepts}"), "write-output", "error",
+                        self.fd("RESULT: RESUMED", "dir_2"))
+            self.run_to_a_relay("dir_2")
+            self.assertEqual(self.st("DRIVER_PROMPT"), None, self.output)
+            self.assertEqual([what for what, _ in self.made()].count("resume"), 1, self.output)
+        with self.subTest("a relay"):
+            self.interrupted(STEP="go", FALLBACKS="2")
+            self.set_state(DELIVERED_ANSWER=len(self.outbox()))
+            self.calling(lambda d: stations.send_job(d, "lens-done", "/r/lens-2.md"))
+            self.run_to_a_relay("dir_1")
+            self.assertEqual(self.st("FALLBACKS"), "0", self.output)
+
 
 class ResumeJobText(unittest.TestCase):
     def test_resume_job_tells_the_director_to_read_the_relays(self):
