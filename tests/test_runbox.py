@@ -1,5 +1,7 @@
 """Tests for runbox.py: the settings and the run folder's records."""
+import contextlib
 import datetime
+import fcntl
 import json
 import subprocess
 import sys
@@ -294,6 +296,31 @@ sys.stdin.read()
 """
 
 
+@contextlib.contextmanager
+def a_look_under_way(look):
+    """Run look(), a command's look at a lock (runbox.driver_pid, switch.lock_free), in another thread, and hold it
+    at the moment it has the lock file in its grip, for the length of the block: so that a look made in the block
+    comes in the middle of it, as two commands' looks at the same moment can."""
+    real, held, go_on = fcntl.flock, threading.Event(), threading.Event()
+
+    def flock(fh, op):
+        real(fh, op)
+        if threading.current_thread() is looker and op & fcntl.LOCK_NB:
+            held.set()
+            go_on.wait(10)
+
+    looker = threading.Thread(target=look)
+    with unittest.mock.patch("fcntl.flock", flock):
+        looker.start()
+        try:
+            if not held.wait(10):
+                raise AssertionError("the look never took the lock file")
+            yield
+        finally:
+            go_on.set()
+            looker.join(10)
+
+
 def hold_driver_lock(test, run_dir):
     """A process holding <run_dir>/.driver.lock; it is gone when the test ends."""
     proc = subprocess.Popen([sys.executable, "-I", "-c", HOLDER, str(Path(run_dir) / ".driver.lock")],
@@ -338,6 +365,22 @@ class DriverRecord(RunDir):
         holder.wait()
         self.assertIsNone(runbox.driver_pid(self.run_dir))
         self.assertTrue(lock.exists())
+
+    def test_looks_at_the_same_moment_do_not_take_each_other_for_a_driver(self):
+        # wait polls the lock twice a second, and status, start and the deck look at it too: a look that comes while
+        # another is under way must still see that no driver holds the run.
+        import switch
+        runbox.write_driver(self.run_dir, pid=4321, state="running")
+        lock = self.run_dir / ".driver.lock"
+        lock.touch()
+        with a_look_under_way(lambda: runbox.driver_pid(self.run_dir)):
+            self.assertIsNone(runbox.driver_pid(self.run_dir))
+            self.assertFalse(runbox.lock_held(lock))
+            self.assertTrue(switch.lock_free(lock))
+        hold_driver_lock(self, self.run_dir)  # and a driver that holds the run is still seen
+        self.assertEqual(runbox.driver_pid(self.run_dir), 4321)
+        self.assertTrue(runbox.lock_held(lock))
+        self.assertFalse(switch.lock_free(lock))
 
     def test_driver_pid_is_none_when_the_record_names_no_process(self):
         hold_driver_lock(self, self.run_dir)

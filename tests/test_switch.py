@@ -5,9 +5,14 @@ import os
 import subprocess
 import sys
 import time
+import unittest.mock
 from pathlib import Path
 
 from helpers import RUN_TASK, SKILL, Base, sh
+from test_runbox import hold_driver_lock
+
+sys.path.insert(0, str(SKILL / "scripts"))
+import switch  # noqa: E402
 
 SWITCH = SKILL / "scripts" / "switch.py"
 OLD = dict(director="antigravity:big@high", safety="antigravity:g@high", crew="antigravity:g@high")
@@ -90,6 +95,21 @@ class Apply(SwitchBase):
                      "LAST_DIRECTOR_ARG", "LAST_DIRECTOR_RESULT", "STEP3_PROBED"):
             self.assertNotIn(gone, s)
         self.assertEqual((s["JOB_RETRIES"], s["LAST_JOB"], s["LAST_JOB_INPUT"]), ("0", "escalate", "x"))
+
+    def test_a_switch_leaves_no_count_or_limit_of_the_old_picks_behind(self):
+        # A fallback count belongs to the Flight Director pick it counts, and a usage limit's reset time and step to
+        # the picks it was met on: kept, the next failure would ask "lost three times in a row" before the new pick
+        # had a go, a "wait" reply would wait for the old model's reset, and a hand-over would blame a usage limit.
+        limit = dict(USAGE_RESET="1795000000", USAGE_STEP="01-impl-1")
+        for role, pair in (("director", "antigravity:big@max"), ("crew", "antigravity:small@medium")):
+            with self.subTest(role):
+                before = self.st()
+                self.set_state(FALLBACKS="2", **limit)
+                self.assertEqual(self.switch(**{role: pair})[0], 0)
+                s = self.st()
+                self.assertEqual([k for k in limit if k in s], [])
+                self.assertEqual(s["FALLBACKS"], "0" if role == "director" else "2")
+                self.state.write_text(json.dumps(before))
 
     def test_director_switch_keeps_a_settled_result(self):
         self.set_state(LAST_DIRECTOR_RESULT="RESULT /saved.md")
@@ -329,6 +349,21 @@ class FinishLoop(SwitchBase):
 class Pause(SwitchBase):
     def test_idle_when_no_call_runs(self):
         self.assertEqual(self.switch("pause")[:2], (0, "IDLE"))
+
+    def test_a_call_that_ends_while_it_is_being_paused_is_idle(self):
+        # The call ends of itself between pause finding the run held and its signal: the pid it read is gone by its
+        # check of the command line, or by the signal. The run is then as paused as one no call held.
+        for command in ("", "python3 -I autopilot.py drive --state x"):
+            with self.subTest(command=command):
+                holder = hold_driver_lock(self, self.run_dir)
+                (self.run_dir / ".call").write_text(json.dumps({"id": "x", "pid": holder.pid}))
+
+                def ends_then(pid):
+                    holder.kill()
+                    holder.wait()
+                    return command
+                with unittest.mock.patch.object(switch, "_pid_command", side_effect=ends_then):
+                    self.assertEqual(switch.pause(self.state, wait=5), (0, "IDLE"))
 
     def test_stops_the_running_call_which_then_resumes(self):
         self.behave({"do": "response", "text": "late\n", "sleep": 60}, "commit", "pass", "pass")

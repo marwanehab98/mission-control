@@ -411,6 +411,28 @@ class RolesTests(unittest.TestCase):
         self.assertEqual(run("check", "--catalog", str(self.catalog), "--jira", "no", *picks,
                              "--session-harness", "antigravity")[0], 0)
 
+    def test_remembered_asks_for_the_session_harness_it_cannot_tell(self):
+        # With an OAuth sign-in, which selections a session can use depends on its harness: one it cannot tell is
+        # UNKNOWN session, as in menu, so the command is run again with --session-harness and the selections offered.
+        self.multi_catalog(antigravity="oauth", claude="oauth")
+        self.save()
+
+        def run(*args):
+            with unittest.mock.patch.dict(os.environ, {"MISSION_CONTROL_SESSION_HARNESS": ""}), \
+                    unittest.mock.patch("harnesses._ancestor_names", return_value=["bash", "sshd"]), \
+                    unittest.mock.patch.dict(os.environ, {k: "" for k in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT")}), \
+                    contextlib.redirect_stdout(io.StringIO()) as out:
+                rc = roles_mod.main(["remembered", "--roles", str(self.roles_file), "--catalog", str(self.catalog),
+                                     *args])
+            return rc, out.getvalue().strip()
+        self.assertEqual(run(), (1, f"UNKNOWN session ? {roles_mod.NO_SESSION}"))
+        rc, out = run("--session-harness", "antigravity")
+        self.assertEqual((rc, [l.split("\t")[1] for l in out.splitlines()]),
+                         (0, [" ".join(f"{k}={v}" for k, v in GOOD.items()), "new"]))
+        # Without an OAuth sign-in the session's harness does not matter.
+        self.multi_catalog(antigravity="api-key", claude="api-key")
+        self.assertEqual(run()[0], 0)
+
     def test_on_oauth_only_selections_on_the_session_harness_are_offered(self):
         on_claude = dict(director="claude:opus@high", safety="claude:sonnet@high", crew="claude:sonnet@medium")
         mixed = {**GOOD, "director": "claude:opus@high"}

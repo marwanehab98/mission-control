@@ -17,6 +17,7 @@ from pathlib import Path
 
 from driver_helpers import AUTOPILOT, DECK, SCRIPTS, DriverBase
 from helpers import SKILL
+from test_runbox import a_look_under_way
 
 sys.path.insert(0, str(SCRIPTS))
 sys.path.insert(0, str(SKILL / "animation"))
@@ -148,6 +149,16 @@ class Start(AutopilotBase):
         pid = self.start()
         self.assertGreaterEqual(time.monotonic() - began, 0.8)
         self.assertEqual(runbox.driver_pid(self.run_dir), pid, self.driver_log())
+
+    def test_a_killed_driver_is_not_reported_running_while_another_command_looks(self):
+        # A driver killed outright leaves its record saying running. A start that looks at the run while a wait or a
+        # status looks too must still find it free, and start a driver rather than name the dead one.
+        self.version_record(state="running", reason="", detail="")
+        (self.run_dir / ".driver.lock").touch()
+        with unittest.mock.patch.object(autopilot, "launch_driver", return_value="STARTED 99") as launch, \
+                a_look_under_way(lambda: autopilot.driver_free(self.run_dir)):
+            self.assertEqual(autopilot.start_driver(self.state), "STARTED 99")
+        launch.assert_called_once_with(self.state)
 
     def test_start_reports_another_version(self):
         this = driver.plugin_version()
@@ -407,6 +418,17 @@ class Waiting(AutopilotBase):
         self.assertEqual(self.wait("--batch", "1", "--wait", "60"), ["Setting up.", "RUNNING"])
         self.assertGreaterEqual(time.monotonic() - began, 1)
         self.assertEqual(runbox.outbox_pos(self.run_dir), 1)
+
+    def test_what_a_stopped_driver_said_last_comes_with_its_stop(self):
+        # A driver that says something and then stops (a "pause" reply, confirmed): no batch to wait out, since
+        # nothing more can follow, and the stop, not RUNNING, ends the delivery.
+        runbox.emit(self.run_dir, "SAY", "Paused, as you asked.")
+        self.stopped_for("paused")
+        began = time.monotonic()
+        self.assertEqual(self.wait("--batch", "20", "--wait", "60"), ["Paused, as you asked.", "IDLE"])
+        self.assertLess(time.monotonic() - began, 10)
+        self.assertEqual(runbox.outbox_pos(self.run_dir), 1)
+        self.assertEqual(self.wait(), ["IDLE"])
 
     def test_wait_gathers_what_follows_a_waking_line_for_batch_seconds(self):
         self.alive()

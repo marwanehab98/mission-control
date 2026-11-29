@@ -1,4 +1,5 @@
 """Tests for multi-repo workspace.py, gate.py --repo, validate_meta.py REPO, run_task.py, and run_finish.py."""
+import fcntl
 import json
 import os
 import shutil
@@ -6,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -375,6 +377,47 @@ class TestWorkspace(unittest.TestCase):
         self.assertIn(f"REMOVED {gone}", r.stdout)
         self.assertFalse(done.exists() or gone.exists())
         self.assertTrue(live.exists())
+
+    def test_prune_apply_leaves_a_run_held_without_a_driver_record(self):
+        # A loop script run by itself (common.hold_run), or a driver that has not recorded itself yet, holds the run's
+        # lock with no driver.json naming it: the lock, not the record, says the run is in use.
+        _, done, done_state = self.run_in_spaced_root("done", "done")
+        hold_driver_lock(self, done_state.parent)
+        r = py(WORKSPACE, "prune", "--all", "--apply")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"RUNNING done {done} (its driver is running; stop it with autopilot.py pause)",
+                      r.stdout.splitlines())
+        self.assertNotIn("REMOVED", r.stdout)
+        self.assertTrue(done_state.exists())
+
+    def test_prune_apply_holds_the_run_while_it_removes_it(self):
+        # So no driver or script can start on a run while its worktrees are being removed.
+        sys.path.insert(0, str(SKILL / "scripts"))
+        import argparse
+        import contextlib
+        import io
+        import workspace
+        _, done, done_state = self.run_in_spaced_root("done", "done")
+        lock, held = done_state.parent / ".driver.lock", []
+
+        def holding(ns):
+            with open(lock, "a+") as f:
+                try:
+                    fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                    held.append(False)
+                    fcntl.flock(f, fcntl.LOCK_UN)
+                except BlockingIOError:
+                    held.append(True)
+            return real(ns)
+
+        real = workspace.cmd_remove_impl
+        ns = argparse.Namespace(main_checkout=None, workspace=None, all=True, apply=True)
+        with unittest.mock.patch.object(workspace, "cmd_remove_impl", side_effect=holding), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(workspace.cmd_prune(ns), 0, out.getvalue())
+        self.assertEqual(held, [True])
+        self.assertIn(f"REMOVED {done}", out.getvalue())
+        self.assertFalse(done.exists())
 
     def test_init_impl_keeps_a_pr_target_from_the_manifest(self):
         repo = self.tmp / "app"
