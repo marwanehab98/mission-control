@@ -1034,6 +1034,105 @@ class Messages(RunBase):
         self.assertEqual(self.jobs(), ["resume", "lens-done"], self.output)
         self.assertEqual(driver.pending_messages(self.st()), [message])
 
+    def in_design(self, **values):
+        """The design phase, with the Flight Director's conversation dir_1 open."""
+        self.set_state(PHASE="design", DIRECTOR_CONVERSATION_ID="dir_1", DIRECTOR_KEEP_OPEN="yes", **values)
+
+    def at_the_first_design_job(self):
+        """STEP 2 design with job start open in dir_1: a driver resumes that job there."""
+        self.in_design(STEP="2 design", LAST_JOB="start", LAST_JOB_INPUT="none", DIRECTOR_PAIR=DIRECTOR)
+
+    def concepts(self):
+        """The file the Flight Director asks the lens pass on."""
+        path = self.tmp / "concepts.md"
+        path.write_text("concepts\n", encoding="utf-8")
+        return path
+
+    def relay_to_user(self, n=1):
+        path = self.relay / f"{n:03d}-to-user.md"
+        path.write_text("Pick one.\n", encoding="utf-8")
+        return path
+
+    def in_dir_1(self, text):
+        """A reply of the design Flight Director."""
+        return self.fd(text, conv_id="dir_1")
+
+    def conversations(self):
+        """The conversation of each call director_calls() lists."""
+        return [call["conversation"] for call in self.calls() if JOB.search(call["prompt"])]
+
+    def test_a_message_queued_during_a_design_relay_goes_before_the_next_design_job(self):
+        # The design loop's routes call each other from one job to the next, so only a design loop that holds its next
+        # job back brings the driver to rule 10 before the plan is approved.
+        self.at_the_first_design_job()
+        self.behave(self.in_dir_1(f"RESULT: RELAY {self.relay_to_user()}"))
+        self.drive_bounded()
+        self.assert_stopped("needs-user")
+        self.assertEqual((self.st("STEP"), self.jobs()), ("2 design", ["start"]), self.output)
+
+        message = self.message(2)
+        self.send(message)
+        reply = self.relay / "001-from-user.md"
+        reply.write_text("Approach A\n", encoding="utf-8")
+        self.answer("reply-file", str(reply))
+        self.behave(self.in_dir_1(f"RESULT: NEED lens {self.concepts()}"), "write-output",
+                    self.in_dir_1("RESULT: NOTED"), self.in_dir_1(f"RESULT: RELAY {self.relay_to_user(3)}"))
+        self.drive_bounded()
+        self.assert_stopped("needs-user")
+        lens_done = ("lens-done", str(self.run_dir / "lens-1.md"))
+        self.assertEqual((self.director_calls()[1:], driver.pending_messages(self.st()), self.st("DOCS_MOVED")),
+                         ([("user-message", message), lens_done], [], None), self.output)
+        self.assertEqual(self.conversations(), ["dir_1"] * 3)
+        self.assertEqual(self.mission_log().count(
+            "a message waits: it goes to the Flight Director before the design loop's lens-done\n"), 1)
+
+    def test_a_message_that_comes_after_the_design_worker_is_read_when_the_design_loop_returns(self):
+        # No worker starts between the lens worker and the route of the design loop's next job, so only a read as the
+        # design loop returns sees the message before that job is sent.
+        self.at_the_first_design_job()
+        message = self.message()
+        self.after_the_worker("lens-1.txt", ("message", message))
+        self.behave(self.in_dir_1(f"RESULT: NEED lens {self.concepts()}"), "write-output",
+                    self.in_dir_1("RESULT: NOTED"), self.in_dir_1(f"RESULT: RELAY {self.relay_to_user()}"))
+        self.drive_bounded()
+        self.assert_stopped("needs-user")
+        self.assertEqual((self.jobs(), driver.pending_messages(self.st())),
+                         (["start", "user-message", "lens-done"], []), self.output)
+
+    def test_a_message_that_comes_during_a_design_consult_goes_before_the_consult(self):
+        self.at_the_first_design_job()
+        message = self.message()
+        self.after_the_worker("lens-1.txt", ("message", message))
+        answer = self.tmp / "answer.md"
+        answer.write_text("Use the strict reading.\n", encoding="utf-8")
+        out = self.run_dir / "lens-1.md"
+        # The resumed worker is sent only the answer, so the fake is told where its output goes.
+        self.behave(self.in_dir_1(f"RESULT: NEED lens {self.concepts()}"), "ask", self.in_dir_1("RESULT: NOTED"),
+                    self.in_dir_1(f"RESULT: ANSWER {answer}"),
+                    {"do": "response", "text": "written\n", "edit": str(out)},
+                    self.in_dir_1(f"RESULT: RELAY {self.relay_to_user()}"))
+        self.drive_bounded()
+        self.assert_stopped("needs-user")
+        ask = next((self.run_dir / "asks").glob("design-*.md"))
+        self.assertEqual((self.director_calls()[1:], driver.pending_messages(self.st())),
+                         ([("user-message", message), ("consult", str(ask)), ("lens-done", str(out))], []),
+                         self.output)
+        self.assertEqual(self.mission_log().count(
+            "a message waits: it goes to the Flight Director before the design loop's consult\n"), 1)
+
+    def test_a_design_job_resent_with_its_job_still_open_does_not_wait_for_the_message(self):
+        # A driver killed during a design job's call left WAITING_ON=director, and rule 10 sends nothing then. A design
+        # loop that held the job back all the same would be sent round with rule 10 for ever.
+        concepts, message = self.concepts(), self.message()
+        self.in_design(STEP="run_design job", DESIGN_PHASE="job", DESIGN_LINE=f"DIRECTOR_JOB lens-done {concepts}",
+                       DOCS_HEAD=self.base, WAITING_ON="director", PENDING_MESSAGES=driver.join_messages([message]))
+        self.behave(self.in_dir_1(f"RESULT: RELAY {self.relay_to_user()}"))
+        self.drive_bounded()
+        self.assert_stopped("needs-user")
+        self.assertEqual((self.director_calls(), self.conversations()),
+                         ([("lens-done", str(concepts))], ["dir_1"]), self.output)
+        self.assertEqual(driver.pending_messages(self.st()), [message])
+
     def test_a_saved_noted_result_leaves_no_job_open_so_the_next_message_goes_before_landing(self):
         # A driver stopped between the Flight Director's NOTED, at the end of the final checks, and acting on it.
         self.at_landing()
