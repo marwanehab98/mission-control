@@ -72,7 +72,8 @@ class Start(DriverBase):
         started = datetime.datetime.fromisoformat(record.pop("started"))
         self.assertEqual(started.utcoffset(), datetime.timedelta(0))
         self.assertEqual(record, {"v": 1, "pid": os.getpid(), "plugin": driver.plugin_version(),
-                                  "skill_dir": str(SKILL), "state": "running", "reason": "", "detail": ""})
+                                  "skill_dir": str(SKILL), "state": "running", "reason": "", "detail": "",
+                                  "previous_reason": ""})
         # .call names the driver itself, which is how pause finds the process to stop.
         self.assertEqual((seen["call"]["pid"], seen["call"]["ended"]), (os.getpid(), False))
         after = self.record()
@@ -119,6 +120,24 @@ class Start(DriverBase):
         proc.terminate()
         self.assertEqual(proc.wait(timeout=20), 0, proc.output.read_text())
         self.assertEqual(self.stopped(), ("stopped", "paused"))
+
+    def test_a_driver_records_why_the_one_before_it_stopped(self):
+        seen = []
+
+        def peek(d):
+            seen.append(runbox.read_driver(d.run_dir))
+            raise driver.Stop("done")
+
+        driver.STATIONS["peek"] = peek
+        self.set_state(STEP="peek")
+        # A record that still says running is a driver that died: it gave no reason, whatever its record holds.
+        for name, previous, want in (("paused", {"state": "stopped", "reason": "paused"}, "paused"),
+                                     ("another reason", {"state": "stopped", "reason": "limit"}, "limit"),
+                                     ("crashed", {"state": "running", "reason": "paused"}, "")):
+            with self.subTest(name):
+                runbox.write_driver(self.run_dir, pid=1, **previous)
+                self.drive()
+                self.assertEqual((seen[-1]["state"], seen[-1].get("previous_reason")), ("running", want), self.output)
 
     def test_a_moment_s_look_at_the_lock_does_not_turn_a_driver_away(self):
         # Another command that only looks whether a driver runs takes the lock for a moment.

@@ -915,6 +915,103 @@ class SwitchAndAttach(DesignBase):
         self.assertIn("mission-control Flight Director job: lens-done", again["prompt"])
         self.assertIsNone(self.st("FALLBACK_REQUESTED"))
 
+    def stopped_at_a_relay(self):
+        """A design-phase run stopped for the answer to a relay its Flight Director (dir_1) asked: the relay's path."""
+        relay = self.relay_file()
+        self.set_state(PHASE="design", STEP="go")
+        self.calling(lambda d: stations.send_job(d, "lens-done", "/r/lens-1.md"))
+        self.behave({"do": "response", "text": f"RESULT: RELAY {relay}\n", "conv_id": "dir_1"})
+        self.drive()
+        self.assertEqual(self.stopped(), ("stopped", "needs-user"), self.output)
+        self.set_state(STEP="2 design")
+        return relay
+
+    def fallback_that_asks_again(self):
+        """Script a fallback (dir_2) that settles RESUMED, and the job sent again asking a new relay: its path."""
+        again = self.relay_file("002-to-user.md", "Pick again.\n")
+        self.behave({"do": "response", "text": "RESULT: RESUMED\n", "conv_id": "dir_2"},
+                    {"do": "response", "text": f"RESULT: RELAY {again}\n", "conv_id": "dir_2"})
+        return again
+
+    def assert_the_fallback_took_over(self, relay, again, asked):
+        """Since the relay: the fallback, told that it is open, then the job sent again to it, whose new relay the driver
+        waits on; no call went to dir_1. The relay taken over (outbox item asked) counts as answered."""
+        self.assertEqual(self.stopped(), ("stopped", "needs-user"), self.output)
+        since = self.calls()[1:]
+        self.assertEqual([(c["conversation"], "JOB: resume" in c["prompt"]) for c in since],
+                         [("", True), ("dir_2", False)], self.output)
+        self.assertIn(f"\nInput: open-relay={relay}\n", since[0]["prompt"])
+        self.assertEqual(self.items(), [("RELAY", [str(relay)]), ("RELAY", [str(again)])])
+        self.assertEqual((self.st("FALLBACK_REQUESTED"), self.st("DELIVERED_ANSWER")), (None, str(asked)))
+
+    def test_a_fallback_asked_for_while_a_relay_waits_starts_at_once(self):
+        relay = self.stopped_at_a_relay()
+        asked = self.outbox()[-1]["n"]
+        runbox.request(self.run_dir, "fallback", session="test")
+        again = self.fallback_that_asks_again()
+        self.drive()
+        self.assert_the_fallback_took_over(relay, again, asked)
+
+    def test_a_fallback_asked_for_after_the_relay_was_answered_takes_the_answer_with_it(self):
+        relay = self.stopped_at_a_relay()
+        asked = self.outbox()[-1]["n"]
+        self.answer("reply-file", str(self.relay_file("001-from-user.md", "Approach A\n")))
+        runbox.request(self.run_dir, "fallback", session="test")
+        again = self.fallback_that_asks_again()
+        self.drive()
+        self.assert_the_fallback_took_over(relay, again, asked)
+
+    def test_a_fallback_waits_for_an_open_prompt(self):
+        # The third fallback in a row asks the user first. Were that prompt passed over, every start would ask it again
+        # and the user's "retry" would never be read.
+        self.set_state(PHASE="design", STEP="run_design job", LAST_JOB="lens-done", LAST_JOB_INPUT="/r/lens-1.md",
+                       FALLBACKS=2)
+        runbox.request(self.run_dir, "fallback", session="test")
+        for start in ("first", "unanswered"):
+            with self.subTest(start):
+                self.drive()
+                self.assertEqual(self.stopped(), ("stopped", "needs-user"), self.output)
+                self.assertEqual([(kind, args[1:]) for kind, args in self.items()], [("PROMPT", ["retry", "stop"])])
+        self.assertEqual(self.calls(), [])
+        self.answer("reply-word", "retry")
+        self.behave({"do": "response", "text": "RESULT: RESUMED\n", "conv_id": "dir_2"},
+                    {"do": "response", "text": f"RESULT: RELAY {self.relay_file()}\n", "conv_id": "dir_2"})
+        self.drive()
+        self.assertEqual(self.stopped(), ("stopped", "needs-user"), self.output)
+        self.assertIn("JOB: resume", self.calls()[0]["prompt"])
+        self.assertIsNone(self.st("FALLBACK_REQUESTED"))
+
+    def test_a_fallback_waits_out_a_usage_wait(self):
+        # The fallback would run on the same sign-in as the limited call and meet the same limit: the retry comes first.
+        message = self.relay_file("001-from-user.md", "Also cover the empty case.\n")
+        spec = self.tmp / "limited-job.txt"
+        spec.write_text("The limited job.\n", encoding="utf-8")
+        # A wait whose deadline has passed. The switch is on, so the fallback may follow the retry in this drive.
+        self.set_state(PHASE="design", STEP="2 design", LAST_JOB="user-message", LAST_JOB_INPUT=str(message),
+                       PENDING_MESSAGES=driver.join_messages([message]), DIRECTOR_CONVERSATION_ID="dir_1",
+                       DIRECTOR_KEEP_OPEN="yes", USAGE_WAIT_UNTIL=int(time.time()) - 1, USAGE_RETRY_CALL="director",
+                       LAST_DIRECTOR_OP="send", LAST_DIRECTOR_ARG=str(spec), AFTER_LIMIT="continue")
+        runbox.request(self.run_dir, "fallback", session="test")
+        self.behave({"do": "response", "text": "RESULT: NOTED\n", "conv_id": "dir_1"},
+                    {"do": "response", "text": "RESULT: RESUMED\n", "conv_id": "dir_2"},
+                    {"do": "response", "text": f"RESULT: RELAY {self.relay_file()}\n", "conv_id": "dir_2"})
+        self.drive()
+        self.assertEqual(self.stopped(), ("stopped", "needs-user"), self.output)
+        retried, fallback = self.calls()[:2]
+        self.assertEqual((retried["conversation"], retried["prompt"]), ("dir_1", "The limited job.\n"), self.output)
+        self.assertIn("JOB: resume", fallback["prompt"])
+
+    def test_a_fallback_waits_for_a_usage_prompt_left_to_ask_again(self):
+        # "pause" or "switch" at the Flight Director's usage-limit prompt leaves it to be asked again.
+        self.set_state(PHASE="design", STEP="2 design", LAST_JOB="lens-done", LAST_JOB_INPUT="/r/lens-1.md",
+                       OPEN_USAGE_PROMPT="yes", LAST_DIRECTOR_OP="notify-ack")
+        runbox.request(self.run_dir, "fallback", session="test")
+        self.drive()
+        self.assertEqual(self.stopped(), ("stopped", "needs-user"), self.output)
+        self.assertEqual([(kind, args[1:]) for kind, args in self.items()],
+                         [("PROMPT", ["retry", "switch", "pause", "stop"])])
+        self.assertEqual((self.calls(), self.st("FALLBACK_REQUESTED")), ([], "yes"))
+
     def test_a_fallback_that_started_is_not_started_again_by_the_next_driver(self):
         # The fallback answers RESUMED and the resent job asks for a lens pass; nobody has listened by the time its
         # worker is due, so the driver stops as unattended. The fallback the request asked for has already run.

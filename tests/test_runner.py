@@ -761,25 +761,38 @@ class RunnerUnitTests(MultiHarnessBase):
         import harnesses
         old = {s: signal.getsignal(s) for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
         self.addCleanup(lambda: [signal.signal(s, h) for s, h in old.items()])
+        parse = harnesses.ClaudeAdapter.parse_stream_event
 
-        def other(obj, acc=None):
+        def other():
             raise RuntimeError("boom")
 
-        def interrupt(obj, acc=None):
+        def interrupt():
             common._on_signal(signal.SIGTERM, None)
 
-        for seq, (label, effect, exc) in enumerate((("other", other, RuntimeError),
+        def unwound_at_the_second_event(unwind):
+            def effect(obj, acc=None):
+                if obj.get("session_id"):  # the event that names the conversation, which the runner records
+                    return parse(obj, acc)
+                unwind()
+
+            return effect
+
+        for seq, (label, unwind, exc) in enumerate((("other", other, RuntimeError),
                                                     ("signal", interrupt, common.Interrupted))):
             with self.subTest(label):
                 self.claude_world.write_text(json.dumps({"seq": seq * 10, "calls": [], "behaviors": [
                     {"do": "script", "session_id": "s_x", "steps": [
-                        {"detached_child": 4}, {"event": {"type": "system", "subtype": "init"}}, {"sleep": 60}]}]}))
-                with unittest.mock.patch.object(harnesses.ClaudeAdapter, "parse_stream_event", side_effect=effect):
+                        {"detached_child": 4}, {"event": {"type": "system", "subtype": "init", "session_id": "s_x"}},
+                        {"event": {"type": "system", "subtype": "init"}}, {"sleep": 60}]}]}))
+                with unittest.mock.patch.object(harnesses.ClaudeAdapter, "parse_stream_event",
+                                                side_effect=unwound_at_the_second_event(unwind)):
                     with self.assertRaises(exc):
                         self._runner().run("p", pair="claude:opus@high", worktree=self.impl, label=label)
                 self._assert_child_stopped()
                 self.assertEqual(common._CHILDREN, [])
                 self.assertIsNone(self.st("WORKER_PID"))
+                # The worker did not settle: its conversation is kept, to be resumed.
+                self.assertEqual((self.st("WORKER_CONV"), self.st("WORKER_TAG")), ("s_x", label))
                 log = self.run_dir / "logs" / f"{label}-1.log"
                 self.assertRegex(log.read_text(encoding="utf-8"), rf"\[worker \+\d+s\] {label}: interrupted")
                 # Like a timed-out or stopped worker, the line reaches progress.log.

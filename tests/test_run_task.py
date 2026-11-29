@@ -15,6 +15,7 @@ from helpers import SKILL, Base, sh
 
 sys.path.insert(0, str(SKILL / "scripts"))
 import common  # noqa: E402
+import harnesses  # noqa: E402
 import run_task  # noqa: E402
 
 
@@ -751,6 +752,10 @@ class InterruptedRounds(Base):
                 ("a limit of a resumed worker", {"USAGE_STEP": "01-implement-resume"}, None, "a usage limit"),
                 ("another round's limit", {"USAGE_STEP": "01-s1-1"}, None, unexpectedly),
                 ("paused", {}, '{"reason": "paused"}', "the run was paused"),
+                ("paused, under a new driver", {},
+                 '{"state": "running", "reason": "", "previous_reason": "paused"}', "the run was paused"),
+                ("crashed, under a new driver", {},
+                 '{"state": "running", "reason": "", "previous_reason": ""}', unexpectedly),
                 ("another reason", {}, '{"reason": "error"}', unexpectedly),
                 ("a half-written record", {}, '{"reason": "paus', unexpectedly),
                 ("no record", {}, None, unexpectedly))
@@ -778,6 +783,36 @@ class InterruptedRounds(Base):
         self.expect(0, "QUEUE_EMPTY")
         self.assert_new_worker_with_a_note(self.calls()[3], spec, "the run stopped unexpectedly", n=2)
         self.assertEqual(self.calls()[3]["prompt"].count("A previous worker on this task was interrupted."), 1)
+        self.assertIn("half.txt", self.merged_files())
+
+    def test_a_first_round_paused_by_a_signal_is_resumed_in_its_conversation(self):
+        # A first round has no IMPL_CONVERSATION_ID yet: only what the runner recorded while the worker ran names its
+        # conversation, and a pause, which stops the worker with a signal, must leave it.
+        old = {s: signal.getsignal(s) for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
+        self.addCleanup(lambda: [signal.signal(s, h) for s, h in old.items()])
+        parse = harnesses.AntigravityAdapter.parse_stream_event
+
+        def paused(obj, acc=None):
+            if obj.get("event") == "init":  # the event that names the conversation, which the runner records
+                return parse(obj, acc)
+            common._on_signal(signal.SIGTERM, None)  # what the driver's signal handler does on pause
+
+        self.behave({"do": "script", "session_id": "conv_first", "steps": [
+            {"event": {"event": "init", "conversation_id": "conv_first", "init": {}}},
+            {"event": {"event": "step_update", "conversation_id": "conv_first"}}, {"sleep": 60}]})
+        with unittest.mock.patch.object(harnesses.AntigravityAdapter, "parse_stream_event", side_effect=paused), \
+                self.assertRaises(common.Interrupted):
+            self.in_process()
+        self.assertIsNone(self.st("IMPL_CONVERSATION_ID_01"))
+        spec = self.run_dir / "specs" / "01-implement.txt"
+        (self.impl / "half.txt").write_text("partial\n", encoding="utf-8")
+        (self.run_dir / "driver.json").write_text('{"state": "running", "reason": "", "previous_reason": "paused"}',
+                                                  encoding="utf-8")
+        self.behave("commit-all", "pass", "pass")
+        self.expect(0, "QUEUE_EMPTY")
+        resumed = self.calls()[1]
+        self.assertEqual((resumed["conversation"], resumed["prompt"]),
+                         ("conv_first", self.interrupted_message("the run was paused", spec)))
         self.assertIn("half.txt", self.merged_files())
 
     def test_changed_pair_gets_a_new_worker_with_a_note(self):

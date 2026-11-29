@@ -95,6 +95,9 @@ AGY_TABLE = [
     ("usageLimitReached: You've hit your 5-hour limit", None, None),
     ("usage limit: reset after 300h", None, None),
     ("usage limit: quota will reset after 1h 30m", None, 5400),
+    # An overloaded service is retried after the overload delay, unless the message names a delay of its own.
+    ("RESOURCE_EXHAUSTED: 503 overloaded_error", None, 300),
+    ("overloaded_error: Please retry in 12s", None, 12),
 ]
 
 
@@ -108,6 +111,7 @@ class ResetTimes(unittest.TestCase):
                 if offset is None:
                     self.assertIsNone(got.resets_at)
                 else:
+                    self.assertIsNotNone(got.resets_at)
                     self.assertAlmostEqual(got.resets_at - NOW, offset, places=3)
 
     def test_claude_reset_times(self):
@@ -140,6 +144,11 @@ class ResetTimes(unittest.TestCase):
 
     def test_antigravity_reset_times(self):
         self.check("antigravity", AGY_TABLE)
+
+    def test_antigravity_overload_retry_is_the_callers_number(self):
+        got = harnesses.ADAPTERS["antigravity"].usage_limit("RESOURCE_EXHAUSTED: 503 overloaded_error", NOW,
+                                                            overload_retry=7)
+        self.assertEqual(got.resets_at, NOW + 7)
 
 
 if __name__ == "__main__":
