@@ -65,12 +65,37 @@ Part of mission-control. Checked against the official Antigravity CLI headless m
 ## Turn-based relays and consults
 
 - Because headless invocations run one turn to completion per invocation, workers do not pause mid-turn on an external mailbox:
-  - **Flight Director -> Capsule Communicator:** ends the turn with `RESULT: RELAY <path>` or `RESULT: NOTIFY <path>` as line 1 of its response; `scripts/run_director.py` returns the relay/notify path to the Capsule Communicator, and resumes `DIRECTOR_CONVERSATION_ID` with the user's answer via `--conversation` (`agy`) or `--resume` (`claude`).
-  - **Other workers -> Capsule Communicator:** if blocked on an ambiguity, respond with `ASK: <question>` on line 1; the loop script exits `22` (`CONSULT <ask_file>`) and resumes the worker (or falls back to a fresh worker run with the answer appended) once the Flight Director answers.
+  - **Flight Director -> user:** ends the turn with `RESULT: RELAY <path>` or `RESULT: NOTIFY <path>` as line 1 of its response; `scripts/run_director.py` returns the relay/notify path to the driver, which hands it to the Capsule Communicator through the run folder's outbox (`autopilot.py wait`). The driver resumes `DIRECTOR_CONVERSATION_ID` with the user's answer via `--conversation` (`agy`) or `--resume` (`claude`).
+  - **Other workers -> Flight Director:** if blocked on an ambiguity, respond with `ASK: <question>` on line 1; the loop script returns `CONSULT <ask_file>` to the driver, which sends the Flight Director job `consult`, and the worker is resumed (or a fresh worker run gets the answer appended) once the Flight Director answers.
 
-## Interactive session background commands (Antigravity Capsule Communicator)
+## A usage limit in the Claude Code stream
 
+- `claude -p --output-format stream-json` emits events of `type: "rate_limit_event"`. The one recorded in `tests/fixtures/harness/claude_stream.ndjson` has a `rate_limit_info` object with these fields:
+  - `status` (`"allowed"` in the recording);
+  - `resetsAt` (epoch seconds);
+  - `rateLimitType` (`"five_hour"`);
+  - `overageStatus` (`"rejected"`), `overageDisabledReason` (`"org_level_disabled"`) and `isUsingOverage` (`false`);
+  - `unifiedWindows`, with `five_hour` and `seven_day`, each holding `utilization`, `resetsAt` and `status`.
+- The event also carries `uuid` and `session_id` beside `rate_limit_info`.
+- The recording is of a worker that met no limit, so no event with a rejected window is recorded. `ClaudeAdapter` takes the latest `resetsAt` among the windows and the top level whose status is `rejected`; without one, among those whose status is neither `allowed` nor `allowed_warning`. With none, it reads the reset time from the message text.
+
+## Detached processes
+
+- The run's driver is started in a process session of its own, so it outlives the command that started it. Checked live on 2026-11-27:
+  - Claude Code 2.1.332, from a headless worker's shell tool: the detached process was alive after the tool call returned.
+  - Antigravity 1.5.18, from an interactive session: the process was alive 1 minute 39 seconds after its command returned.
+- Not checked: whether such a process survives the session closing or the harness exiting, or whether it survives for hours. A driver that is stopped that way is started again by `autopilot.py start`, and after two crashes in a row the driver asks the user.
+
+## Native subagents are not used
+
+- Every worker is a headless CLI process. The `invoke_subagent` tool description in the `agy` 1.5.18 binary gives its `Model` values as `inherit`, `flash_lite`, `flash`, `pro`, and the user confirmed in a live Antigravity session on 2026-11-27 that there is no fine-grained model selection. A run's picks name an exact model and an effort, which these values cannot express.
+- We will revisit this when that tool accepts an exact model and an effort.
+
+## Background commands of the interactive session (the Capsule Communicator)
+
+- The session runs one command in the background, `autopilot.py wait`, and starts it again each time it ends. `wait` changes nothing in the run but its own delivery position and the listening beat, so a harness that stops it early loses nothing: the session runs it again.
+- **How long a background command may run:** Claude Code's shell tool documents 10 minutes by default and 2 hours at most. Nothing is recorded for Antigravity. `wait` normally ends on its own within five minutes (`--wait 300`). During a usage wait it holds for up to `WAIT_HOLD` seconds (6900 by default), which is why the session asks for the longest limit the tool accepts.
 - Confirmed live in an interactive Antigravity session (2026-11-24) for `run_command` behavior when running as the Capsule Communicator:
-  - **`WaitMsBeforeAsync` cap:** `run_command` limits synchronous foreground waiting to `500`–`10000` ms (10 seconds maximum); any command still running past that window is moved to a background task. Commands intended to run in the background (long loop scripts, `DIRECTOR`, and `WATCH`) use `WaitMsBeforeAsync=500`.
-  - **Reactive wakeup on completion:** When the agent ends its turn after launching background commands, Antigravity automatically resumes it and delivers each task's exit code and output via a system message when the task finishes—the same completion-driven model as Claude Code's `run_in_background`, so the background `WATCH` protocol in `references/capsule-communicator.md` works on both harnesses without a foreground polling mode.
-  - **`NotificationTimeoutSeconds`:** Leave unset on `WATCH` and long script calls; setting a short value triggers "still running" wake-ups before `WATCH` has news or reaches its own `--wait` interval.
+  - **`WaitMsBeforeAsync` cap:** `run_command` limits synchronous foreground waiting to `500`–`10000` ms (10 seconds maximum); any command still running past that window is moved to a background task. `autopilot.py wait` is started with `WaitMsBeforeAsync=500`.
+  - **Reactive wakeup on completion:** When the agent ends its turn after launching background commands, Antigravity automatically resumes it and delivers each task's exit code and output via a system message when the task finishes—the same completion-driven model as Claude Code's `run_in_background`, so the `wait` loop in `references/capcom/run.md` works on both harnesses without a foreground polling mode.
+  - **`NotificationTimeoutSeconds`:** Leave unset on `wait`; setting a short value triggers "still running" wake-ups before `wait` has news or reaches its own `--wait` interval.

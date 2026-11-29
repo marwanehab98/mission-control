@@ -2,7 +2,18 @@
 
 Part of mission-control. The driver (`scripts/driver.py`) is the one long-lived process that carries a run from one stop to the next; `scripts/stations.py` holds what it does at each station and where every status line goes. This file describes them for a human reader, in the order a run goes through them. Where it and the code differ, the code is wrong or this file is out of date: fix one of them.
 
-The session never runs a loop script or `run_director.py` itself while a driver runs. It reads what the driver writes to the run folder's outbox (`autopilot.py wait`) and answers with `autopilot.py reply`. It lands the branch itself when the driver asks it to (`LANDING`): the driver never runs `touchdown`, `git push`, `gh` or `merge-local.sh`.
+The session never runs a loop script or `run_director.py` itself. It reads what the driver writes to the run folder's outbox (`autopilot.py wait`) and answers with `autopilot.py reply`. It lands the branch itself when the driver asks it to (`LANDING`): the driver never runs `touchdown`, `git push`, `gh` or `merge-local.sh`.
+
+## When a driver starts
+
+`autopilot.py start` starts the driver as a process of its own (`autopilot.py drive`, its output in `<RUN_DIR>/logs/driver.log`) and the run's observation deck, unless one already serves the run. The driver holds the run's lock for its whole life. In order, it:
+
+1. checks the settings (`LISTEN_GRACE`, `WAIT_HOLD`, `USAGE_WAIT_MAX`, `USAGE_RESET_MARGIN`, `OVERLOAD_RETRY_SECONDS`); a bad one is `ERROR BAD_SETTING`;
+2. adds 1 to `DRIVER_CRASHES` when `driver.json` still says `running`: the driver before it ended without saying why;
+3. adopts a 1.6.0 run (below), records itself in `driver.json` and reads the inbox;
+4. when `DRIVER_CRASHES` has reached 2 and no question waits, asks its own prompt `crash` instead of running on: "The run's driver stopped unexpectedly twice in a row, so it was not started a third time. Its log is <log>. If this follows every start, your harness may be stopping background processes. Reply "retry" to start it again, or "stop" to end the run." `retry` sets `DRIVER_CRASHES=0` and carries on; `stop` goes to the report.
+
+When it stops, it records why in `driver.json`: `needs-user` (it asked the user something, or a question is still unanswered), `done`, `paused` (a signal; its worker is stopped first), `unattended`, `limit`, `error` or `fatal`.
 
 ## Where the run is
 
@@ -18,7 +29,7 @@ Every time a station returns, the driver reads the inbox and then does the first
    - A prompt the driver asked itself goes to that prompt's handler.
    - A prompt a loop asked goes to the loop `STEP` names: the task loop for `run_task ...`, the final checks for `run_finish ...`, with the word as the loop's reply.
    - A `LANDING` answered with `reply --landed` goes to landing, which carries on at item 5.
-4. A question is open and nothing answers it: stop with `needs-user`. Nothing is emitted again.
+4. A question is open and nothing answers it: stop with `needs-user`. Nothing is emitted again. This also holds for a question that was open when the picks were switched, even a relay whose conversation a switch of the Flight Director pick dropped: its answer finds no conversation (`LOST`), which is "A failed Flight Director call" below, so the new Flight Director starts only once the user has answered.
 5. `OPEN_USAGE_PROMPT` is `yes`: a 1.6.0 run paused at the Flight Director's usage-limit prompt (or the driver's own prompt, left by a `pause` or `switch` there). Ask the driver's usage prompt, "The Flight Director hit its model's usage limit: the limit this run was paused on", whose retry makes the call `LAST_DIRECTOR_OP` and `LAST_DIRECTOR_ARG` record. The key is cleared once the question is out.
 6. `OPEN_RELAY` is set and no outbox item carries it (a relay a 1.6.0 session was showing, or one a driver was killed before it showed): emit `RELAY <OPEN_RELAY>` and stop with `needs-user`.
 7. `USAGE_WAIT_UNTIL` is set (a usage wait whose driver did not see it out): wait out the rest and retry ("Usage limits"). A driver that starts after that time retries at once.
@@ -93,7 +104,7 @@ It sets `DIRECTOR_CONVERSATION_ID`, builds the job's spec as a `send` does, and 
 
 ### Set up execution (`3 setup`)
 
-The items of `step-3-setup.md`, in order. Item 1 runs only after the plan is approved; a driver that starts at `3 setup` enters at item 2, and item 4 is skipped once `BASELINE_OK` is `yes`. An item that sends a Flight Director job ends there: the job's result carries the set-up on ("The Flight Director's result").
+Eight items, in order. Item 1 runs only after the plan is approved; a driver that starts at `3 setup` enters at item 2, and item 4 is skipped once `BASELINE_OK` is `yes`. An item that sends a Flight Director job ends there: the job's result carries the set-up on ("The Flight Director's result").
 
 1. Close the design conversation (`DIRECTOR_CONVERSATION_ID`, `DIRECTOR_KEEP_OPEN` cleared), set `PHASE=execution` and `STEP="3 setup"`. Every later Flight Director job starts a fresh worker.
 2. Copy the manifest's values into the state: `FEATURE_BRANCH`, `CONVENTION_PATHS`, `PR_TARGET` (each only when present), `DESIGN_FILE`, `DECISIONS_LOG`, `TASKS`, `GROUND_CREW_PAIR`, `BASELINE_SKIP` (empty when absent), `DRIFT_CHECK` (`no` when absent). An unreadable manifest is an `ERROR`.
@@ -106,17 +117,17 @@ The items of `step-3-setup.md`, in order. Item 1 runs only after the plan is app
 
 ### The task loop (`run_task ...`)
 
-`Loop.advance`, which carries on from its phase (`step-4-tasks.md`). It runs every queued task and returns only when it needs the driver ("The task loop's statuses"). For each `MERGED <id> <head>` it printed, the driver says "Merged task <id> at <head>." and writes the same line to the mission log. It does this even when the call ends without a status, because the driver stopped it before a worker started. Only a killed driver can lose that line.
+`Loop.advance`, which carries on from its phase. It runs every queued task and returns only when it needs the driver ("The task loop's statuses"). For each `MERGED <id> <head>` it printed, the driver says "Merged task <id> at <head>." and writes the same line to the mission log. It does this even when the call ends without a status, because the driver stopped it before a worker started. Only a killed driver can lose that line.
 
 The loop is told `moved` when `DOCS_MOVED` is `yes`, and the key is cleared after the call. Before an answer to a worker's question (`ANSWER`) goes to the loop, the driver test-launches the asking worker's pair when no launch style was recorded for it (a run adopted from 1.6.0 could borrow one). The loop takes the answer before it comes to the launch, so the retry after `ERROR NOT_PROBED` would otherwise start a fresh worker without it.
 
 ### The final checks (`run_finish ...`)
 
-`Finish.advance`: the final review, final-fix rounds, verification and the drift check (`step-5-finish.md` items 1 to 3), told `moved` as the task loop is. A final fix they queued runs in the task loop, whose empty queue comes back here. They set `STEP` back to `run_finish review` as they queue it. So while a queued task is not built yet (`FIN_PHASE` is `review` and `queue.txt` is not empty), the station runs the task loop first: a new final review without the fix would be wrong.
+`Finish.advance`: the final review, final-fix rounds, verification and the drift check, told `moved` as the task loop is. A final fix they queued runs in the task loop, whose empty queue comes back here. They set `STEP` back to `run_finish review` as they queue it. So while a queued task is not built yet (`FIN_PHASE` is `review` and `queue.txt` is not empty), the station runs the task loop first: a new final review without the fix would be wrong.
 
 ### Landing (`5 4` to `5 6`)
 
-`step-5-finish.md` items 4 to 6, from the item `STEP` names; the driver sets `STEP="5 <item>"` as it enters each. Each is safe to enter again, so a driver that comes back to one does it again.
+Items 4 to 6 of the finish (the numbers `STEP` uses), from the item `STEP` names; the driver sets `STEP="5 <item>"` as it enters each. Each is safe to enter again, so a driver that comes back to one does it again.
 
 4. Unless `BASE_DRIFT_OK` is `yes`: `base-drift.sh <MAIN_CHECKOUT> <PR_TARGET> <FEATURE_BRANCH>` (multi-repo: each repo a task was merged into, with `<REPO_PATH_k> <PR_TARGET_k> <FEATURE_BRANCH_k>`).
    - Exit 0 everywhere: `BASE_DRIFT_OK=yes`.
