@@ -355,10 +355,17 @@ def design_advance(driver_, result_path=None, answer_path=None):
     if answer_path is not None and not _owed_launch_first(driver_):
         return
     moved = driver_.state().get("DOCS_MOVED") == "yes"
+    # WAITING_ON=director before the call is a job a stopped driver left unfinished: it is sent again first.
+    was_open = driver_.state().get("WAITING_ON") == "director"
     code, line, _ = common.call(
         lambda events: run_design.Design(driver_.state_path).advance(result_path, answer_path, moved))
     if moved:
         driver_.state().set(DOCS_MOVED=None)  # after the call: moving the heads again is harmless, missing it is not
+    if not was_open:
+        # The design loop writes WAITING_ON=director with each new job or consult, before anything has sent it. No
+        # Flight Director job is open yet, so message_due must not take that mark for one.
+        driver_.state().set(WAITING_ON=None)
+    driver_.read_inbox()  # a loop has returned to the driver
     route(driver_, "design", code, line, again=lambda: design_advance(driver_))
 
 
@@ -371,6 +378,28 @@ def _design_job(driver_, line):
 
 def _design_consult(driver_, line):
     send_job(driver_, "consult", rest_path(result_words(line), 1))
+
+
+def _held_for_message(driver_, what):
+    """Whether the design loop's next job or consult (what, as the log names it) waits for a message that goes first;
+    a wait is logged. Sending nothing is enough: the calls that led here return, rule 10 sends the message, and the
+    station run_design has the design loop print the job or consult again."""
+    if not message_due(driver_):
+        return False
+    driver_.state().log(f"a message waits: it goes to the Flight Director before the design loop's {what}")
+    return True
+
+
+def _design_loop_job(driver_, line):
+    """The design loop's DIRECTOR_JOB: a message that is due goes first."""
+    if not _held_for_message(driver_, result_words(line)[1]):
+        _design_job(driver_, line)
+
+
+def _design_loop_consult(driver_, line):
+    """The design loop's CONSULT: a message that is due goes first."""
+    if not _held_for_message(driver_, "consult"):
+        _design_consult(driver_, line)
 
 
 def _design_usage(driver_, line):
@@ -551,16 +580,22 @@ def _owed_launch_first(driver_):
     return r.get("RESUME_PROBE_OWED") != "yes" and r.get("LIMIT_RETRY") != "stop"
 
 
+def message_due(driver_):
+    """Whether rule 10 sends a waiting message now. The design loop's routes ask the same, and must ask just this: a
+    job they held back while rule 10 sent nothing would be printed and held back again for ever."""
+    r = driver_.state()
+    return bool(driver.pending_messages(r)) and not driver_.loop_held and r.get("WAITING_ON") != "director" \
+        and r.get("STEP") != "2 design"
+
+
 def rule_message(driver_):
     """Rule 10: a message the user sent goes to the Flight Director as job user-message once none of its jobs is open
     (WAITING_ON). At STEP 2 design one always is: the design job has led nowhere yet, and sending it again is the
     station's. A message sent first would become the job a fallback resends, over and over. A loop held back for the
     owed test launch runs again first (Driver.loop_held), so the message still waits for the task in progress."""
-    r = driver_.state()
-    waiting = driver.pending_messages(r)
-    if not waiting or driver_.loop_held or r.get("WAITING_ON") == "director" or r.get("STEP") == "2 design":
+    if not message_due(driver_):
         return False
-    send_job(driver_, "user-message", waiting[0])
+    send_job(driver_, "user-message", driver.pending_messages(driver_.state())[0])
     return True
 
 
@@ -1275,8 +1310,8 @@ ROUTES.update({
     ("probe", "USAGE_LIMIT"): _probe_usage,
     ("probe", "FIX_META"): _probe_fix_meta,
     ("probe", "ERROR"): _error,
-    ("design", "DIRECTOR_JOB"): _design_job,
-    ("design", "CONSULT"): _design_consult,
+    ("design", "DIRECTOR_JOB"): _design_loop_job,
+    ("design", "CONSULT"): _design_loop_consult,
     ("design", "USAGE_LIMIT"): _design_usage,
     ("design", "ERROR"): _error,
     ("task", "QUEUE_EMPTY"): _queue_empty,
