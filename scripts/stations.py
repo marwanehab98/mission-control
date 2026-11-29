@@ -34,7 +34,7 @@ Exit codes: none of its own; driver.json records why a driver stopped (driver.py
 State keys it writes: STEP and PHASE (the set-up's, "5 <item>" in landing, done); those of a Flight Director call
 (JOB_RETRIES, FALLBACKS, WAITING_ON, OPEN_RELAY, OPEN_USAGE_PROMPT, LAST_DIRECTOR_OP, LAST_DIRECTOR_ARG,
 LAST_DIRECTOR_RESULT, DIRECTOR_PAIR, DIRECTOR_RESUMED, and the LAST_DIRECTOR_SPEC of a resume); DELIVERED_ANSWER (a
-relay a requested fallback takes over); DIRECTOR_CONVERSATION_ID and IMPL_CONVERSATION_ID_<id> (a conversation a
+relay a requested fallback takes over, or whose reply a Flight Director call has taken); DIRECTOR_CONVERSATION_ID and IMPL_CONVERSATION_ID_<id> (a conversation a
 worker that did not settle left, recorded as a driver starts); the set-up's
 (FLIGHT_MANIFEST and the values it holds, BASELINE_OK, BASELINE_FAILS, META_FAILS, BASELINE_PENDING and META_PENDING
 (the input of a set-up job whose result has not come yet), STEP3_PROBED), SWITCH_PROBE and

@@ -38,7 +38,11 @@ Rules the loop enforces:
   keeps the worktree as it is. Its conversation is resumed, once for each round (RESUMED_ROUND_<id>) and only on the
   same pair; otherwise, or when that fails, a new worker gets the round's spec, followed by a hand-over note
   (specs/<id>-handoff-<n>.md, from git and progress.log) when there is something to hand over.
-- The gate (gate.py) runs before every review; a failing gate goes straight to a fix round with the log.
+- The gate (gate.py) runs before every review; a failing gate goes straight to a fix round with the log. While it runs,
+  GATE_RUNNING holds its head and worktree, so what a gate killed mid-run left is removed before the next tree check
+  or gate (run_gate, gate_leftovers), never taken for the Crew's uncommitted work.
+- A consult answer whose worker is held back at its launch (common.Halt, ERROR NOT_PROBED) stays with its question
+  (TASK_ASK_ANSWER_<id>); the next call gives it to the worker that asked.
 - Stage 1 review, then Stage 2. After a gate fix passes, the review resumes at REVIEW_STAGE_<id>.
 - A review that follows a fix round of the same stage is a re-review: its spec adds re-review.txt with the previous
   verdict file and the fix range (PREV_VERDICT_<id>_S<n>, PREV_HEAD_<id>_S<n>; cleared when the stage passes, and
