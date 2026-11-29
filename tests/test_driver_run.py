@@ -1763,6 +1763,59 @@ class ResultsNoRowTakes(test_driver_design.DesignBase):
                          self.output)
 
 
+class SetUpFailuresCountedOnce(test_driver_design.DesignBase):
+    """A set-up job held back before its worker started leaves its failure recorded: the next start sends the same job
+    again and does not run the check again, which would count the same failure twice."""
+
+    def setUp(self):
+        super().setUp()
+        self.task_loop = []
+
+        def task_loop(d):
+            self.task_loop.append(d.state().get("STEP"))
+            raise driver.Stop("done")
+
+        driver.STATIONS["run_task"] = task_loop  # DriverBase puts the table back
+
+    fixed = test_driver_design.SetUp.fixed
+
+    def unattended(self):
+        """A driver that nobody listens to: the first worker it is to start is held back (Halt unattended)."""
+        self.drive(clock=lambda: time.time() + 10 ** 6)
+        self.assertEqual((self.stopped(), self.calls()), (("stopped", "unattended"), []), self.output)
+
+    def jobs(self):
+        return [m.group(1) for m in (re.search(r'"JOB: ([a-z0-9-]+)" section', c["prompt"]) for c in self.calls())
+                if m]
+
+    def test_a_held_back_baseline_failed_job_is_sent_again_and_counted_once(self):
+        manifest = self.commit_plan(VERIFY_1="false")
+        self.set_state(PHASE="execution", STEP="3 setup", FLIGHT_MANIFEST=str(manifest))
+        self.unattended()
+        (log,) = (self.run_dir / "gates").glob("baseline-*.log")
+        self.assertEqual(self.st("BASELINE_FAILS"), "1")
+        self.behave(self.fixed(manifest, "FLIGHT_MANIFEST_FIXED", VERIFY_1="true"))
+        self.drive()
+        self.assertEqual((self.task_loop, self.jobs()), (["run_task start"], ["baseline-failed"]), self.output)
+        self.assertIn(f"Input: {log}", self.calls()[0]["prompt"])
+        self.assertEqual((self.st("BASELINE_FAILS"), self.st("BASELINE_PENDING"), self.st("BASELINE_OK")),
+                         ("1", None, "yes"))
+        self.assertEqual(len(list((self.run_dir / "gates").glob("baseline-*.log"))), 2)  # the first, and the fixed
+
+    def test_a_held_back_fix_meta_job_is_sent_again_and_counted_once(self):
+        manifest = self.commit_plan(GROUND_CREW_PAIR="antigravity:nosuch@high")
+        self.set_state(PHASE="execution", STEP="3 setup", FLIGHT_MANIFEST=str(manifest))
+        self.unattended()
+        validate = self.run_dir / "validate-1.txt"
+        self.assertEqual(self.st("META_FAILS"), "1")
+        self.behave(self.fixed(manifest, "META_FIXED", GROUND_CREW_PAIR=GROUND))
+        self.drive()
+        self.assertEqual((self.task_loop, self.jobs()), (["run_task start"], ["fix-meta"]), self.output)
+        self.assertIn(f"Input: {validate}", self.calls()[0]["prompt"])
+        self.assertEqual((self.st("META_FAILS"), self.st("META_PENDING")), ("0", None))
+        self.assertFalse((self.run_dir / "validate-3.txt").exists())  # validated once before the fix, once after
+
+
 class RouteCompleteness(unittest.TestCase):
     def test_every_status_of_every_loop_has_a_route(self):
         # With Task 09's test, which covers run_director.py, run_design.py and probe.py, this covers every script the
