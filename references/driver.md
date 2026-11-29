@@ -41,7 +41,7 @@ Every time a station returns, the driver reads the inbox and then does the first
 6. `OPEN_USAGE_PROMPT` is `yes`: a 1.6.0 run paused at the Flight Director's usage-limit prompt (or the driver's own prompt, left by a `pause` or `switch` there). Ask the driver's usage prompt, "The Flight Director hit its model's usage limit: the limit this run was paused on", whose retry makes the call `LAST_DIRECTOR_OP` and `LAST_DIRECTOR_ARG` record. The key is cleared once the question is out.
 7. `OPEN_RELAY` is set and no outbox item carries it (a relay a 1.6.0 session was showing, or one a driver was killed before it showed): emit `RELAY <OPEN_RELAY>` and stop with `needs-user`.
 8. `USAGE_WAIT_UNTIL` is set (a usage wait whose driver did not see it out): wait out the rest and retry ("Usage limits"). A driver that starts after that time retries at once.
-9. `LAST_DIRECTOR_RESULT` is `RESULT <saved>` and the file exists (a driver stopped between the Flight Director's answer and its routing): clear `WAITING_ON` and route `<saved>` as in "The Flight Director's result". `NOTIFY <path> <saved>`: emit `NOTIFY <path>` unless an outbox item already carries it, then `notify-ack`.
+9. `LAST_DIRECTOR_RESULT` is `RESULT <saved>` and the file exists (a driver stopped between the Flight Director's answer and its routing): clear `OPEN_RELAY` and `WAITING_ON` and route `<saved>` as in "The Flight Director's result". `NOTIFY <path> <saved>`: clear `OPEN_RELAY`, emit `NOTIFY <path>` unless an outbox item already carries it, then `notify-ack`.
 10. Otherwise, a `fallback` item was read: in the design phase, start a fallback Flight Director ("A failed Flight Director call" below). The request stays recorded until that fallback's own call has returned a status other than `ERROR`, so a driver killed before then, or a call that ends in an error, leaves it to the next one; what the fallback's result leads to afterwards is the run going on, and never starts a second fallback. When this would be the third fallback in a row, the driver asks first, as there. After plan approval it is logged and skipped.
 11. A message waits (`PENDING_MESSAGES`) and no Flight Director job is open (`WAITING_ON` is not `director`): send job `user-message` with the first one. Not at `STEP` `2 design`: the design job there has led nowhere yet and the station resumes it or has a fallback resend it; a message sent first would become the job a fallback resends, over and over. Nor while a loop held back for the owed test launch (row 5 of "Before a worker starts") has yet to run again.
 12. By `STEP`, the station below. A `STEP` with no station is `ERROR UNROUTED state STEP=<STEP>`.
@@ -165,7 +165,7 @@ Items 4 to 6 of the finish (the numbers `STEP` uses), from the item `STEP` names
 
 ## The Flight Director's result
 
-A result is routed by its first line, `RESULT: <WORD> ...`, and by where the run is. The first row that matches acts.
+A result is routed by its first line, `RESULT: <WORD> ...`, and by where the run is. The first row that matches acts. A result that hands a file on must name it, and the file must exist: `ANSWER`, `PLAN_APPROVED` and `REPORT` one file, `PR_READY` one or more, each of them there. Without it, no row takes the result. Nor does any row take a result of job `user-message` other than `NOTED` (or a fallback's `RESUMED`, which leaves `LAST_JOB` as it was).
 
 | First line | Where | The driver |
 | --- | --- | --- |
@@ -182,7 +182,7 @@ A result is routed by its first line, `RESULT: <WORD> ...`, and by where the run
 | `RESULT: PR_READY ...` | `STEP` is `5 4` | write `landing.txt` and emit `LANDING` |
 | `RESULT: JIRA_DONE <line>` | `STEP` is `5 5` | write the line to the mission log; landing goes on at item 6 |
 | `RESULT: REPORT <path>` | `STEP` is `5 7` | emit `DONE <path>`; the run is done |
-| anything else, or one of these elsewhere | | a failed Flight Director call (below) |
+| anything else, one of these elsewhere, one without the file it names, or a `user-message` job's other than `NOTED` | | a failed Flight Director call (below) |
 
 ## A Flight Director call
 
@@ -192,7 +192,7 @@ The pair: in the design phase, `ROLE_DIRECTOR`. After plan approval, `ROLE_DIREC
 
 | Result line | The driver |
 | --- | --- |
-| `RESULT <saved>` | `JOB_RETRIES=0`; clear `OPEN_RELAY`, `OPEN_USAGE_PROMPT`, `LAST_DIRECTOR_OP`, `LAST_DIRECTOR_ARG`, `LAST_DIRECTOR_RESULT` and `WAITING_ON`; route `<saved>` (the table above). |
+| `RESULT <saved>` | Clear `OPEN_RELAY`, `OPEN_USAGE_PROMPT`, `LAST_DIRECTOR_OP`, `LAST_DIRECTOR_ARG`, `LAST_DIRECTOR_RESULT` and `WAITING_ON`; route `<saved>` (the table above). A result a row takes sets `JOB_RETRIES=0`. |
 | `RELAY <path> <saved>` | `OPEN_RELAY=<path>`, `FALLBACKS=0`, `WAITING_ON=user`; emit `RELAY <path>` and stop with `needs-user`. The user's answer goes back to the conversation (rule 4). |
 | `NOTIFY <path> <saved>` | Clear `OPEN_RELAY`, emit `NOTIFY <path>`, then `notify-ack` at once. |
 | `LOST ...`, `FAILED ...` | A failed Flight Director call (below). |
@@ -201,7 +201,7 @@ The pair: in the design phase, `ROLE_DIRECTOR`. After plan approval, `ROLE_DIREC
 
 Relay and notice files reach the session as their paths, never rewritten. A path with a space is in double quotes on `run_director`'s line; the outbox item holds it as it is, and `wait` quotes it again.
 
-**A failed Flight Director call.** In the design phase ("Flight Director lost"): start a fallback Flight Director with job `resume`, kept open, whose input is `open-relay=<OPEN_RELAY>` when a relay is open, else `none`; it reads the relay files, which hold the whole conversation with the user. `LAST_JOB` and `LAST_JOB_INPUT` stay as they were, and its `RESULT: RESUMED` sends that job again. `FALLBACKS` counts the fallbacks in a row: it goes up by 1 for each that ran (not one held back before it started, and not again for a retry of its call after a usage limit), and it goes back to 0 only when a job gets somewhere: a `RELAY`, or a `RESULT` the table above takes, other than `RESUMED`. A fallback's `RESUMED` says only that it read the documents, so a job that loses its Flight Director every time still reaches the limit; a `NOTIFY` and a `RESULT` no row takes leave the count too. Instead of starting the third, the driver asks its own prompt `fallbacks`: "The Flight Director was lost three times in a row. Reply "retry" to start another, or "stop" to end the run." `retry` sets `FALLBACKS=0` and starts one; `stop` goes to the report. After plan approval ("A fresh Flight Director fails"): `JOB_RETRIES` + 1; at 1 the same job is sent again; at 2 the driver asks "The Flight Director failed twice on job <LAST_JOB>. Reply "retry" to try again, or "stop" to stop the run." `retry` sets `JOB_RETRIES=0` and sends the job again; `stop` goes to the report.
+**A failed Flight Director call.** In the design phase ("Flight Director lost"): start a fallback Flight Director with job `resume`, kept open, whose input is `open-relay=<OPEN_RELAY>` when a relay is open, else `none`; it reads the relay files, which hold the whole conversation with the user. `LAST_JOB` and `LAST_JOB_INPUT` stay as they were, and its `RESULT: RESUMED` sends that job again. `FALLBACKS` counts the fallbacks in a row: it goes up by 1 for each that ran (not one held back before it started, and not again for a retry of its call after a usage limit), and it goes back to 0 only when a job gets somewhere: a `RELAY`, or a `RESULT` the table above takes, other than `RESUMED`. A fallback's `RESUMED` says only that it read the documents, so a job that loses its Flight Director every time still reaches the limit; a `NOTIFY` and a `RESULT` no row takes leave the count too. Instead of starting the third, the driver asks its own prompt `fallbacks`: "The Flight Director was lost three times in a row. Reply "retry" to start another, or "stop" to end the run." `retry` sets `FALLBACKS=0` and starts one; `stop` goes to the report. After plan approval ("A fresh Flight Director fails"): `JOB_RETRIES` + 1; at 1 the same job is sent again; at 2 the driver asks "The Flight Director failed twice on job <LAST_JOB>. Reply "retry" to try again, or "stop" to stop the run." `retry` sets `JOB_RETRIES=0` and sends the job again; `stop` goes to the report. `JOB_RETRIES` goes back to 0 only when a `RESULT` the table above takes, so a job whose results no row takes reaches the question as one that is lost does.
 
 ## Test launches
 
