@@ -1601,17 +1601,43 @@ class Adopted(RunBase):
 
     def test_a_retry_after_a_switch_dropped_the_call_leaves_it_to_the_step(self):
         # switch.py apply with a new Flight Director pick drops the conversation and the call the prompt was about: a
-        # retry then has nothing to repeat, and the step sends its job to a Flight Director on the new pick.
+        # retry then has nothing to repeat, and the step sends its job again. With no design conversation to send it
+        # to, a fallback Flight Director on the new pick takes the design over first (job resume, which reads the
+        # relay files): started on lens-done itself, it would take itself for one started after plan approval.
         self.adopt_usage_prompt()
         self.drive()
         self.set_state(DIRECTOR_CONVERSATION_ID=None, LAST_DIRECTOR_OP=None, LAST_DIRECTOR_ARG=None)
         self.answer("reply-word", "retry")
         following = self.relay / "002-to-user.md"
         following.write_text("Next?\n", encoding="utf-8")
-        self.behave(self.fd(f"RESULT: RELAY {following}", conv_id="dir_9"))
+        self.behave(self.fd("RESULT: RESUMED", conv_id="dir_9"), self.fd(f"RESULT: RELAY {following}", conv_id="dir_9"))
         self.drive()
         self.assert_stopped("needs-user")
-        self.assertEqual((self.jobs(), self.items()[-1]), (["lens-done"], ("RELAY", [str(following)])), self.output)
+        self.assertEqual((self.jobs(), self.items()[-1]), (["resume", "lens-done"], ("RELAY", [str(following)])),
+                         self.output)
+        resumed, sent = [c for c in self.calls() if JOB.search(c["prompt"])][-2:]
+        self.assertEqual((resumed["conversation"], sent["conversation"]), ("", "dir_9"))
+        self.assertEqual((self.st("LAST_JOB"), self.st("FALLBACKS")), ("lens-done", "0"))
+
+    def test_a_message_sent_while_no_design_conversation_is_open_goes_after_a_fallback(self):
+        # The same for job user-message, which rule 11 sends: a fresh Flight Director started on it would look for the
+        # flight manifest and plan, which do not exist yet.
+        self.adopt_usage_prompt()
+        self.drive()
+        message = self.relay / "001-from-user.md"
+        message.write_text("Also cover the empty case.\n", encoding="utf-8")
+        runbox.request(self.run_dir, "message", [str(message)], session="test")
+        self.set_state(DIRECTOR_CONVERSATION_ID=None, LAST_DIRECTOR_OP=None, LAST_DIRECTOR_ARG=None)
+        self.answer("reply-word", "retry")
+        following = self.relay / "002-to-user.md"
+        following.write_text("Next?\n", encoding="utf-8")
+        self.behave(self.fd("RESULT: RESUMED", conv_id="dir_9"), self.fd("RESULT: NOTED", conv_id="dir_9"),
+                    self.fd(f"RESULT: RELAY {following}", conv_id="dir_9"))
+        self.drive()
+        self.assert_stopped("needs-user")
+        self.assertEqual((self.jobs(), self.items()[-1]),
+                         (["resume", "user-message", "lens-done"], ("RELAY", [str(following)])), self.output)
+        self.assertEqual(self.st("PENDING_MESSAGES"), "")
 
     def test_another_calls_usage_prompt_takes_switch_pause_and_stop_too(self):
         self.clear_styles(DIRECTOR)
