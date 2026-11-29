@@ -22,7 +22,8 @@ class ClaudeAdapter(Adapter):
     session_env = ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT")
     env_keep = (r"^ANTHROPIC_", r"^CLAUDE_", r"^CLAUDECODE$")
     provider_env = (("CLAUDE_CODE_USE_BEDROCK", r"^AWS_"),
-                    ("CLAUDE_CODE_USE_VERTEX", r"^(GOOGLE_|GCLOUD_|CLOUDSDK_|CLOUD_ML_|VERTEX_)"))
+                    ("CLAUDE_CODE_USE_VERTEX", r"^(GOOGLE_|GCLOUD_|CLOUDSDK_|CLOUD_ML_|VERTEX_)"),
+                    ("CLAUDE_CODE_USE_FOUNDRY", r"^AZURE_"))
     styles = ["flag"]
     models_cmd = ("--help",)
     auth_cmd = ("auth", "status")

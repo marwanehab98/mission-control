@@ -140,8 +140,8 @@ class Adapter:
     # The methods every adapter must define itself (tests/test_harness_contract.py names any that is missing).
     REQUIRED = ("auth_evidence", "models", "plugins", "mcp", "user_skill_dirs", "skill_roots", "permission_args",
                 "read_sandbox", "is_envelope", "extract_envelope")
-    # Environment variables a read-only worker keeps (common.worker_env drops the rest): regular-expression strings
-    # matched against the variable's name.
+    # Environment variables a read-only worker of this harness keeps (common.worker_env drops the rest, and another
+    # harness's variables too): regular-expression strings matched against the variable's name.
     env_keep = ()
     # Pairs (switch variable name, regular-expression string): when the switch is set to something other than empty,
     # 0 or false, the variables matching the expression are kept too (a cloud provider's credentials).
