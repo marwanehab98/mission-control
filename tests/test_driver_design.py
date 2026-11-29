@@ -984,7 +984,8 @@ class SwitchAndAttach(DesignBase):
 
     def test_a_reply_after_the_fallback_took_the_relay_over_reaches_it_as_a_message(self):
         # The fallback reads RELAY_DIR before any answer is there and settles RESUMED, and the resent job goes on
-        # without asking again. The user's answer to the relay they were shown comes while a design worker is at work.
+        # without asking again. The user's answer to the relay they were shown comes in as the design loop's worker
+        # settles, so the driver finds it when the loop returns.
         self.stopped_at_a_relay()
         runbox.request(self.run_dir, "fallback", session="test")
         concepts = self.tmp / "concepts.md"
@@ -1029,13 +1030,13 @@ class SwitchAndAttach(DesignBase):
         answer = self.relay_file("001-from-user.md", "Approach A\n")
         runbox.request(self.run_dir, "fallback", session="test")
         again = self.fallback_that_asks_again()
-        reply = self.hold_lock(name=".session.lock")
+        reply_under_way = self.hold_lock(name=".session.lock")
         proc = self.drive_process()
         self.wait_until(lambda: self.st("FALLBACK_REQUESTED") == "yes", "the driver to read the request")
         time.sleep(1)  # long enough for it to come to the take-over, where it waits for the lock
         self.assertEqual(([item["kind"] for item in self.inbox()], len(self.calls())), (["fallback"], 1))
         runbox.request(self.run_dir, "reply-file", [str(answer)], session="test", answers=asked)
-        self._end(reply)
+        self._end(reply_under_way)
         self.wait_until(lambda: proc.poll() is not None, "the driver to end")
         self.output = proc.output.read_text(encoding="utf-8")
         self.assert_the_fallback_took_over(relay, again, asked)
@@ -1054,8 +1055,8 @@ class SwitchAndAttach(DesignBase):
         self.assertEqual([item["kind"] for item in self.inbox()], ["taken-over", "fallback"])
 
     def test_the_item_is_written_before_the_relay_counts_as_answered(self):
-        # A driver stopped between the two (here by a signal, as the relay is set down as answered) leaves the request,
-        # the relay and its item. The next one finds the item, writes no second, and starts the same fallback.
+        # A driver stopped between the two writes (here by a signal, as it records the relay as answered) leaves the
+        # request, the relay and its item. The next one finds the item, writes no second, and starts the same fallback.
         relay = self.stopped_at_a_relay()
         asked = self.outbox()[-1]["n"]
         runbox.request(self.run_dir, "fallback", session="test")
