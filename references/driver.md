@@ -131,7 +131,7 @@ Eight items, in order. Item 1 runs only after the plan is approved; a driver tha
 
 ### The task loop (`run_task ...`)
 
-`Loop.advance`, which carries on from its phase. It runs every queued task and returns only when it needs the driver ("The task loop's statuses"). For each `MERGED <id> <head>` it printed, the driver says "Merged task <id> at <head>." and writes the same line to the mission log. It does this even when the call ends without a status, because the driver stopped it before a worker started. Only a killed driver can lose that line.
+`Loop.advance`, which carries on from its phase. It runs every queued task and returns only when it needs the driver ("The task loop's statuses"). A task it merged needs no word from the driver: the loop logs `<id> merged <head>` to progress.log and the mission log as it merges, and `wait` shows that line as a milestone.
 
 The loop is told `moved` when `DOCS_MOVED` is `yes`, and the key is cleared after the call. An answer to a worker's question (`ANSWER`) whose worker is held back at its launch, or meets `ERROR NOT_PROBED` there (a pair with no launch style of its own, as a run adopted from 1.6.0 could have), stays with its question (`TASK_ASK_ANSWER_<id>`): the loop's next call, the one made again after the test launch included, gives it to the worker that asked.
 

@@ -54,7 +54,7 @@ A user message **starting with `capcom:`** is for you. Do what its row says:
 
 | Message | What you do |
 | --- | --- |
-| `capcom: status` | Run `AUTOPILOT status`, and print its notes exactly. |
+| `capcom: status` | Run `AUTOPILOT status`, and print its notes exactly: every line before its last line, `STATUS`, which you do not print. |
 | `capcom: pause` | Run `AUTOPILOT pause`. On `STOPPED <pid>` or `IDLE`, say exactly "Paused. Say \"capcom: switch\" to change the picks, or \"continue my mission run for <TOPIC>\" to carry on." and end your turn. A `wait` you had running then ends: print its notes, and do nothing more for its status, not even `STOPPED pending`. On an `ERROR` line, show it exactly and stop. |
 | `capcom: stop` | Run `AUTOPILOT stop`. Act on its last line as "What the other commands print" in `capcom/run.md` says. After `STARTED <pid>` or `RUNNING <pid>`, run `AUTOPILOT wait` in the background. |
 | `capcom: switch ...` | Run "Switch picks" (`capcom/switch.md`). The picks it names (for example `capcom: switch the crew to <pair>`) are taken by its item 3. |

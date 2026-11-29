@@ -12,7 +12,7 @@ The input is the Capsule Communicator's mission log, then the run's cost summary
 - which tasks escalated, and to which rung;
 - the drift check: ran (what it found and what was fixed), declined, or couldn't run;
 - every open Minor finding from the task reviews and the final review;
-- what the run cost: copy the cost summary's total and both tables as they are;
+- what the run cost: copy the cost summary's total and both tables as they are, and say that they cover the run up to this report, so this report's own worker is not in them;
 - anything left undone.
 
 Commit `DECISIONS_LOG`, then settle `RESULT: REPORT <path>`.
