@@ -1,6 +1,7 @@
 """Unit tests for scripts/common.py and the harness permission profiles: RESULT-line parsing, state merging,
 the driver lock, worker environments, envelope parsing and stream progress summaries."""
 import contextlib
+import fcntl
 import io
 import json
 import os
@@ -9,6 +10,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import unittest.mock
@@ -232,6 +234,27 @@ class HoldRunAndCall(unittest.TestCase):
             self.assertEqual(self.record(), first)  # the refused one changed nothing
         with common.hold_run(self.state):
             self.assertNotEqual(self.record()["id"], first["id"])
+
+    def test_hold_run_waits_out_a_brief_look_at_the_lock(self):
+        # Readers (autopilot wait, status, the deck) take the driver lock for a moment to see whether a driver
+        # holds it; a script that starts in that moment must not be refused as if the run were busy.
+        lock = self.d / ".driver.lock"
+        taken, done = threading.Event(), []
+
+        def look():
+            with lock.open("a+") as fh:
+                fcntl.flock(fh, fcntl.LOCK_EX)
+                taken.set()
+                time.sleep(0.15)
+                fcntl.flock(fh, fcntl.LOCK_UN)
+
+        reader = threading.Thread(target=look)
+        reader.start()
+        self.addCleanup(reader.join)
+        self.assertTrue(taken.wait(5))
+        with common.hold_run(self.state):
+            done.append(True)
+        self.assertEqual(done, [True])
 
     def test_several_calls_under_one_hold(self):
         def stop(events):
