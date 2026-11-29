@@ -100,6 +100,9 @@ PROMPTS = {}
 # (kind of the question, kind of the inbox item that answers it) -> handler(driver, question, answer): where an answer
 # to what the Flight Director or a loop asked goes (stations.py fills it).
 DELIVERIES = {}
+# The DELIVERIES keys whose handler sets DELIVERED_ANSWER itself, once what it hands the answer to has it: an answer held
+# back, or stopped on its way, before then is handed on again by the next driver (stations.py fills it).
+MARKS_DELIVERED = set()
 # A rule of "where the run is" whose work is a station's (stations.py fills it): name -> rule(driver), which returns
 # true when it applied and did its work. Without one, the rule does not apply. Three more are station's work asked for
 # elsewhere: "keep-conversation", which a driver runs as it starts; "limit-retry", with which wait_out ends; and
@@ -566,7 +569,8 @@ class Driver:
     def _hand_on(self, question, answer):
         r = self.state()
         name = r.get("DRIVER_PROMPT") if question["kind"] == "PROMPT" else None
-        r.set(DELIVERED_ANSWER=question["n"], **({"DRIVER_PROMPT": None} if name else {}))
+        if name or (question["kind"], answer["kind"]) not in MARKS_DELIVERED:
+            r.set(DELIVERED_ANSWER=question["n"], **({"DRIVER_PROMPT": None} if name else {}))
         if not name:
             self.deliver(question, answer)
             return

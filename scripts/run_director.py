@@ -182,7 +182,8 @@ def run_cmd(ns):
         res = runner.try_resume(prompt, ns.pair, wt, conv_id, label=label, mcp=True)
         return _handle_response(r, res, keep)
     if ns.op == "notify-ack":
-        r.set(LAST_DIRECTOR_RESULT=None)
+        # LAST_DIRECTOR_RESULT keeps the notice until the response replaces it (_handle_response sets it on every
+        # path): an acknowledgement held back before its worker starts is sent again from it (rule_saved_result).
         prompt = "SHOWN. Continue your current job and end with a RESULT: line."
         res = runner.try_resume(prompt, ns.pair, wt, conv_id, label=label, mcp=True)
         return _handle_response(r, res, keep)

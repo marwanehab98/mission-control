@@ -118,11 +118,14 @@ def job_pair(r, job):
     return r.need("ROLE_DIRECTOR")
 
 
-def director(driver_, op, job=None, input=None, file=None, keep_open=None, spec=None, held=None):
+def director(driver_, op, job=None, input=None, file=None, keep_open=None, spec=None, held=None, sent=None):
     """One Flight Director call (run_director.run_cmd) and the routing of its result. Where the owed test launch would
-    hold the call's worker back, it is made before the call (_owed_launch_first). held() is called when the worker is
-    held back before it starts (common.Halt)."""
+    hold the call's worker back, it is made before the call (_owed_launch_first). held() is called when the call is not
+    made (that launch did not pass) or its worker is held back before it starts (common.Halt). sent() is called once
+    the call has returned, before its result is routed, unless it returned ERROR NOT_PROBED, which is made again."""
     if not _owed_launch_first(driver_):
+        if held:
+            held()
         return
     r = driver_.state()
     named = job if op in ("start", "send") and job else r.get("LAST_JOB")
@@ -144,6 +147,8 @@ def director(driver_, op, job=None, input=None, file=None, keep_open=None, spec=
         if held:
             held()
         raise
+    if sent and result_words(line)[:2] != ["ERROR", "NOT_PROBED"]:
+        sent()
     if op == "start" and job == "resume" and _first_word(line) != "ERROR":
         # Counted once it has run: one that was held back was not lost.
         driver_.state().incr("FALLBACKS")
@@ -153,7 +158,8 @@ def director(driver_, op, job=None, input=None, file=None, keep_open=None, spec=
             driver_.fallback_requested = False
     driver_.director_call = {"op": op, "spec": spec, "file": file}
     route(driver_, "director", code, line,
-          again=lambda: director(driver_, op, job=job, input=input, file=file, keep_open=keep_open, spec=spec))
+          again=lambda: director(driver_, op, job=job, input=input, file=file, keep_open=keep_open, spec=spec,
+                                 held=held, sent=sent))
 
 
 def _starts_design(r, job):
@@ -1485,9 +1491,14 @@ driver.RULES.update({"limit-retry": lambda driver_: repeat_call(driver_, driver_
 
 def _deliver_relay(driver_, question, answer):
     """The user answered a relay: the answer goes to the conversation that asked. OPEN_RELAY stays until that
-    conversation has gone on (a result, a notice or its next relay): a fallback for one that never does names it."""
+    conversation has gone on (a result, a notice or its next relay): a fallback for one that never does names it.
+    The relay counts as answered (DELIVERED_ANSWER) only once the reply's call has returned (MARKS_DELIVERED): held back
+    before the Flight Director's worker starts, or stopped while it runs (a pause, a kill), the reply is sent again by
+    the next driver, instead of the job being resumed without it."""
+    n = question.get("n")
     driver_.state().set(LAST_DIRECTOR_RESULT=None, WAITING_ON="director")
-    director(driver_, "reply", file=(answer.get("args") or [""])[0])
+    director(driver_, "reply", file=(answer.get("args") or [""])[0],
+             sent=(lambda: driver_.state().set(DELIVERED_ANSWER=n)) if n else None)
 
 
 def _deliver_prompt(driver_, question, answer):
@@ -1514,3 +1525,4 @@ def _deliver_taken_over(driver_, question, answer):
 
 driver.DELIVERIES.update({("RELAY", "reply-file"): _deliver_relay, ("PROMPT", "reply-word"): _deliver_prompt,
                           ("LANDING", "landed"): _deliver_landing, ("RELAY", "taken-over"): _deliver_taken_over})
+driver.MARKS_DELIVERED.add(("RELAY", "reply-file"))
