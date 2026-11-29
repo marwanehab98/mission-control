@@ -29,6 +29,7 @@ import run_finish  # noqa: E402
 import run_task  # noqa: E402
 import runbox  # noqa: E402
 import stations  # noqa: E402
+import switch  # noqa: E402
 
 DIRECTOR = "antigravity:big@high"
 FIXTURES = SKILL / "tests" / "fixtures" / "state-1.6.0"
@@ -1620,6 +1621,23 @@ class Adopted(RunBase):
         self.assertEqual((resumed["conversation"], sent["conversation"]), ("", "dir_9"))
         self.assertEqual((self.st("LAST_JOB"), self.st("FALLBACKS")), ("lens-done", "0"))
 
+    def test_a_switch_typed_at_the_usage_prompt_carries_on_without_asking_it_again(self):
+        # "capcom: switch" instead of a reply: switch.py apply drops the call with the Flight Director pick and closes
+        # the prompt (switch.close_usage_prompt). The next driver must carry on as after the reply "switch", not stop
+        # at the old pick's prompt.
+        self.adopt_usage_prompt()
+        self.drive()
+        self.set_state(DIRECTOR_CONVERSATION_ID=None, LAST_DIRECTOR_OP=None, LAST_DIRECTOR_ARG=None)
+        switch.close_usage_prompt(self.run_dir)
+        following = self.relay / "002-to-user.md"
+        following.write_text("Next?\n", encoding="utf-8")
+        self.behave(self.fd("RESULT: RESUMED", conv_id="dir_9"), self.fd(f"RESULT: RELAY {following}", conv_id="dir_9"))
+        self.drive()
+        self.assert_stopped("needs-user")
+        self.assertEqual((self.jobs(), self.items()[-1]), (["resume", "lens-done"], ("RELAY", [str(following)])),
+                         self.output)
+        self.assertIsNone(self.st("DRIVER_PROMPT"))
+
     def test_a_message_sent_while_no_design_conversation_is_open_goes_after_a_fallback(self):
         # The same for job user-message, which rule 11 sends: a fresh Flight Director started on it would look for the
         # flight manifest and plan, which do not exist yet.
@@ -1870,6 +1888,20 @@ class UsageSteps(RunBase):
         self.assertEqual(self.st("USAGE_STEP"), "01-implement")
         d.settled()
         self.assertIsNone(self.st("USAGE_STEP"))
+
+    def test_the_retry_of_a_limited_step_forgets_the_limit_as_it_starts(self):
+        # Once the retry's worker starts, the limit no longer stopped the round: a retry paused or killed mid-run, before
+        # its step settles, must be described by that, not by the limit before it. A worker that is not the retry
+        # (held back, or another step's) leaves it.
+        for how, state, retry_asked, forgotten in (("the driver's own retry", {"LIMIT_RETRY": "launch"}, False, True),
+                                                   ("the user's retry", {}, True, True),
+                                                   ("another worker", {}, False, False)):
+            with self.subTest(how):
+                self.set_state(**{"USAGE_STEP": "01-implement", "LIMIT_RETRY": None, **state})
+                d = driver.Driver(self.state)
+                d.retry_asked = retry_asked
+                d.launch_decision("01-implement-resume")
+                self.assertEqual(self.st().get("USAGE_STEP"), None if forgotten else "01-implement")
 
     def test_a_pause_or_switch_at_a_loops_usage_prompt_keeps_the_limit_as_the_reason(self):
         # The step did not finish: the round the limit stopped is still to be told it stopped for that limit.

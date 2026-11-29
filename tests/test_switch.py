@@ -2,8 +2,10 @@
 Run: bash tests/run_all.sh"""
 import json
 import os
+import signal
 import subprocess
 import sys
+import threading
 import time
 import unittest.mock
 from pathlib import Path
@@ -12,6 +14,8 @@ from helpers import RUN_TASK, SKILL, Base, sh
 from test_runbox import hold_driver_lock
 
 sys.path.insert(0, str(SKILL / "scripts"))
+import driver  # noqa: E402
+import runbox  # noqa: E402
 import switch  # noqa: E402
 
 SWITCH = SKILL / "scripts" / "switch.py"
@@ -109,6 +113,27 @@ class Apply(SwitchBase):
                 s = self.st()
                 self.assertEqual([k for k in limit if k in s], [])
                 self.assertEqual(s["FALLBACKS"], "0" if role == "director" else "2")
+                self.state.write_text(json.dumps(before))
+
+    def test_a_switch_closes_the_drivers_open_usage_prompt_as_the_switch_reply_does(self):
+        # "capcom: switch" typed while the driver's usage prompt is open must leave the run where the reply "switch"
+        # would: the prompt answered (a taken-over item, so status shows nothing open and the session does not show it
+        # again), and only a Flight Director call whose pick was kept asked about again (OPEN_USAGE_PROMPT, rule 6).
+        run_dir = self.state.parent
+        for retry, role, pair, asked_again in (("task", "crew", "antigravity:small@medium", None),
+                                               ("director", "crew", "antigravity:small@medium", "yes"),
+                                               ("director", "director", "antigravity:big@max", None)):
+            with self.subTest(retry=retry, switched=role):
+                before = self.st()
+                prompt = self.tmp / "usage-prompt.md"
+                prompt.write_text("The Crew hit its model's usage limit.\n", encoding="utf-8")
+                n = runbox.emit(run_dir, "PROMPT", str(prompt), "retry", "switch", "pause", "stop")
+                self.set_state(DRIVER_PROMPT="usage", USAGE_RETRY_CALL=retry, LAST_DIRECTOR_OP="send",
+                               LAST_DIRECTOR_ARG="/spec.txt")
+                self.assertEqual(self.switch(**{role: pair})[0], 0)
+                self.assertIsNone(driver.open_question(run_dir))
+                self.assertEqual(runbox.answer_for(run_dir, n)["kind"], "taken-over")
+                self.assertEqual(self.st().get("OPEN_USAGE_PROMPT"), asked_again)
                 self.state.write_text(json.dumps(before))
 
     def test_director_switch_keeps_a_settled_result(self):
@@ -364,6 +389,36 @@ class Pause(SwitchBase):
                     return command
                 with unittest.mock.patch.object(switch, "_pid_command", side_effect=ends_then):
                     self.assertEqual(switch.pause(self.state, wait=5), (0, "IDLE"))
+
+    def test_a_call_that_has_just_taken_the_run_is_waited_for_and_stopped(self):
+        # A call that has the lock but has not recorded itself in .call yet (or not replaced the last call's record):
+        # pause must wait for the record instead of failing.
+        for stale in (None, {"id": "old", "pid": 1, "ended": True}):
+            with self.subTest(stale=stale):
+                call = self.run_dir / ".call"
+                call.unlink(missing_ok=True)
+                if stale:
+                    call.write_text(json.dumps(stale))
+                holder = hold_driver_lock(self, self.run_dir)
+                recorded = threading.Timer(0.3, lambda: call.write_text(
+                    json.dumps({"id": "new", "pid": holder.pid, "ended": False})))
+                recorded.start()
+                self.addCleanup(recorded.cancel)
+
+                real_kill = os.kill
+
+                def stopped(pid, sig):  # os.kill is patched for every caller: the holder is ended with the real one
+                    self.assertEqual(pid, holder.pid)
+                    real_kill(holder.pid, signal.SIGKILL)
+                    holder.wait()
+                try:
+                    with unittest.mock.patch.object(switch, "_pid_command", return_value="python3 -I autopilot.py drive"), \
+                            unittest.mock.patch.object(switch.os, "kill", side_effect=stopped):
+                        self.assertEqual(switch.pause(self.state, wait=5), (0, f"STOPPED {holder.pid}"))
+                finally:
+                    recorded.cancel()
+                    holder.kill()  # the next subtest takes the lock
+                    holder.wait()
 
     def test_stops_the_running_call_which_then_resumes(self):
         self.behave({"do": "response", "text": "late\n", "sleep": 60}, "commit", "pass", "pass")

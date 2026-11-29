@@ -83,6 +83,14 @@ class SessionInstructions(unittest.TestCase):
             with self.subTest(status=status):
                 self.assertTrue(any(re.match(rf"{status}\b", cell) for cell in first), f"no row for {status}")
 
+    def test_the_statuses_cover_every_item_the_driver_writes(self):
+        # wait prints an outbox item's kind as its status (a SAY comes as a note), so a kind added to the outbox must
+        # get a row too.
+        sys.path.insert(0, str(ROOT / "scripts"))
+        import runbox
+        kinds = {status.split()[0] for status in STATUSES}
+        self.assertEqual(sorted(set(runbox.OUTBOX_KINDS) - {"SAY"} - kinds), [])
+
     def test_every_subcommand_named_exists(self):
         ran = subprocess.run([sys.executable, "-I", str(ROOT / "scripts" / "autopilot.py"), "--help"],
                              capture_output=True, text=True, timeout=60)
