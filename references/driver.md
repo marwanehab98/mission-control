@@ -15,7 +15,7 @@ The session never runs a loop script or `run_director.py` itself. It reads what 
    - `IMPL_CONVERSATION_ID_<id>`, when the current task `<id>` is in its implement or fix round and `WORKER_TAG` is the round's tag, or that tag with `-resume`;
    - `DIRECTOR_CONVERSATION_ID`, when `STEP` is `2 design`, `WORKER_TAG` starts with `director-` and `ROLE_DIRECTOR` is `DIRECTOR_PAIR`. A conversation of another pick is left out, because `switch.py` drops it.
 5. records itself in `driver.json` and reads the inbox;
-6. when `DRIVER_CRASHES` has reached 2 and no question waits, asks its own prompt `crash` instead of running on: "The run's driver stopped unexpectedly twice in a row, so it was not started a third time. Its log is <log>. If this follows every start, your harness may be stopping background processes. Reply "retry" to start it again, or "stop" to end the run." `retry` sets `DRIVER_CRASHES=0` and carries on; `stop` goes to the report.
+6. when `DRIVER_CRASHES` has reached 2, no question waits and no stop was asked for (a `stop` read at this start goes straight to the report, rule 1), asks its own prompt `crash` instead of running on: "The run's driver stopped unexpectedly twice in a row, so it was not started a third time. Its log is <log>. If this follows every start, your harness may be stopping background processes. Reply "retry" to start it again, or "stop" to end the run." `retry` sets `DRIVER_CRASHES=0` and carries on; `stop` goes to the report.
 
 When it stops, it records why in `driver.json`: `needs-user` (it asked the user something, or a question is still unanswered), `done`, `paused` (a signal; its worker is stopped first), `unattended`, `limit`, `error` or `fatal`.
 
@@ -232,7 +232,7 @@ Relay and notice files reach the session as their paths, never rewritten. A path
 | `CONSULT <ask file>` | Send job `consult` with the ask file; its `RESULT: ANSWER <file>` goes back to the loop. |
 | `YIELD` | Clear `WAITING_ON` and go back to where the run is, whose rule 11 sends the waiting message. |
 | `PROMPT <file> <word>...` | With the usage-limit words (`retry switch pause stop`): "Usage limits" (below). Otherwise emit it as the loop wrote it and stop with `needs-user`; the reply goes back to the loop (rule 4). |
-| `PAUSED <file>` | Stop with `paused`. |
+| `PAUSED <file>` | Say "Paused. Say "capcom: switch" to change the picks, or "continue my mission run for <TOPIC>" to carry on.", the words the session says for `capcom: pause`, then stop with `paused`. `wait` reports that stop as `IDLE`, on which the session says nothing, so the note is what tells the user. |
 | `SWITCH <file>` | Emit `SWITCH`; stop with `needs-user`. |
 | `STOP <reason>` | A stop is asked for: the report station. |
 | `ERROR ...` | Emit it; stop with `error`. |
@@ -256,13 +256,13 @@ A task found in its implement or fix round (the call or driver before this one e
 
 Two lines are handled before any table. A line that starts `bad usage` (exit 64) means the driver built a wrong call: it is emitted as `ERROR BAD_USAGE <source>: <line>`. `ERROR NOT_PROBED <pair>` means a pair had no recorded launch style (a run adopted from 1.6.0 that borrowed one, for example): the driver test-launches that pair (`probe` set `pair`) and makes the call again; a failed launch is `FATAL` with the intake line. A loop is called again with nothing: it comes to a worker only after it has taken what it was given, and carries on from its phase. Any other status no table lists is `ERROR UNROUTED <source> <line>`: nothing is guessed.
 
-A status other than `ERROR` settles the step: `DRIVER_CRASHES` goes back to 0, and so does `USAGE_AUTO_RETRIES` unless the status is a usage limit.
+A status other than `ERROR` settles the step: `DRIVER_CRASHES` goes back to 0, and so does `USAGE_AUTO_RETRIES` unless the status is a usage limit. Unless it is a usage limit, a loop's `PAUSED` or its `SWITCH`, `USAGE_STEP` is cleared too: a round interrupted later is told it was paused, switched or stopped unexpectedly, not stopped by a limit that came before. A pause or a switch at a loop's usage prompt leaves the step unfinished, so its round is still told it stopped for the limit.
 
 ## Usage limits
 
 A limit comes from five places: a Flight Director call, a test launch, a design worker's test launch, a task-loop prompt and a final-checks prompt. All five go to one function (`stations.usage`) with the call a retry repeats, kept as `USAGE_RETRY_CALL`: `director`, `probe <set>`, `probe pair <pair>`, `design`, `task` or `finish`. The worker runner has recorded the limit in `USAGE_PAIR`, `USAGE_DETAIL`, `USAGE_RESET` (epoch seconds, empty when unknown) and `USAGE_STEP` (the worker's label). A service that reports it is overloaded counts as a limit that resets `OVERLOAD_RETRY_SECONDS` later. A wait or a retry never changes a pair.
 
-`USAGE_AUTO_RETRIES` counts the retries the driver made by itself for one step. The step is `USAGE_STEP` without the number at its end, since a reviewer's label gets a new number each time its review is started; it is kept as `USAGE_LAST_STEP`, and a limit of another step starts the count at 0. It also goes back to 0 whenever a loop or a Flight Director call returns a status other than `ERROR` and other than a usage limit.
+`USAGE_AUTO_RETRIES` counts the retries the driver made by itself for one step. The step is `USAGE_STEP` without the number at its end, since a reviewer's label gets a new number each time its review is started, and without the `-resume` or `-resumed` a resumed worker's label ends in, so a round's limits count against one step whether or not its worker was resumed; it is kept as `USAGE_LAST_STEP`, and a limit of another step starts the count at 0. It also goes back to 0 whenever a loop or a Flight Director call returns a status other than `ERROR` and other than a usage limit.
 
 ### The driver waits
 
@@ -286,14 +286,14 @@ The step is the one worker call the limit interrupted. It is finished with or wi
 
 ### The driver asks
 
-When the reset time is unknown or further away than `USAGE_WAIT_MAX`, or the step has been retried 3 times in a row, the driver asks its own prompt `usage`: the fixed text ("<who> hit its model's usage limit: <detail>", then the `retry`, `switch`, `pause`, `stop` sentence) and, when the reset time is known, "The limit resets at <YYYY-MM-DD HH:MM>." The words are `retry`, `wait` (only when the reset time is known), `switch`, `pause` and `stop`.
+When the reset time is unknown or further away than `USAGE_WAIT_MAX`, or the step has been retried 3 times in a row, the driver asks its own prompt `usage`: the fixed text ("<who> hit its model's usage limit: <detail>", then the `retry`, `switch`, `pause`, `stop` sentence) and, when the reset time is known, "The limit resets at <YYYY-MM-DD HH:MM>. Reply "wait" to wait until then and retry." The words are `retry`, `wait` (only when the reset time is known), `switch`, `pause` and `stop`.
 
 For a loop's usage-limit prompt, `<who>` is taken from the loop's prompt file, and `<detail>` is `USAGE_DETAIL` (the file's own detail when a 1.6.0 run recorded none). The loop's prompt stays open in the loop's state.
 
 - `retry` sets `USAGE_AUTO_RETRIES=0` and repeats the call. Like the driver's own retry, its worker starts before any owed test launch (row 5 of "Before a worker starts"). When a switch of the Flight Director pick has dropped the call a Flight Director prompt was about (`LAST_DIRECTOR_OP`), there is nothing to repeat: the step sends its job again.
 - `wait` sets `USAGE_AUTO_RETRIES=0` and waits for the reset time as above, then retries.
-- For a loop's prompt, `switch`, `pause` and `stop` go to the loop: `switch` prints `SWITCH` and `pause` stops with `paused`, both leaving the prompt open; `stop` goes to the report.
-- For the other calls, `switch` prints `SWITCH` and `pause` stops with `paused`. Both keep a Flight Director call to be asked about again (`OPEN_USAGE_PROMPT`, rule 6), unless the switch drops it; a test launch or the design loop is made again by its station. `stop` goes to the report.
+- For a loop's prompt, `switch`, `pause` and `stop` go to the loop: `switch` prints `SWITCH` and `pause` prints `PAUSED` (the driver says the pause line and stops with `paused`), both leaving the prompt open; `stop` goes to the report.
+- For the other calls, `switch` prints `SWITCH`, and `pause` says "Paused. Say "capcom: switch" to change the picks, or "continue my mission run for <TOPIC>" to carry on." and stops with `paused`. Both keep a Flight Director call to be asked about again (`OPEN_USAGE_PROMPT`, rule 6), unless the switch drops it; a test launch or the design loop is made again by its station. `stop` goes to the report.
 
 A 1.6.0 run's open prompt (rule 6) comes with no reset time, so it is always asked.
 
