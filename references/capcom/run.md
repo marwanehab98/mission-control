@@ -31,7 +31,7 @@ A path with a space is in double quotes in a status line. The quotes are not par
 | `STOPPED unattended` | Run `AUTOPILOT start`, then `AUTOPILOT wait` in the background, saying nothing. |
 | `STOPPED pending` | Run `AUTOPILOT start`, then `AUTOPILOT wait` in the background, saying nothing. |
 | `STOPPED limit` | Say exactly "The run met a usage limit, finished the interrupted step after the limit reset, and stopped. Say \"continue my mission run for <TOPIC>\" to carry on, or \"capcom: switch\" to change the picks first. To have this run carry on by itself after a limit, say \"capcom: continue after limits\"." and end your turn. |
-| `IDLE` | Do nothing. |
+| `IDLE` | Do nothing. After a switch of picks, "Switch picks" item 7 (`<SKILL_DIR>/references/capcom/switch.md`) says what to do when a question is still unanswered. |
 | `WATCHING` | Do nothing. Another `wait` already follows this run. |
 | `TAKEN_OVER` | Say exactly "This session no longer follows the <TOPIC> run, because it was continued from another session. Say \"continue my mission run for <TOPIC>\" to follow it here again." and start no further `wait`. Never run `AUTOPILOT attach` by itself: only the user's "continue" does that ("Resume a run"). See "Your own attach" below. |
 | `VERSION_MISMATCH <running> <this>` | `start` and `reply` print this, not `wait`. Run `AUTOPILOT pause`, then `AUTOPILOT start`, then `AUTOPILOT wait` in the background, saying nothing. |
