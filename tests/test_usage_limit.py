@@ -85,6 +85,13 @@ CLAUDE_TABLE = [
     ("You've hit your limit · resets 2am (overloaded_error)", None, 46800),
     ("You've hit your limit · resets tomorrow", None, None),
     ("You've hit your limit · resets 13pm", None, None),
+    # A reset time that cannot be used (stale, or a form that does not read) gives way to the next one found.
+    ("You've hit your limit · resets 3:30pm", {"status": "rejected", "resetsAt": NOW - 5}, 9000),
+    ("You've hit your limit · resets 3:30pm", {"status": "rejected", "resetsAt": NOW + 700000}, 9000),
+    ("hit your limit · resets 13pm\n resets 3:30pm", None, 9000),
+    ("hit your limit · resets Feb 30 at 9am; resets 3:30pm", None, 9000),
+    ("You've hit your limit · resets 13pm (overloaded_error)", None, 300),
+    ("API Error: 529 Overloaded_Error", None, 300),
 ]
 
 AGY_TABLE = [
@@ -98,6 +105,9 @@ AGY_TABLE = [
     # An overloaded service is retried after the overload delay, unless the message names a delay of its own.
     ("RESOURCE_EXHAUSTED: 503 overloaded_error", None, 300),
     ("overloaded_error: Please retry in 12s", None, 12),
+    # A "reset after" with no delay in it (a connection reset) does not hide a later one that has a delay.
+    ("connection reset after error\nRESOURCE_EXHAUSTED: quota resets after 2h30m5s", None, 9005),
+    ("RESOURCE_EXHAUSTED: 503 OVERLOADED_ERROR", None, 300),
 ]
 
 
@@ -134,6 +144,21 @@ class ResetTimes(unittest.TestCase):
         if want.timestamp() <= NOW:
             want += timedelta(days=1)
         self.assertAlmostEqual(got.resets_at, want.timestamp(), places=3)
+
+    @unittest.skipIf(BERLIN is None, "Europe/Berlin cannot be loaded here")
+    def test_claude_reset_time_in_the_hour_that_repeats_when_the_clocks_go_back(self):
+        # 2026-10-25 in Berlin: 02:00-03:00 runs twice, first in summer time (CEST), then in winter time (CET).
+        # At 02:50 CEST, "resets 2:15am" is 02:15 CET, 25 minutes away, not 02:15 the next day.
+        cls = harnesses.ADAPTERS["claude"]
+        for now, text, minutes in (
+                (datetime(2026, 10, 25, 2, 50, tzinfo=BERLIN, fold=0), "resets 2:15am", 25),
+                (datetime(2026, 10, 25, 2, 50, tzinfo=BERLIN, fold=0), "resets Oct 25 at 2:15am", 25),
+                (datetime(2026, 10, 25, 2, 15, tzinfo=BERLIN, fold=0), "resets 2:45am", 30),
+                (datetime(2026, 10, 25, 2, 15, tzinfo=BERLIN, fold=1), "resets 2:45am", 30),
+                (datetime(2026, 10, 25, 2, 50, tzinfo=BERLIN, fold=1), "resets 2:15am", 23 * 60 + 25)):
+            with self.subTest(now=now.isoformat(), fold=now.fold, text=text):
+                got = cls.usage_limit(f"hit your limit · {text} (Europe/Berlin)", now.timestamp())
+                self.assertAlmostEqual((got.resets_at - now.timestamp()) / 60, minutes, places=3)
 
     def test_claude_stream_keeps_the_latest_rate_limit_event(self):
         cls, acc = harnesses.ADAPTERS["claude"], {}
