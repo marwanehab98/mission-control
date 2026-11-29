@@ -19,7 +19,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))  # -I drops the script dir from sys.path
 import harnesses  # noqa: E402
-from harnesses import _as_text, _one_line, get_adapter, launch_args, pick_style  # noqa: E402
+from harnesses import _one_line, get_adapter, launch_args, pick_style  # noqa: E402
 from pairs import Pair, pair_key, parse_pair  # noqa: E402
 
 QUEUE_EMPTY, WAIT, ESCALATE, FIX_META, CONSULT, PROMPT, STOP, PAUSED, ERROR = 0, 10, 20, 21, 22, 30, 40, 41, 2
