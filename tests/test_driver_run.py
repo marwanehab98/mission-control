@@ -120,8 +120,16 @@ class RunBase(DriverBase):
         return common.read_meta(path)
 
     def pr_ready(self):
-        title, body = self.tmp / "pr-title.txt", self.tmp / "pr-body.md"
+        title, body = self.pr_files(self.tmp / "pr-title.txt", self.tmp / "pr-body.md")
         return self.fd(f"RESULT: PR_READY {title} {body}"), f"{title} {body}"
+
+    @staticmethod
+    def pr_files(*paths):
+        """The files a pr job writes, which the driver hands on only once they are there."""
+        for path in paths:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(f"{path.name}\n", encoding="utf-8")
+        return paths
 
     def report_reply(self):
         report = self.relay / "report.md"
@@ -387,7 +395,7 @@ class FinalChecks(RunBase):
 
     def test_pr_files_with_spaces_stay_quoted_in_the_landing_file(self):
         self.at_landing()
-        title, body = self.tmp / "pr files" / "title.txt", self.tmp / "pr files" / "body.md"
+        title, body = self.pr_files(self.tmp / "pr files" / "title.txt", self.tmp / "pr files" / "body.md")
         self.behave(self.fd(f'RESULT: PR_READY "{title}" "{body}"'))
         self.drive()
         self.assertEqual(self.landing_file()["PR_READY"], f'"{title}" "{body}"')
@@ -745,6 +753,7 @@ class MultiRepoLanding(RunBase):
         log.write_text("passed\n", encoding="utf-8")
         (self.run_dir / "queue.txt").write_text("\n", encoding="utf-8")
         self.set_state(PHASE="finish", STEP="5 4", VERIFY_LOG=str(log), **values)
+        self.pr_files(self.tmp / "pr-manifest.txt")
 
     def test_a_touched_repo_lands_and_only_its_merged_branch_is_deleted(self):
         self.commit(self.ws / "web-app", "moved.txt")  # not touched: its target is not checked
@@ -1218,7 +1227,7 @@ class WholeRun(DriverBase):
         relay, reply = self.relay / "001-to-user.md", self.relay / "001-from-user.md"
         relay.write_text("Pick an approach.\n", encoding="utf-8")
         reply.write_text("Approach A\n", encoding="utf-8")
-        title, body = self.tmp / "pr-title.txt", self.tmp / "pr-body.md"
+        title, body = RunBase.pr_files(self.tmp / "pr-title.txt", self.tmp / "pr-body.md")
         closing = self.relay / "report.md"
         closing.write_text("Done.\n", encoding="utf-8")
 
@@ -1625,6 +1634,133 @@ class Adopted(RunBase):
         self.behave("ok", closing)  # the report runs on the pair intake never got to test-launch
         self.drive()
         self.assertEqual(self.items()[-1], ("DONE", [report]), self.output)
+
+
+class ResultsNoRowTakes(test_driver_design.DesignBase):
+    """A Flight Director result no row of director_result takes is a failed call: after plan approval the job is sent
+    once more and then the user is asked; in the design phase a fallback takes the conversation over."""
+
+    def setUp(self):
+        super().setUp()
+        self.loops = []  # the loop calls a result led to, each of which stops the driver as done
+        for name in ("task_advance", "finish_advance"):
+            patcher = unittest.mock.patch.object(stations, name, self.loop_call(name))
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def loop_call(self, name):
+        def call(d, **kw):
+            self.loops.append(name)
+            raise driver.Stop("done")
+
+        return call
+
+    @staticmethod
+    def fd(text, conv=""):
+        return {"do": "response", "text": f"{text}\n", **({"conv_id": conv} if conv else {})}
+
+    def send_at(self, step, job, text="x"):
+        """A station that sends job at STEP step after plan approval, as the step's own code does."""
+        self.set_state(PHASE="execution", STEP3_PROBED="yes")
+
+        def station(d):
+            d.state().set(STEP=step)
+            stations.send_job(d, job, text)
+
+        driver.STATIONS["go"] = station
+        self.set_state(STEP="go")
+
+    def assert_failed_twice(self, job):
+        self.assertEqual(self.stopped(), ("stopped", "needs-user"), f"{self.items()}\n{self.output}")
+        kind, (path, *words) = self.items()[-1]
+        self.assertEqual((kind, words, Path(path).read_text(encoding="utf-8")),
+                         ("PROMPT", ["retry", "stop"], stations.FAILED_TWICE.format(job=job) + "\n"), self.output)
+        self.assertEqual(len(self.calls()), 2, self.output)
+
+    def test_a_result_no_row_takes_after_plan_approval_is_sent_once_more_and_then_asked_about(self):
+        # Every result used to put JOB_RETRIES back to 0 before it was routed, so such a result was sent again for
+        # ever and the user never asked.
+        for step, job in (("3 setup", "baseline-failed"), ("5 4", "pr"), ("5 5", "jira-close"), ("5 7", "report")):
+            with self.subTest(step=step):
+                self.doCleanups()
+                self.setUp()
+                self.send_at(step, job)
+                self.behave(*[self.fd("RESULT: COMMITTED")] * 4)
+                self.drive()
+                self.assert_failed_twice(job)
+
+    def test_a_result_that_names_no_file_or_a_missing_one_is_one_no_row_takes(self):
+        missing = self.tmp / "missing.md"
+        there = self.tmp / "there.md"
+        there.write_text("x\n", encoding="utf-8")
+        rows = (("run_task consult", "consult", "RESULT: ANSWER"),
+                ("run_task consult", "consult", f"RESULT: ANSWER {missing}"),
+                ("run_finish review", "consult", "RESULT: ANSWER"),
+                ("5 4", "pr", "RESULT: PR_READY"),
+                ("5 4", "pr", f"RESULT: PR_READY {there} {missing}"),
+                ("5 7", "report", "RESULT: REPORT"),
+                ("5 7", "report", f"RESULT: REPORT {missing}"))
+        for step, job, line in rows:
+            with self.subTest(line=line, step=step):
+                self.doCleanups()
+                self.setUp()
+                self.send_at(step, job)
+                self.behave(*[self.fd(line)] * 3)
+                self.drive()
+                self.assert_failed_twice(job)
+                self.assertEqual(self.loops, [])
+                self.assertNotIn("DONE", [kind for kind, _ in self.items()])
+                self.assertNotIn("LANDING", [kind for kind, _ in self.items()])
+
+    def test_a_plan_approved_without_its_manifest_has_a_fallback_take_the_design_over(self):
+        self.set_state(DIRECTOR_CONVERSATION_ID="dir_1", DIRECTOR_KEEP_OPEN="yes", DIRECTOR_PAIR=DIRECTOR)
+        manifest = self.st("FLIGHT_MANIFEST")  # the one the run had: not the missing one
+        self.behave(self.fd(f"RESULT: PLAN_APPROVED {self.tmp / 'missing.txt'}", "dir_1"),
+                    self.fd(f"RESULT: RELAY {self.relay_file()}", "dir_2"))
+        self.calling(lambda d: stations.send_job(d, "plan-review-done", "/r/plan-review-1.md"))
+        self.drive()
+        self.assertEqual(self.stopped(), ("stopped", "needs-user"), self.output)
+        self.assertIn('"JOB: resume" section', self.calls()[1]["prompt"])
+        self.assertEqual((self.st("PHASE"), self.st("FLIGHT_MANIFEST"), self.st("LAST_JOB")),
+                         ("design", manifest, "plan-review-done"))
+
+    def test_a_user_message_job_that_ends_in_anything_but_noted_is_a_failed_call(self):
+        # It used to go to the task loop, which had asked for no result: ERROR UNEXPECTED_DIRECTOR_RESULT.
+        there = self.tmp / "there.md"
+        there.write_text("x\n", encoding="utf-8")
+        for step in ("run_task consult", "run_finish review"):
+            for line in (f"RESULT: ANSWER {there}", "RESULT: FINAL_CLEAN"):
+                with self.subTest(step=step, line=line):
+                    self.doCleanups()
+                    self.setUp()
+                    self.send_at(step, "user-message", str(there))
+                    self.behave(*[self.fd(line)] * 3)
+                    self.drive()
+                    self.assert_failed_twice("user-message")
+                    self.assertEqual(self.loops, [])
+
+    def test_a_result_that_gets_somewhere_after_a_failure_starts_the_count_again(self):
+        there = self.tmp / "there.md"
+        there.write_text("x\n", encoding="utf-8")
+        self.send_at("run_task consult", "consult")
+        self.behave(self.fd("RESULT: ANSWER"), self.fd(f"RESULT: ANSWER {there}"))
+        self.drive()
+        self.assertEqual((self.loops, self.st("JOB_RETRIES"), len(self.calls())), (["task_advance"], "0", 2),
+                         self.output)
+
+    def test_a_saved_result_routed_by_a_new_driver_closes_the_relay_and_the_retries(self):
+        there = self.tmp / "there.md"
+        there.write_text("x\n", encoding="utf-8")
+        saved = self.run_dir / "results" / "director-1.md"
+        saved.parent.mkdir(exist_ok=True)
+        saved.write_text(f"RESULT: ANSWER {there}\n", encoding="utf-8")
+        self.set_state(PHASE="execution", STEP="run_task consult", LAST_JOB="consult", JOB_RETRIES="1",
+                       OPEN_RELAY=str(self.relay_file()), LAST_DIRECTOR_RESULT=f"RESULT {saved}")
+        runbox.emit(self.run_dir, "RELAY", self.st("OPEN_RELAY"))
+        self.set_state(DELIVERED_ANSWER=self.outbox()[-1]["n"])
+        self.drive()
+        self.assertEqual((self.loops, self.st("JOB_RETRIES"), self.st("OPEN_RELAY")), (["task_advance"], "0", None),
+                         self.output)
 
 
 class RouteCompleteness(unittest.TestCase):
