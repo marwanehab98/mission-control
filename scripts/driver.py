@@ -47,8 +47,8 @@ and no stop asked for, the driver asks whether to carry on (the prompt "crash") 
 
 Questions: the newest outbox item that awaits an answer is the question the run waits on until a driver has handed its
 answer on (DELIVERED_ANSWER); an older one still unanswered was given up, since a driver stops at every question it
-asks. runbox.open_question is not enough here: it leaves out a question as soon as the inbox answers it, which is just
-when the answer is to be handed on. An answer goes to PROMPTS[DRIVER_PROMPT] when the driver asked the question itself
+asks. Whether the inbox has answered it is not enough here: the question stays open until its answer is handed on,
+and the moment the inbox answers it is just when that is to be done. An answer goes to PROMPTS[DRIVER_PROMPT] when the driver asked the question itself
 (Driver.ask), else to Driver.deliver. An answer may be a `taken-over` item the driver wrote itself when a fallback took
 a relay over (stations.rule_fallback_first); it hands nothing on.
 
