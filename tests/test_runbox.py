@@ -243,36 +243,15 @@ class Inbox(RunDir):
         self.assertEqual(caught.exception.path, path)
 
 
-class OpenQuestion(RunDir):
-    def test_open_question_is_the_last_awaiting_item_without_an_answer(self):
-        self.assertIsNone(runbox.open_question(self.run_dir))
-        runbox.emit(self.run_dir, "SAY", "one")
-        self.assertIsNone(runbox.open_question(str(self.run_dir)))
-        relay = runbox.emit(self.run_dir, "RELAY", "relay-001.md")
-        say = runbox.emit(self.run_dir, "SAY", "two")
-        self.assertEqual(runbox.open_question(self.run_dir)["n"], relay)
-        self.assertEqual(runbox.open_question(self.run_dir)["kind"], "RELAY")
-        # A request that answers nothing, or answers an item that asked nothing, leaves the question open.
-        runbox.request(self.run_dir, "message", ["note.md"])
-        runbox.request(self.run_dir, "message", ["note.md"], answers=say)
-        self.assertEqual(runbox.open_question(self.run_dir)["n"], relay)
-        runbox.request(self.run_dir, "reply-file", ["reply.md"], answers=relay)
-        self.assertIsNone(runbox.open_question(self.run_dir))
-        prompt = runbox.emit(self.run_dir, "PROMPT", "go on?")
-        runbox.emit(self.run_dir, "SAY", "three")
-        self.assertEqual(runbox.open_question(self.run_dir)["n"], prompt)
-        landing = runbox.emit(self.run_dir, "LANDING")
-        self.assertEqual(runbox.open_question(self.run_dir)["n"], landing)
-
+class Answers(RunDir):
     def test_a_taken_over_request_is_read_back_and_answers_its_question(self):
-        # The driver writes it when a fallback takes a relay over: the boxes then say the relay is not open.
+        # The driver writes it when a fallback takes a relay over: the boxes then say the relay is answered.
         relay = runbox.emit(self.run_dir, "RELAY", "relay-001.md")
-        self.assertEqual(runbox.open_question(self.run_dir)["n"], relay)
+        self.assertIsNone(runbox.answer_for(self.run_dir, relay))
         n = runbox.request(self.run_dir, "taken-over", session="driver", answers=relay)
         [item] = runbox.inbox_after(self.run_dir, 0)
         self.assertEqual((item["n"], item["kind"], item["args"], item["session"], item["answers"]),
                          (n, "taken-over", [], "driver", relay))
-        self.assertIsNone(runbox.open_question(self.run_dir))
         self.assertEqual(runbox.answer_for(self.run_dir, relay)["kind"], "taken-over")
 
     def test_answer_for_returns_the_first_answer(self):

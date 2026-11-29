@@ -18,6 +18,7 @@ import subprocess
 import sys
 import time
 import unittest.mock
+from pathlib import Path
 
 import helpers
 from helpers import FAKE, META, SKILL, sh
@@ -34,8 +35,9 @@ AUTOPILOT = SCRIPTS / "autopilot.py"
 DECK = SKILL / "animation" / "play.py"
 STATIONS = SKILL / "tests" / "stations_for_tests.py"
 
-# Stands in for a command that only looks at the lock, or a driver on its way out: it takes the run's lock file, says
-# so, and lets go after the seconds given (or when it is killed).
+# Stands in for a driver, one on its way out, or a command's look at the lock (a shared flock, which turns a driver's
+# exclusive one away all the same): it takes the run's lock file, says so, and lets go after the seconds given (or
+# when it is killed).
 HOLD_LOCK = """
 import fcntl, sys, time
 fh = open(sys.argv[1], "a+")
@@ -77,7 +79,7 @@ class DriverBase(helpers.Base):
         styles = {f"LAUNCH_STYLE_{pair_key(parse_pair(p))}": "slug" for p in pairs}
         # The harness versions those launches were made under, as probe.py records them: a driver that starts on a
         # run it adopts or that a session attached to test-launches again only when they changed.
-        versions = probe.harness_versions(json.loads(open(s["CATALOG"], encoding="utf-8").read()))
+        versions = probe.harness_versions(json.loads(Path(s["CATALOG"]).read_text(encoding="utf-8")))
         self.set_state(STATE_VERSION=driver.STATE_VERSION, PHASE="execution", STEP="t", RELAY_DIR=str(relay),
                        PROBE_HARNESS_VERSIONS=versions, **styles)
         env = unittest.mock.patch.dict(os.environ, {"FAKE_AGY_WORLD": str(self.world),
@@ -241,7 +243,7 @@ class DriverBase(helpers.Base):
 
     def answer(self, kind, *args):
         """A request that answers the open question, as autopilot.py reply writes one; returns its number."""
-        question = runbox.open_question(self.run_dir)
+        question = driver.open_question(self.run_dir)
         self.assertIsNotNone(question, "no question is open")
         return runbox.request(self.run_dir, kind, args, session="test", answers=question["n"])
 

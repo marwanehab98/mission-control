@@ -209,16 +209,6 @@ def inbox_after(run_dir, n):
     return _after(Path(run_dir) / "inbox", n, INBOX_KINDS)
 
 
-def open_question(run_dir):
-    """What the user is being asked: the highest-numbered outbox item that awaits an answer and that no inbox item
-    answers, or None. The two boxes are the only record of this."""
-    # The outbox is read first: a question and its answer added between the two reads are then both missed, whereas
-    # the other order could report a question that is already answered.
-    items = outbox_after(run_dir, 0)
-    answered = {r.get("answers") for r in inbox_after(run_dir, 0)}
-    return next((r for r in reversed(items) if r.get("awaits") and r.get("n") not in answered), None)
-
-
 def answer_for(run_dir, n):
     """The first inbox item that answers outbox item n, or None."""
     return next((r for r in inbox_after(run_dir, 0) if r.get("answers") == n), None)
