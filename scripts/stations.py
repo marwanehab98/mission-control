@@ -35,7 +35,8 @@ State keys it writes: STEP and PHASE (the set-up's, "5 <item>" in landing, done)
 LAST_DIRECTOR_RESULT, DIRECTOR_PAIR, DIRECTOR_RESUMED, and the LAST_DIRECTOR_SPEC of a resume); DELIVERED_ANSWER (a
 relay a requested fallback takes over); DIRECTOR_CONVERSATION_ID and IMPL_CONVERSATION_ID_<id> (a conversation a
 worker that did not settle left, recorded as a driver starts); the set-up's
-(FLIGHT_MANIFEST and the values it holds, BASELINE_OK, BASELINE_FAILS, META_FAILS, STEP3_PROBED), SWITCH_PROBE and
+(FLIGHT_MANIFEST and the values it holds, BASELINE_OK, BASELINE_FAILS, META_FAILS, BASELINE_PENDING and META_PENDING
+(the input of a set-up job whose result has not come yet), STEP3_PROBED), SWITCH_PROBE and
 RESUME_PROBE_OWED (cleared once its test launch passed); those of a usage limit: USAGE_RETRY_CALL (the call a retry
 repeats), USAGE_LAST_STEP (the step the retries are counted against), USAGE_AUTO_RETRIES and USAGE_WAIT_UNTIL (usage);
 DOCS_MOVED and PENDING_MESSAGES; and landing's VERIFY_LOG and BASE_DRIFT_OK.
@@ -624,7 +625,7 @@ def _owed_launch_first(driver_):
     (Driver.holds_for_probe) but which must not be, since that would lose or repeat what the call carries: a loop takes
     the answer to a worker's question before it launches that worker (as _probe_asker says); a Flight Director's
     notify-ack is sent only once; and a Flight Director job held back would go, in the design phase, to a fallback
-    instead of its conversation, and in the set-up would have the step run again, counting the same failure twice.
+    instead of its conversation, and in the set-up would wait for the step to come again and send it again.
     Returns False when the call is not to be made now, and where the run is leads to it again: the launch has not
     passed (a stop ended its wait for a limit), or the retry it needed left the stop that follows a limit due."""
     if not driver_.holds_for_probe():
@@ -773,6 +774,13 @@ def _gate_log(out):
 def _baseline(driver_):
     """Item 4: the check commands on the start commit. True when every one passed; False when a job was sent."""
     r = driver_.state()
+    pending = r.get("BASELINE_PENDING")
+    if pending:
+        # The job for a failure counted already has had no result: held back before its worker started (a usage
+        # limit's stop, nobody listening, the owed test launch), or cut off. The same job goes again: the check run
+        # again would count the same failure twice. Its result clears the key (_manifest_fixed, _stop_asked).
+        send_job(driver_, "baseline-failed", pending)
+        return False
     manifest = r.need("FLIGHT_MANIFEST")
     lines = Path(manifest).read_text(encoding="utf-8").splitlines()
     runs = []
@@ -806,9 +814,14 @@ def _baseline(driver_):
     if failed_log is None:
         r.set(BASELINE_OK="yes")
         return True
-    if r.incr("BASELINE_FAILS") >= 3:
+    fails = driver._number(r.get("BASELINE_FAILS")) + 1
+    if fails >= 3:
+        r.set(BASELINE_FAILS=fails)
         driver_.emit("ERROR", f"baseline failed three times: {failed_log}")
         raise driver.Stop("error")
+    # Counted and recorded as pending in one write, before the job is sent: a driver that comes back to the item
+    # before the job's result sends it again (above).
+    r.set(BASELINE_FAILS=fails, BASELINE_PENDING=failed_log)
     send_job(driver_, "baseline-failed", failed_log)
     return False
 
@@ -816,6 +829,12 @@ def _baseline(driver_):
 def _validate(driver_, ids):
     """Item 6: validate the task files and GROUND_CREW_PAIR. True when both pass; False when a job was sent."""
     r = driver_.state()
+    pending = r.get("META_PENDING")
+    if pending:
+        # A fix-meta job for a failure counted already (here or at item 7) has had no result: sent again, as the
+        # baseline's is (_baseline). Its result clears the key (_meta_fixed, _stop_asked).
+        send_job(driver_, "fix-meta", pending)
+        return False
     out = common.next_free(r.run_dir, "validate-{n}.txt")
     rc1, o1 = common.tool("validate_meta.py", "tasks", "--state", str(r.path), "--tasks-dir", str(r.docs / "tasks"),
                           "--ids", " ".join(ids), "--design", r.need("DESIGN_FILE"))
@@ -832,10 +851,13 @@ def _validate(driver_, ids):
 def _meta_failed(driver_, file):
     """The plan failed its validation (item 6), or a pair it names failed its test launch (item 7)."""
     r = driver_.state()
-    r.set(STEP="3 setup")
-    if r.incr("META_FAILS") >= 3:
+    fails = driver._number(r.get("META_FAILS")) + 1
+    if fails >= 3:
+        r.set(STEP="3 setup", META_FAILS=fails)
         driver_.emit("ERROR", f"the plan failed validation three times: {file}")
         raise driver.Stop("error")
+    # Pending until the job's result, as the baseline's failure is (_baseline).
+    r.set(STEP="3 setup", META_FAILS=fails, META_PENDING=str(file))
     send_job(driver_, "fix-meta", str(file))
 
 
@@ -845,16 +867,17 @@ def _plan_approved(driver_, saved, words):
 
 
 def _manifest_fixed(driver_, saved, words):
-    driver_.state().set(**_baseline_skips(driver_.state(), _manifest(driver_)))
+    driver_.state().set(BASELINE_PENDING=None, **_baseline_skips(driver_.state(), _manifest(driver_)))
     setup(driver_, 4)
 
 
 def _meta_fixed(driver_, saved, words):
-    driver_.state().set(GROUND_CREW_PAIR=_manifest(driver_).get("GROUND_CREW_PAIR", ""))
+    driver_.state().set(META_PENDING=None, GROUND_CREW_PAIR=_manifest(driver_).get("GROUND_CREW_PAIR", ""))
     setup(driver_, 6)
 
 
 def _stop_asked(driver_, saved, words):
+    driver_.state().set(BASELINE_PENDING=None, META_PENDING=None)
     driver_.stop_requested = True
 
 
