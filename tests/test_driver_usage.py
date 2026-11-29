@@ -296,7 +296,8 @@ class Asking(UsageBase):
             self.assertNotIn("The limit resets at", text)
         else:
             when = time.strftime("%Y-%m-%d %H:%M", time.localtime(resets))
-            self.assertTrue(text.endswith(f"\nThe limit resets at {when}.\n"), text)
+            self.assertTrue(text.endswith(f'\nThe limit resets at {when}. Reply "wait" to wait until then and '
+                                          'retry.\n'), text)
 
     def test_unknown_reset_asks_without_wait(self):
         self.claude(UNKNOWN_RESET)

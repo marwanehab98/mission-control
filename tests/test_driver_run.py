@@ -299,7 +299,8 @@ class TaskLoop(RunBase):
         report = self.stop_at_the_report()
         self.behave("usage")
         self.drive()
-        for word, reason, last in (("switch", "needs-user", "SWITCH"), ("pause", "paused", "PROMPT")):
+        # A pause is confirmed with the words the session says for "capcom: pause".
+        for word, reason, last in (("switch", "needs-user", "SWITCH"), ("pause", "paused", "SAY")):
             with self.subTest(word):
                 self.answer("reply-word", word)
                 self.drive()
@@ -1840,6 +1841,90 @@ class SetUpFailuresCountedOnce(test_driver_design.DesignBase):
         self.assertIn(f"Input: {validate}", self.calls()[0]["prompt"])
         self.assertEqual((self.st("META_FAILS"), self.st("META_PENDING")), ("0", None))
         self.assertFalse((self.run_dir / "validate-3.txt").exists())  # validated once before the fix, once after
+
+
+class UsageSteps(RunBase):
+    def test_a_resumed_workers_limit_counts_against_the_same_step(self):
+        # A resumed worker's label ends in -resume (an interrupted Crew round) or -resumed (a design Flight Director's
+        # resumed spec): counted as a step of its own, each such limit started the automatic retries again.
+        r = common.Run(self.state)
+        for label, step in (("01-implement", "01-implement"), ("01-implement-resume", "01-implement"),
+                            ("01-fix-1", "01-fix"), ("01-fix-1-resume", "01-fix"),
+                            ("director-lens-done-2", "director-lens-done"),
+                            ("director-lens-done-2-resumed", "director-lens-done"), ("01-s1-3", "01-s1")):
+            with self.subTest(label):
+                r.set(USAGE_STEP=label)
+                self.assertEqual(stations._usage_step(common.Run(self.state)), step)
+        self.set_state(USAGE_STEP="01-implement-resume", USAGE_LAST_STEP="01-implement", USAGE_AUTO_RETRIES=2,
+                       USAGE_RESET="")
+        with self.assertRaises(driver.Stop):
+            stations.usage(driver.Driver(self.state), "A worker", "5-hour limit", retry="task")
+        self.assertEqual((self.st("USAGE_AUTO_RETRIES"), self.st("USAGE_LAST_STEP")), ("2", "01-implement"))
+
+    def test_a_step_that_settles_without_a_limit_forgets_the_limit_that_came_before(self):
+        # run_task.interrupted_why reads USAGE_STEP first: kept, a round paused long after an earlier limit of the same
+        # round would be said to have stopped for that limit.
+        d = driver.Driver(self.state)
+        self.set_state(USAGE_STEP="01-implement")
+        d.settled(limited=True)
+        self.assertEqual(self.st("USAGE_STEP"), "01-implement")
+        d.settled()
+        self.assertIsNone(self.st("USAGE_STEP"))
+
+    def test_a_pause_or_switch_at_a_loops_usage_prompt_keeps_the_limit_as_the_reason(self):
+        # The step did not finish: the round the limit stopped is still to be told it stopped for that limit.
+        for word, status in (("pause", "PAUSED"), ("switch", "SWITCH")):
+            with self.subTest(word):
+                self.set_state(USAGE_STEP="01-implement", STEP="run_task start")
+                prompt = self.tmp / "prompt.md"
+                prompt.write_text("x\n", encoding="utf-8")
+                with self.assertRaises(driver.Stop):
+                    stations.route(driver.Driver(self.state), "task", 0, f"{status} {prompt}")
+                self.assertEqual(self.st("USAGE_STEP"), "01-implement")
+
+    def test_the_usage_prompt_with_a_reset_time_says_what_wait_does(self):
+        resets = int(time.time()) + 10 ** 6
+        self.set_state(USAGE_RESET=str(resets), USAGE_STEP="01-implement")
+        with self.assertRaises(driver.Stop):
+            stations.usage(driver.Driver(self.state), "A worker", "5-hour limit", retry="task")
+        kind, (path, *words) = self.items()[-1]
+        when = time.strftime("%Y-%m-%d %H:%M", time.localtime(resets))
+        self.assertEqual(words, ["retry", "wait", "switch", "pause", "stop"])
+        self.assertTrue(Path(path).read_text(encoding="utf-8").endswith(
+            f'\nThe limit resets at {when}. Reply "wait" to wait until then and retry.\n'), path)
+
+
+class APause(RunBase):
+    PAUSED = 'Paused. Say "capcom: switch" to change the picks, or "continue my mission run for demo" to carry on.'
+
+    def test_pause_at_a_usage_prompt_is_confirmed(self):
+        # The driver then stops as paused, which wait reports as IDLE, on which the session does nothing: the note is
+        # all the user is told.
+        for retry, line in (("director", None), ("probe step1", None), ("task", "PAUSED")):
+            with self.subTest(retry):
+                n = len(self.outbox())
+                self.set_state(USAGE_RETRY_CALL=retry, STEP="run_task start")
+                prompt = self.tmp / "prompt.md"
+                prompt.write_text("x\n", encoding="utf-8")
+                d = driver.Driver(self.state)
+                with self.assertRaises(driver.Stop) as stop:
+                    if line:
+                        stations.route(d, "task", 0, f"{line} {prompt}")
+                    else:
+                        stations._usage_answered(d, "pause")
+                self.assertEqual((stop.exception.reason, self.items()[n:]), ("paused", [("SAY", [self.PAUSED])]))
+                rc, last, lines = self.autopilot("wait", "--batch", "0")
+                self.assertIn(self.PAUSED, lines)
+
+
+class ACrashedDriverAskedToStop(DriverBase):
+    def test_a_stop_asked_for_after_two_crashes_goes_to_the_report_without_asking(self):
+        self.set_state(STEP="done", DRIVER_CRASHES=1)
+        runbox.write_driver(self.run_dir, pid=1, state="running")
+        runbox.request(self.run_dir, "stop", session="test")
+        self.drive()
+        self.assertEqual((self.trace(), self.stopped()), (["report"], ("stopped", "done")), self.output)
+        self.assertNotIn("PROMPT", [item["kind"] for item in self.outbox()])
 
 
 class RouteCompleteness(unittest.TestCase):
