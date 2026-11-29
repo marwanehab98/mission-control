@@ -59,11 +59,12 @@ When the run needs the user before another worker starts, that stop comes first:
 
 ## Messages
 
-A message the user sends while no relay is open (`autopilot.py message`) is queued in the inbox; it never starts a driver. The driver reads the inbox when it starts, before each worker starts, each time the task loop or the final checks return, and when the task loop is about to start a task. It reaches the Flight Director as job `user-message`, which ends `RESULT: NOTED`; the driver then drops that message, sets `DOCS_MOVED=yes`, and tells the next loop or design call that the docs moved.
+A message the user sends while no relay is open (`autopilot.py message`) is queued in the inbox; it never starts a driver. The driver reads the inbox when it starts, before each worker starts, each time the design loop, the task loop or the final checks return, and when the task loop is about to start a task. It reaches the Flight Director as job `user-message`, which ends `RESULT: NOTED`; the driver then drops that message, sets `DOCS_MOVED=yes`, and tells the next loop or design call that the docs moved.
 
 A message waits while the task in progress finishes its rounds:
 
 - The task loop asks before it starts a task (`common.yield_hook`, which reads the inbox first). While a message waits it ends with `YIELD` instead of starting it. The driver then clears `WAITING_ON` (a loop that yields has no job open), and rule 10 sends the message before any worker of the next task.
+- In the design phase, when the design loop returns with its next job or consult while a message waits, the driver goes back to where the run is first. Rule 10 sends the message, and the design loop then prints the same job again, told that the docs moved. A message that comes while a relay waits for its answer is sent at the design loop's next return.
 - Once the queue is empty, once the final checks have passed (`VERIFIED`), and between landing and the report, the driver goes back to where the run is while a message waits (or a stop was asked for), so rule 10 sends it before the next step. `STEP` already names that step.
 - With no loop running, rule 10 sends it when the driver next starts.
 - A loop held back for the owed test launch runs again before rule 10 applies, so the message still waits for the task in progress.
@@ -101,6 +102,8 @@ It sets `DIRECTOR_CONVERSATION_ID`, builds the job's spec as a `send` does, and 
 ### The design loop (`run_design ...`)
 
 `Design.advance()` with no arguments, which prints the job or consult it is waiting on again. The design loop is told `moved` when `DOCS_MOVED` is `yes` (a `user-message` job committed in the docs worktree), and the key is cleared after the call.
+
+The design loop writes `WAITING_ON=director` with each new job or consult, before anything has sent it. After a call of the design loop, the driver clears that mark, so rule 10 sees no open job. One case is different: the key already said `director` before the call. Then an earlier driver stopped before it finished that job. The driver keeps the key, and the job is sent first.
 
 ### Set up execution (`3 setup`)
 
@@ -205,8 +208,8 @@ Relay and notice files reach the session as their paths, never rewritten. A path
 
 | Status (`run_design.py`) | The driver |
 | --- | --- |
-| `DIRECTOR_JOB <job> <input>` | Send that job; the input is everything after the job name, unchanged. |
-| `CONSULT <ask file>` | Send job `consult` with the ask file; its `RESULT: ANSWER <file>` goes back to the design loop. |
+| `DIRECTOR_JOB <job> <input>` | Send that job (or, while a message waits, rule 10 first); the input is everything after the job name, unchanged. |
+| `CONSULT <ask file>` | Send job `consult` with the ask file (or, while a message waits, rule 10 first); its `RESULT: ANSWER <file>` goes back to the design loop. |
 | `USAGE_LIMIT <pair> <detail>` | "Usage limits", for the test launch of `<pair>`; the retry calls the design loop again. |
 | `ERROR ...` | Emit it; stop with `error`. |
 

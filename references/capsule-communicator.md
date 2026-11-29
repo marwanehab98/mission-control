@@ -68,7 +68,7 @@ A user message **starting with `capcom:`** is for you. Do what its row says:
 - **A `RELAY` is open:** the message is the answer. Write it, exactly as typed, to `<RELAY_DIR>/<NNN>-from-user.md`. Run `AUTOPILOT reply --file <that file>`, then `AUTOPILOT wait` in the background.
 - **A `PROMPT` is open:** the `PROMPT` row of `capcom/run.md` applies.
 - **A `LANDING` is open:** the message belongs to the landing you are carrying out (`capcom/landing.md`).
-- **Nothing is open:** it is a user message for the Flight Director. Write it, exactly as typed, to `<RELAY_DIR>/message-<n>.md`. Run `AUTOPILOT message --file <that file>`. On `QUEUED`, say nothing: the driver sends it before the next task, or when it next starts. `message` never starts a driver. On `REJECTED <why>`, show the line exactly.
+- **Nothing is open:** it is a user message for the Flight Director. Write it, exactly as typed, to `<RELAY_DIR>/message-<n>.md`. Run `AUTOPILOT message --file <that file>`. On `QUEUED`, say nothing: the driver sends it before the Flight Director's next design job or the next task, or when it next starts. `message` never starts a driver. On `REJECTED <why>`, show the line exactly.
 
 A fixed prompt of intake (before any driver runs) is not in these notes. Follow "Fixed prompts" in "How you work" for it.
 
