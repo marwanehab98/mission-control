@@ -51,7 +51,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # -I drops the script dir from sys.path
-from common import (CONSULT, ESCALATE, STOP, ERROR, WorkerRunner, Done, Run, answer_worker, build,  # noqa: E402
+from common import (CONSULT, ESCALATE, STOP, ERROR, WorkerRunner, Done, Halt, Run, answer_worker, build,  # noqa: E402
                     bundled_skills_dir, check_repo_trees, discard_repo_trees, drive, first_words, git, next_free,
                     read_answer, save_ask, save_body, tool)
 from pairs import parse_pair  # noqa: E402
@@ -258,7 +258,8 @@ class Design:
         if result[0] == "ask":
             if self._restore_tree(kind):
                 ask = save_ask(r, "design", result[2], header=f"design phase ({kind})")
-                self.set_phase("consult", DESIGN_ASK_CONV=result[1], DESIGN_ASK_FILE=ask, WAITING_ON="director")
+                self.set_phase("consult", DESIGN_ASK_CONV=result[1], DESIGN_ASK_FILE=ask, DESIGN_ASK_ANSWER=None,
+                               WAITING_ON="director")
                 raise Done(CONSULT, f"CONSULT {ask}")
             # Read-only worker changed the docs worktree before asking; treat as failed attempt
             result = ("stopped", "worker changed the docs worktree before asking", "", result[3])
@@ -277,14 +278,22 @@ class Design:
             if rc != 0:
                 bad = next_free(r.run_dir / "results", "preflight-pair-{n}.txt")
                 bad.write_text(out + "\n", encoding="utf-8")
-                r.set(DESIGN_ASK_CONV=None, DESIGN_ASK_FILE=None)
+                r.set(DESIGN_ASK_CONV=None, DESIGN_ASK_FILE=None, DESIGN_ASK_ANSWER=None)
                 self.job(DONE_JOB[kind], f"failed: {bad}")
         conv = r.get("DESIGN_ASK_CONV", "") if pair == r.get("DESIGN_PAIR") else ""
-        r.set(DESIGN_ASK_CONV=None, DESIGN_ASK_FILE=None, DESIGN_PAIR=pair)
+        ask = r.get("DESIGN_ASK_FILE")
+        r.set(DESIGN_ASK_CONV=None, DESIGN_ASK_FILE=None, DESIGN_ASK_ANSWER=None, DESIGN_PAIR=pair)
         self.set_phase("dispatching", WAITING_ON=None)
-        result = answer_worker(self.runner, ans, pair, self.docs_wt, conv, r.need("DESIGN_SPEC"),
-                               lambda: self._restore_tree(kind, allow_safety_out=False),
-                               access="read", write_extra=self.write_extra(kind, args))
+        try:
+            result = answer_worker(self.runner, ans, pair, self.docs_wt, conv, r.need("DESIGN_SPEC"),
+                                   lambda: self._restore_tree(kind, allow_safety_out=False),
+                                   access="read", write_extra=self.write_extra(kind, args))
+        except (Halt, Done):
+            # Raised before a worker with the answer started (the launch hook, a pair not probed): the question stays
+            # open with its answer, which the next advance gives to the worker that asked.
+            r.set(DESIGN_ASK_CONV=conv or None, DESIGN_ASK_FILE=ask, DESIGN_ASK_ANSWER=answer_path)
+            self.set_phase("consult")
+            raise
         self.handle_result(kind, result)
 
     def settle(self, kind, result):
@@ -337,6 +346,9 @@ class Design:
             if phase in ("job", "commit-docs"):
                 raise Done(ESCALATE, self.r.need("DESIGN_LINE"))
             if phase == "consult":
+                if self.r.get("DESIGN_ASK_ANSWER"):  # answered, but held back before the worker started
+                    self.take_answer(self.r.get("DESIGN_ASK_ANSWER"))
+                    continue
                 raise Done(CONSULT, f"CONSULT {self.r.need('DESIGN_ASK_FILE')}")
             if phase == "dispatching":
                 self._restore_tree(self.need()[0], allow_safety_out=False)

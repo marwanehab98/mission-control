@@ -42,7 +42,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # -I drops the script dir from sys.path
-from common import (CONSULT, ESCALATE, PROMPT, STOP, ERROR, USAGE_REPLIES, WorkerRunner, Done, Run,  # noqa: E402
+from common import (CONSULT, ESCALATE, PROMPT, STOP, ERROR, USAGE_REPLIES, WorkerRunner, Done, Halt, Run,  # noqa: E402
                     paused, prompt_replies, switch_requested, answer_worker, build,
                     bundled_skills_dir, check_repo_trees, discard_repo_trees, drive, first_words, next_free,
                     pick_verdict, read_answer, repo_key, save_ask, save_body, tool, usage_prompt, verdict_line,
@@ -91,7 +91,8 @@ class Finish:
     def ask_consult(self, kind, pair, spec, conv_id, body):
         r = self.r
         ask = save_ask(r, f"finish-{kind}", body, header=f"finish phase ({kind})")
-        r.set(FIN_ASK_CONV=conv_id, FIN_ASK_KIND=kind, FIN_ASK_PAIR=pair, FIN_ASK_SPEC=spec, FIN_ASK_FILE=ask)
+        r.set(FIN_ASK_CONV=conv_id, FIN_ASK_KIND=kind, FIN_ASK_PAIR=pair, FIN_ASK_SPEC=spec, FIN_ASK_FILE=ask,
+              FIN_ASK_ANSWER=None)
         self.set_phase("consult", WAITING_ON="director")
         raise Done(CONSULT, f"CONSULT {ask}")
 
@@ -326,11 +327,19 @@ class Finish:
         pair = r.need("FIN_ASK_PAIR")
         spec = r.need("FIN_ASK_SPEC")
         conv = r.get("FIN_ASK_CONV", "")
-        r.set(FIN_ASK_CONV=None, FIN_ASK_KIND=None, FIN_ASK_PAIR=None, FIN_ASK_SPEC=None, FIN_ASK_FILE=None)
+        question = {k: r.get(k) for k in ("FIN_ASK_CONV", "FIN_ASK_KIND", "FIN_ASK_PAIR", "FIN_ASK_SPEC", "FIN_ASK_FILE")}
+        r.set(**{k: None for k in question}, FIN_ASK_ANSWER=None)
         self.set_phase("drifting" if kind == "drift" else "reviewing", WAITING_ON=None)
         head = None if r.is_multi_repo else (r.need("LAST_MERGED") if kind == "drift" else r.need("FIN_HEAD"))
-        result = answer_worker(self.runner, ans, pair, r.impl, conv, spec,
-                               lambda: self._discard_or_error(head), access="read")
+        try:
+            result = answer_worker(self.runner, ans, pair, r.impl, conv, spec,
+                                   lambda: self._discard_or_error(head), access="read")
+        except (Halt, Done):
+            # Raised before a worker with the answer started (the launch hook, a pair not probed): the question stays
+            # open with its answer, which the next advance gives to the worker that asked.
+            r.set(**question, FIN_ASK_ANSWER=answer_path)
+            self.set_phase("consult")
+            raise
         if kind == "drift":
             self.settle_drift(result)
         else:
@@ -490,6 +499,9 @@ class Finish:
             if phase == "job":
                 raise Done(ESCALATE, self.r.need("FIN_LINE"))
             if phase == "consult":
+                if self.r.get("FIN_ASK_ANSWER"):  # answered, but held back before the worker started
+                    self.take_answer(self.r.get("FIN_ASK_ANSWER"))
+                    continue
                 raise Done(CONSULT, f"CONSULT {self.r.need('FIN_ASK_FILE')}")
             if phase.startswith("prompt:"):
                 acc = " ".join(prompt_replies(phase, self.r.need("FIN_PROMPT_ACCEPT")))

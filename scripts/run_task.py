@@ -487,7 +487,7 @@ class Loop:
         ask = save_ask(r, f"{t}-{kind}", body, header=f"task={t} {self.meta(t)['TITLE']}")
         r.set(**{f"TASK_ASK_CONV_{t}": conv_id, f"TASK_ASK_KIND_{t}": kind,
                  f"TASK_ASK_PAIR_{t}": pair, f"TASK_ASK_SPEC_{t}": spec,
-                 f"TASK_ASK_FILE_{t}": ask, f"TASK_ASK_STAGE_{t}": stage})
+                 f"TASK_ASK_FILE_{t}": ask, f"TASK_ASK_STAGE_{t}": stage, f"TASK_ASK_ANSWER_{t}": None})
         self.set_phase(t, "consult", WAITING_ON="director")
         raise Done(CONSULT, f"CONSULT {ask}")
 
@@ -694,9 +694,8 @@ class Loop:
         spec = r.need(f"TASK_ASK_SPEC_{t}")
         conv = r.get(f"TASK_ASK_CONV_{t}", "")
         stage = r.get(f"TASK_ASK_STAGE_{t}")
-        r.set(**{f"TASK_ASK_CONV_{t}": None, f"TASK_ASK_KIND_{t}": None,
-                 f"TASK_ASK_PAIR_{t}": None, f"TASK_ASK_SPEC_{t}": None,
-                 f"TASK_ASK_FILE_{t}": None, f"TASK_ASK_STAGE_{t}": None})
+        question = {k: r.get(k) for k in (f"TASK_ASK_{x}_{t}" for x in ("CONV", "KIND", "PAIR", "SPEC", "FILE", "STAGE"))}
+        r.set(**{k: None for k in question}, **{f"TASK_ASK_ANSWER_{t}": None})
         if kind.startswith("review"):
             review_stage = int(stage or kind[-1])
             self.set_phase(t, f"reviewing:{review_stage}", WAITING_ON=None)
@@ -711,8 +710,15 @@ class Loop:
             if not kind.startswith("review"):
                 r.set(**{f"IMPL_CONVERSATION_ID_{t}": None})
 
-        result = answer_worker(self.runner, ans, pair, self.task_impl(t), conv, spec, before_fresh,
-                               access="read" if kind.startswith("review") else "full")
+        try:
+            result = answer_worker(self.runner, ans, pair, self.task_impl(t), conv, spec, before_fresh,
+                                   access="read" if kind.startswith("review") else "full")
+        except (common.Halt, Done):
+            # Raised before a worker with the answer started (the launch hook, a pair not probed): the question stays
+            # open with its answer, which the next advance gives to the worker that asked.
+            r.set(**question, **{f"TASK_ASK_ANSWER_{t}": answer_path})
+            self.set_phase(t, "consult")
+            raise
         if kind.startswith("review"):
             self.after_review(t, review_stage, result)
         else:
@@ -1208,6 +1214,9 @@ class Loop:
             elif phase == "replan-probe":
                 self.do_replan_probe(t)
             elif phase == "consult":
+                if self.r.get(f"TASK_ASK_ANSWER_{t}"):  # answered, but held back before the worker started
+                    self.take_answer(t, self.r.get(f"TASK_ASK_ANSWER_{t}"))
+                    continue
                 raise Done(CONSULT, f"CONSULT {self.r.need(f'TASK_ASK_FILE_{t}')}")
             elif phase == "escalating":
                 raise Done(ESCALATE, f"ESCALATE {self.r.need(f'ESC_INPUT_{t}')}")
