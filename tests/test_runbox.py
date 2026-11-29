@@ -184,7 +184,7 @@ print(runbox.request(run_dir, "message", [label], session=label))
 class Inbox(RunDir):
     def test_request_writes_one_whole_record_each_time(self):
         self.assertEqual(runbox.INBOX_KINDS, ("reply-file", "reply-word", "landed", "message", "after-limit", "stop",
-                                              "fallback", "attach"))
+                                              "fallback", "attach", "taken-over"))
         self.assertEqual(runbox.inbox_after(str(self.run_dir), 0), [])
         self.assertEqual(runbox.request(str(self.run_dir), "stop"), 1)
         self.assertEqual(runbox.request(self.run_dir, "reply-word", [Path("a b"), 7], session="s1", answers=4), 2)
@@ -261,6 +261,17 @@ class OpenQuestion(RunDir):
         self.assertEqual(runbox.open_question(self.run_dir)["n"], prompt)
         landing = runbox.emit(self.run_dir, "LANDING")
         self.assertEqual(runbox.open_question(self.run_dir)["n"], landing)
+
+    def test_a_taken_over_request_is_read_back_and_answers_its_question(self):
+        # The driver writes it when a fallback takes a relay over: the boxes then say the relay is not open.
+        relay = runbox.emit(self.run_dir, "RELAY", "relay-001.md")
+        self.assertEqual(runbox.open_question(self.run_dir)["n"], relay)
+        n = runbox.request(self.run_dir, "taken-over", session="driver", answers=relay)
+        [item] = runbox.inbox_after(self.run_dir, 0)
+        self.assertEqual((item["n"], item["kind"], item["args"], item["session"], item["answers"]),
+                         (n, "taken-over", [], "driver", relay))
+        self.assertIsNone(runbox.open_question(self.run_dir))
+        self.assertEqual(runbox.answer_for(self.run_dir, relay)["kind"], "taken-over")
 
     def test_answer_for_returns_the_first_answer(self):
         relay = runbox.emit(self.run_dir, "RELAY")

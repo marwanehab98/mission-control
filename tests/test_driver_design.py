@@ -1,6 +1,7 @@
 """Tests for scripts/stations.py: the driver's routes for the Flight Director, the test launches, the design phase and
 the set-up of execution. Each drives a run in this process (DriverBase.drive) against the fake CLI, or calls a route
 directly. Run: bash tests/run_all.sh"""
+import argparse
 import json
 import re
 import shutil
@@ -15,6 +16,8 @@ from driver_helpers import SCRIPTS, DriverBase
 from helpers import sh
 
 sys.path.insert(0, str(SCRIPTS))
+import autopilot  # noqa: E402
+import common  # noqa: E402
 import driver  # noqa: E402
 import runbox  # noqa: E402
 import stations  # noqa: E402
@@ -945,6 +948,16 @@ class SwitchAndAttach(DesignBase):
         self.assertEqual(self.items(), [("RELAY", [str(relay)]), ("RELAY", [str(again)])])
         self.assertEqual((self.st("FALLBACK_REQUESTED"), self.st("DELIVERED_ANSWER")), (None, str(asked)))
 
+    def jobs_sent_to(self, conversation):
+        """(job, input) of each Flight Director job sent to this conversation, in order."""
+        jobs = []
+        for call in self.calls():
+            if call["conversation"] == conversation:
+                job = re.match(r"mission-control Flight Director job: (\S+)", call["prompt"])
+                text = re.search(r"^Input: (.*)$", call["prompt"], re.MULTILINE)
+                jobs.append((job.group(1), text.group(1)) if job and text else call["prompt"][:60])
+        return jobs
+
     def test_a_fallback_asked_for_while_a_relay_waits_starts_at_once(self):
         relay = self.stopped_at_a_relay()
         asked = self.outbox()[-1]["n"]
@@ -952,6 +965,11 @@ class SwitchAndAttach(DesignBase):
         again = self.fallback_that_asks_again()
         self.drive()
         self.assert_the_fallback_took_over(relay, again, asked)
+        # The take-over is recorded in the inbox, where the session looks: the relay is closed to it, and the one the
+        # resent job asked is the open one.
+        taken = [(item["answers"], item["session"]) for item in self.inbox() if item["kind"] == "taken-over"]
+        self.assertEqual(taken, [(asked, "driver")])
+        self.assertEqual(driver.open_question(self.run_dir)["args"], [str(again)])
 
     def test_a_fallback_asked_for_after_the_relay_was_answered_takes_the_answer_with_it(self):
         relay = self.stopped_at_a_relay()
@@ -961,6 +979,94 @@ class SwitchAndAttach(DesignBase):
         again = self.fallback_that_asks_again()
         self.drive()
         self.assert_the_fallback_took_over(relay, again, asked)
+        # An answer is in the inbox already, so there is nothing to take over: no item says so.
+        self.assertNotIn("taken-over", [item["kind"] for item in self.inbox()])
+
+    def test_a_reply_after_the_fallback_took_the_relay_over_reaches_it_as_a_message(self):
+        # The fallback reads RELAY_DIR before any answer is there and settles RESUMED, and the resent job goes on
+        # without asking again. The user's answer to the relay they were shown comes while a design worker is at work.
+        self.stopped_at_a_relay()
+        runbox.request(self.run_dir, "fallback", session="test")
+        concepts = self.tmp / "concepts.md"
+        concepts.write_text("concepts\n", encoding="utf-8")
+        late = self.relay_file("001-from-user.md", "Approach A\n")
+        another = self.relay_file("002-to-user.md", "Which file first?\n")
+        self.behave({"do": "response", "text": "RESULT: RESUMED\n", "conv_id": "dir_2"},
+                    {"do": "response", "text": f"RESULT: NEED lens {concepts}\n", "conv_id": "dir_2"}, "write-output",
+                    {"do": "response", "text": "RESULT: NOTED\n", "conv_id": "dir_2"},
+                    {"do": "response", "text": f"RESULT: RELAY {another}\n", "conv_id": "dir_2"})
+        printed, real = [], common.WorkerRunner.run
+
+        def run(runner, spec, *args, **kwargs):
+            result = real(runner, spec, *args, **kwargs)
+            if Path(str(spec)).name.startswith("lens-"):  # the design loop's worker, not a Flight Director's spec
+                answer = argparse.Namespace(file=str(late), word=None, landed=None)
+                printed.extend(autopilot.cmd_reply(self.state, answer))
+            return result
+
+        with unittest.mock.patch.object(common.WorkerRunner, "run", run), \
+                unittest.mock.patch.object(autopilot, "start", return_value="RUNNING 1"):  # the driver runs already
+            self.drive()
+        self.assertEqual(self.stopped(), ("stopped", "needs-user"), self.output)
+        self.assertEqual(printed, ["RUNNING 1"])  # not REJECTED
+        self.assertEqual([item["kind"] for item in self.inbox()], ["fallback", "taken-over", "message"])
+        message = self.inbox()[-1]
+        self.assertEqual((message["args"], message["answers"]), ([str(late.resolve())], None))
+        # After the fallback's own call: the job it sent again, the user's answer as a message, then the loop's job.
+        sent = self.jobs_sent_to("dir_2")
+        self.assertEqual(sent, [("lens-done", "/r/lens-1.md"), ("user-message", str(late.resolve())),
+                                ("lens-done", str(self.run_dir / "lens-1.md"))], self.output)
+        self.assertEqual(driver.pending_messages(self.st()), [])
+        self.assertEqual([c["prompt"] for c in self.calls() if c["prompt"].startswith("User reply")], [])
+        self.assertEqual(self.items()[-1], ("RELAY", [str(another)]))
+
+    def test_the_take_over_waits_for_a_reply_that_holds_the_session_lock(self):
+        # reply checks that no inbox item answers the relay, and writes its answer, under the session lock. The
+        # take-over takes that lock too, so a reply that is under way comes first: its answer is in the inbox when the
+        # driver looks, and the driver writes no item that would turn it into a message.
+        relay = self.stopped_at_a_relay()
+        asked = self.outbox()[-1]["n"]
+        answer = self.relay_file("001-from-user.md", "Approach A\n")
+        runbox.request(self.run_dir, "fallback", session="test")
+        again = self.fallback_that_asks_again()
+        reply = self.hold_lock(name=".session.lock")
+        proc = self.drive_process()
+        self.wait_until(lambda: self.st("FALLBACK_REQUESTED") == "yes", "the driver to read the request")
+        time.sleep(1)  # long enough for it to come to the take-over, where it waits for the lock
+        self.assertEqual(([item["kind"] for item in self.inbox()], len(self.calls())), (["fallback"], 1))
+        runbox.request(self.run_dir, "reply-file", [str(answer)], session="test", answers=asked)
+        self._end(reply)
+        self.wait_until(lambda: proc.poll() is not None, "the driver to end")
+        self.output = proc.output.read_text(encoding="utf-8")
+        self.assert_the_fallback_took_over(relay, again, asked)
+        self.assertEqual([item["kind"] for item in self.inbox()], ["fallback", "reply-file"])
+
+    def test_a_fallback_killed_after_taking_the_relay_over_does_not_take_it_over_twice(self):
+        # A driver killed after it wrote the taken-over item and before it set DELIVERED_ANSWER: the next one meets the
+        # same rule, finds the item and writes no second.
+        relay = self.stopped_at_a_relay()
+        asked = self.outbox()[-1]["n"]
+        runbox.request(self.run_dir, "taken-over", session="driver", answers=asked)
+        runbox.request(self.run_dir, "fallback", session="test")
+        again = self.fallback_that_asks_again()
+        self.drive()
+        self.assert_the_fallback_took_over(relay, again, asked)
+        self.assertEqual([item["kind"] for item in self.inbox()], ["taken-over", "fallback"])
+
+    def test_a_relay_taken_over_and_reached_again_hands_nothing_on(self):
+        # The same kill, and the next driver no longer meets the rule that takes a relay over (no fallback is asked
+        # for any more, say a stop was read): the item is the answer the question rule finds, and nothing is handed on.
+        relay = self.stopped_at_a_relay()
+        asked = self.outbox()[-1]["n"]
+        runbox.request(self.run_dir, "taken-over", session="driver", answers=asked)
+        reached = []
+        self.calling(lambda d: reached.append(d.state().get("DELIVERED_ANSWER")))
+        self.drive()
+        self.assertEqual(self.stopped(), ("stopped", "done"), self.output)  # not an error: UNROUTED answer RELAY
+        self.assertEqual(reached, [str(asked)])
+        self.assertEqual(self.items(), [("RELAY", [str(relay)])])
+        self.assertEqual(len(self.calls()), 1)  # the one that asked the relay: no reply went to its conversation
+        self.assertIn("a relay a fallback took over needs no answer", self.mission_log())
 
     def test_a_fallback_waits_for_an_open_prompt(self):
         # The third fallback in a row asks the user first. Were that prompt passed over, every start would ask it again

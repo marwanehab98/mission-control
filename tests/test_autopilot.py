@@ -766,6 +766,29 @@ class Replying(AutopilotBase):
                          ("reply-word", ["retry"], question, f"claude:{os.getpid()}"))
         self.assertEqual((self.run_dir / "answered").read_text(encoding="utf-8"), "retry\n")
 
+    def test_a_relay_taken_over_by_a_fallback_is_not_open(self):
+        # The driver wrote a taken-over item that answers the relay (stations.rule_fallback_first). The two boxes say no
+        # question is open, so every command agrees with the driver without reading its state.
+        relay = runbox.emit(self.run_dir, "RELAY", "/r/001-to-user.md")
+        runbox.request(self.run_dir, "taken-over", session="driver", answers=relay)
+        runbox.set_outbox_pos(self.run_dir, relay)  # the session was shown the relay long ago
+        late = self.relay_file()  # the user's late answer, as the session writes it
+        outside = self.tmp / "outside.md"
+        outside.write_text("yes\n", encoding="utf-8")
+        self.assertIn("OPEN none", self.expect("status", "STATUS"))
+        self.assertIn("OPEN none", self.expect("attach", "ATTACHED"))
+        self.assertEqual(runbox.outbox_pos(self.run_dir), relay)  # no open question to move it back to
+        self.expect("message", "QUEUED", "--file", str(late))
+        for args in (["--word", "retry"], ["--landed", "kept"]):
+            self.assertEqual(self.rejected(*args), "REJECTED no question is open")
+        self.assertTrue(self.rejected("--file", str(outside)).startswith("REJECTED not a file in the run's relay"))
+        # A session that asked status before the take-over still sends the late answer with reply --file: it goes to
+        # the Flight Director as a message, since no conversation waits for an answer to this relay any more.
+        self.alive()
+        self.expect("reply", "RUNNING 4321", "--file", str(late))
+        item = self.inbox()[-1]
+        self.assertEqual((item["kind"], item["args"], item["answers"]), ("message", [str(late.resolve())], None))
+
     def test_landing_results_are_checked_for_the_run_s_repos(self):
         runbox.emit(self.run_dir, "LANDING", "/r/landing.md")
         for results in (["api:kept"], ["pr="], ["merged"], ["kept now"], ["pr=https://example.invalid/a b"]):
