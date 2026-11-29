@@ -20,6 +20,9 @@ What `apply` changes besides ROLE_DIRECTOR, ROLE_SAFETY, ROLE_CREW and CREW_TOP:
 - SWITCH_PROBE=yes: the new picks are to be test-launched before any other worker.
 - A usage wait ends, since the limit waited for was met on the picks before the switch: USAGE_WAIT_UNTIL,
   USAGE_AUTO_RETRIES and LIMIT_RETRY are unset, and so are the limit's reset time and step (USAGE_RESET, USAGE_STEP).
+- The driver's usage prompt, when it is open (DRIVER_PROMPT=usage: the user typed "capcom: switch" instead of
+  replying): it is answered with a taken-over item (close_usage_prompt), and a Flight Director call whose pick is kept
+  is to be asked about again (OPEN_USAGE_PROMPT=yes), as after the reply "switch".
 - The picks file (ROLES_FILE): the new picks become its first selection (roles.py save_selection), so the next run
   offers them.
 - A changed Flight Director pick drops its conversation and everything that needs it (DIRECTOR_CONVERSATION_ID,
@@ -42,7 +45,8 @@ What `apply` changes besides ROLE_DIRECTOR, ROLE_SAFETY, ROLE_CREW and CREW_TOP:
 `pause` stops the call running on the run (run_design.py, run_task.py, run_finish.py, probe.py or
 run_director.py) with SIGTERM: the call stops its worker and ends with `ERROR INTERRUPTED`, and the same command
 run again resumes it. State is left as the call left it. A run's driver (autopilot.py drive) is stopped the same
-way: it stops its worker and records reason `paused`, and autopilot.py start carries the run on.
+way: it stops its worker and records reason `paused`, and autopilot.py start carries the run on. A call that has
+just taken the run gets CALL_RECORD_WAIT seconds to record itself in .call before pause gives up on naming it.
 Exit 0  STOPPED <pid>     the call was stopped
 Exit 0  IDLE              no call is running on this run, or the call ended of itself before it was signalled
 Exit 2  ERROR STILL_RUNNING <pid>   the call did not end within the wait
@@ -57,7 +61,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # -I drops the script dir from sys.path
 import runbox  # noqa: E402
-from common import ERROR, Done, Run, _pid_command, drive  # noqa: E402
+from common import ERROR, Done, Run, _FileLock, _pid_command, drive  # noqa: E402
 from harnesses import top_effort  # noqa: E402
 from pairs import parse_pair  # noqa: E402
 from roles import ROLES, check, save_selection  # noqa: E402
@@ -66,6 +70,7 @@ REJECTED = 1
 SCRIPTS = ("run_design.py", "run_task.py", "run_finish.py", "run_director.py", "probe.py", "switch.py",
            "autopilot.py")
 PAUSE_WAIT = 60  # seconds a stopped call gets to stop its worker and release the run
+CALL_RECORD_WAIT = 2.0  # seconds a call that has just taken the lock gets to record itself in .call
 
 
 def apply(r, new, events, session_harness=None):
@@ -110,11 +115,29 @@ def apply(r, new, events, session_harness=None):
     queue = r.run_dir / "queue.txt"
     if r.get("PHASE") in ("execution", "finish") and queue.is_file() and queue.read_text(encoding="utf-8").split():
         kv["SWITCH_TASKS"] = "yes"
+    prompt = r.get("DRIVER_PROMPT") == "usage"
+    if prompt and r.get("USAGE_RETRY_CALL") == "director" and "director" not in changed:
+        kv["OPEN_USAGE_PROMPT"] = "yes"  # as the reply "switch" leaves it: the call is asked about again (rule 6)
     r.set(**kv)
+    if prompt:
+        close_usage_prompt(r.run_dir)
     what = "; ".join(f"{x} {old[x]} -> {new[x]}" for x in changed)
     r.log(f"picks switched: {what}")
     remember(r, new)
     raise Done(0, f"SWITCHED {what}")
+
+
+def close_usage_prompt(run_dir):
+    """The driver's usage prompt is open while the user switches picks with "capcom: switch" instead of replying
+    "switch": answer it with a taken-over item, as the reply would have answered it. Left open, the driver would stop at
+    it again on the new picks, and status would show it as the question to answer. A word given for it later is
+    refused (autopilot.checked_answer). The session commands check and write answers under the same lock."""
+    question = next((item for item in reversed(runbox.outbox_after(run_dir, 0)) if item.get("awaits")), None)
+    if question is None or question["kind"] != "PROMPT":
+        return
+    with _FileLock(Path(run_dir) / runbox.SESSION_LOCK):
+        if runbox.answer_for(run_dir, question["n"]) is None:
+            runbox.request(run_dir, "taken-over", session="switch", answers=question["n"])
 
 
 def remember(r, new):
@@ -138,10 +161,24 @@ def pause(state_path, wait=PAUSE_WAIT):
     lock = run_dir / ".driver.lock"
     if lock_free(lock):
         return 0, "IDLE"
-    try:
-        pid = int(json.loads((run_dir / ".call").read_text(encoding="utf-8")).get("pid"))
-    except (OSError, ValueError, TypeError):
-        return ERROR, "ERROR NO_CALL_RECORD a script holds the run, but .call does not name it"
+    # A call records itself in .call just after it takes the lock: until then the record is missing, or the last
+    # call's, marked ended. It is waited for, briefly, rather than taken for a run held by nothing it can name.
+    end = time.monotonic() + CALL_RECORD_WAIT
+    while True:
+        try:
+            record = json.loads((run_dir / ".call").read_text(encoding="utf-8"))
+            pid = int(record.get("pid"))
+        except (OSError, ValueError, TypeError, AttributeError):
+            record, pid = None, None
+        if record is not None and not record.get("ended"):
+            break
+        if lock_free(lock):
+            return 0, "IDLE"
+        if time.monotonic() >= end:
+            if record is None:
+                return ERROR, "ERROR NO_CALL_RECORD a script holds the run, but .call does not name it"
+            break  # the ended record's pid is checked below, as before
+        time.sleep(0.05)
     # Only a mission-control script is signalled, so a reused pid is never stopped. A call that ends of itself after
     # the look at the lock leaves a pid that names nothing by then: the run is as paused as one nobody held.
     if not any(name in _pid_command(pid) for name in SCRIPTS):

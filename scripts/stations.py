@@ -147,8 +147,13 @@ def director(driver_, op, job=None, input=None, file=None, keep_open=None, spec=
         if held:
             held()
         raise
-    if sent and result_words(line)[:2] != ["ERROR", "NOT_PROBED"]:
-        sent()
+    if result_words(line)[:2] != ["ERROR", "NOT_PROBED"]:
+        if sent:
+            sent()
+        if _first_word(line) != "USAGE_LIMIT":
+            # The call returned: no retry of it is due (rule_saved_result makes a recorded reply again). A limit
+            # records it afresh (_director_usage).
+            driver_.state().set(LAST_DIRECTOR_OP=None, LAST_DIRECTOR_ARG=None)
     if op == "start" and job == "resume" and _first_word(line) != "ERROR":
         # Counted once it has run: one that was held back was not lost.
         driver_.state().incr("FALLBACKS")
@@ -492,7 +497,8 @@ def station_design_loop(driver_):
 
 
 def rule_saved_result(driver_):
-    """A Flight Director result that was saved and not routed (the driver stopped in between)."""
+    """A Flight Director result that was saved and not routed (the driver stopped in between), or the retry of a reply
+    that was cut off before its result."""
     r = driver_.state()
     saved = str(r.get("LAST_DIRECTOR_RESULT") or "")
     words = result_words(saved)
@@ -509,6 +515,13 @@ def rule_saved_result(driver_):
                    for item in runbox.outbox_after(driver_.run_dir, 0)):
             driver_.emit("NOTIFY", words[1])
         director(driver_, "notify-ack")
+        return True
+    arg = r.get("LAST_DIRECTOR_ARG")
+    if r.get("LAST_DIRECTOR_OP") == "reply" and arg and Path(arg).is_file():
+        # The retry of a reply that met a usage limit, cut off before the Flight Director answered (its driver paused
+        # or killed): the relay counts as answered already, so this call is all that still holds the user's answer.
+        # Made again here; resumed instead, the job would carry on without it.
+        director(driver_, "reply", file=arg)
         return True
     return False
 

@@ -413,8 +413,9 @@ class Driver:
         elif kind == "fallback":
             changes["FALLBACK_REQUESTED"] = "yes"
         elif kind == "taken-over":
-            # The driver wrote this itself (stations.rule_fallback_first) when a fallback took a relay over, and the
-            # relay already counts as answered (DELIVERED_ANSWER): reading it only moves INBOX_POS.
+            # Written by the driver itself when a fallback took a relay over (stations.rule_fallback_first), and the
+            # relay already counts as answered (DELIVERED_ANSWER); or by switch.py for the driver's usage prompt, which
+            # _hand_on then closes. Reading it only moves INBOX_POS.
             pass
         r.set(**changes)
 
@@ -446,7 +447,9 @@ class Driver:
             # The retry of the step a usage limit interrupted starts whether or not a session is listening. With the
             # switch off (AFTER_LIMIT, "stop" unless the user set "continue") no worker is to follow it, except in the
             # report a stop asked for, which no limit's stop is to cut off.
-            r.set(LIMIT_RETRY=None if self.reporting or r.get("AFTER_LIMIT") == "continue" else "stop")
+            # The limit no longer stops the step once its retry runs (USAGE_STEP, run_task.interrupted_why): this
+            # worker paused or killed mid-run was stopped by that, and a limit it meets records itself again.
+            r.set(LIMIT_RETRY=None if self.reporting or r.get("AFTER_LIMIT") == "continue" else "stop", USAGE_STEP=None)
             return
         if r.get("LIMIT_RETRY") == "stop":
             r.set(LIMIT_RETRY=None)  # continuing the run after this stop starts the worker that was due
@@ -464,6 +467,8 @@ class Driver:
             # The loop call ends here (_drive), rule 2 makes the launch, and the loop then runs again from where it
             # stopped, as after a crash there. The user's retry comes first, as the driver's own does (row 2).
             raise common.Halt(PROBE_OWED)
+        if retrying:
+            r.set(USAGE_STEP=None)  # as for the driver's own retry (row 2)
 
     def holds_for_probe(self):
         """Whether launch_decision would hold the next worker back for the owed test launch: none of the rows before
@@ -573,6 +578,10 @@ class Driver:
             r.set(DELIVERED_ANSWER=question["n"], **({"DRIVER_PROMPT": None} if name else {}))
         if not name:
             self.deliver(question, answer)
+            return
+        if answer["kind"] == "taken-over":
+            # switch.py answered the driver's usage prompt when the user switched picks instead of replying: the switch
+            # did what the reply "switch" asks for, and the run carries on from where it is.
             return
         handler = PROMPTS.get(name)
         if handler is None:
