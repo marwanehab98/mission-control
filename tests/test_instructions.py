@@ -108,6 +108,24 @@ class SessionInstructions(unittest.TestCase):
                 self.assertEqual(len(found), 1, f"rows for {message}")
                 self.assertIn(does, found[0][1])
 
+    def test_a_resume_with_a_switch_has_one_ending(self):
+        # "Switch picks" attaches, starts, waits and says the "Resumed" line itself for a resume. Were "Resume a run"
+        # to take the session back to its own item 3, all four would happen twice.
+        switch = read(REFS / "capcom" / "switch.md")
+        ending = switch[switch.index("\n6. **"):]
+        for part in ('when "Resume a run" sent you here, first run `AUTOPILOT attach`', "`AUTOPILOT start`",
+                     "`AUTOPILOT wait`", "Resumed the <TOPIC> run at step <STEP>."):
+            with self.subTest(switch_has=part):
+                self.assertIn(part, ending)
+        resume = read(REFS / "capcom" / "resume.md")
+        check = resume[resume.index("\n2. **"):resume.index("\n3. **")]
+        hand_offs = [line for line in check.splitlines() if 'run "Switch picks"' in line.replace("Run ", "run ")]
+        self.assertEqual(len(hand_offs), 2, "the user asked for other picks, and only UNKNOWN lines")
+        for line in hand_offs:
+            with self.subTest(hand_off=line.strip()[:60]):
+                self.assertIn("Its items 6 and 7 finish the resume: do not come back to this file.", line)
+        self.assertNotRegex(check, r"brings you to item 3")
+
     def test_fixed_lines_are_word_for_word(self):
         for rel, line in FIXED_LINES:
             with self.subTest(file=rel, line=line[:40]):
