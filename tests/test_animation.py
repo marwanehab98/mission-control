@@ -596,12 +596,26 @@ class Displays(unittest.TestCase):
             hub.looked -= deck.DONE_LINGER + 1
             self.assertFalse(deck.run_over(run, hub))                     # still running, however long unwatched
             (run / "state.json").write_text('{"PHASE": "done"}', encoding="utf-8")
+            self.assertFalse(deck.run_over(run, hub))                     # just done: lingers for the report's link
+            hub.done_since -= deck.DONE_LINGER + 1
             self.assertTrue(deck.run_over(run, hub))                      # done and nobody has looked for a while
             hub.look(+1)
             hub.looked -= deck.DONE_LINGER + 1
             self.assertFalse(deck.run_over(run, hub))                     # done, but a page is open
             hub.look(-1)
             self.assertFalse(deck.run_over(run, hub))                     # just closed: lingers
+
+    def test_a_deck_nobody_watched_lingers_after_its_run_stops(self):
+        # The page may be opened only once the run asks something or ends, from the link in that message: a deck
+        # unwatched for longer than its linger must still stay up that long from then, not close at once.
+        hub = web.Hub()
+        run = self._run_folder()
+        (run / "state.json").write_text('{"PHASE": "done"}', encoding="utf-8")
+        hub.looked -= max(deck.DONE_LINGER, 7200) + 1
+        self.assertFalse(deck.run_over(run, hub))
+        self.assertFalse(deck.run_over(run, hub, idle_exit=3600))
+        hub.done_since -= deck.DONE_LINGER + 1
+        self.assertTrue(deck.run_over(run, hub))
 
     def _run_folder(self):
         """A run folder of its own, removed when the test ends (after any deck on it has ended)."""
@@ -640,6 +654,8 @@ class Displays(unittest.TestCase):
         (run / "state.json").write_text('{"PHASE": "execution"}', encoding="utf-8")
         self.assertFalse(deck.run_over(run, hub, idle_exit=1))            # looked at a moment ago
         hub.looked -= 2
+        self.assertFalse(deck.run_over(run, hub, idle_exit=1))            # the driver is just seen gone: lingers
+        hub.free_since -= 2
         self.assertTrue(deck.run_over(run, hub, idle_exit=1))
         self.assertFalse(deck.run_over(run, hub, idle_exit=None))         # without one, only today's rules end it
         self.assertFalse(deck.run_over(run, hub))
@@ -653,11 +669,14 @@ class Displays(unittest.TestCase):
         with (run / ".driver.lock").open("a+") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             self.assertFalse(deck.run_over(run, hub, idle_exit=1))        # a driver holds the run
+        self.assertFalse(deck.run_over(run, hub, idle_exit=1))            # just gone: lingers from then
+        hub.free_since -= 2
         self.assertTrue(deck.run_over(run, hub, idle_exit=1))             # gone, though its record stays
         (run / "state.json").unlink()
         self.assertTrue(deck.run_over(run, hub, idle_exit=1))             # whatever the state says, or fails to say
         (run / "state.json").write_text('{"PHASE": "done"}', encoding="utf-8")
         hub.looked -= deck.DONE_LINGER + 1
+        hub.done_since = hub.looked  # seen done that long ago too
         with (run / ".driver.lock").open("a+") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             for idle_exit in (None, 1, 10 ** 9):                          # today's rule, whatever the idle exit

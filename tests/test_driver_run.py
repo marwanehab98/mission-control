@@ -20,7 +20,6 @@ from helpers import CATALOG, META, SKILL, sh
 sys.path.insert(0, str(SCRIPTS))
 sys.path.insert(0, str(SKILL / "animation"))
 import common  # noqa: E402
-import cues  # noqa: E402
 import driver  # noqa: E402
 import probe  # noqa: E402
 import run_design  # noqa: E402
@@ -156,8 +155,8 @@ class RunBase(DriverBase):
         return [args[0] for kind, args in self.items() if kind == "SAY"]
 
     def merged(self):
-        """The tasks the driver said it merged, in order."""
-        return [m.group(1) for m in (re.match(r"Merged task (\S+) at [0-9a-f]{40}\.$", s) for s in self.says()) if m]
+        """The tasks the task loop merged, in order, as progress.log has them (wait shows each as a milestone)."""
+        return re.findall(r"(?m)\[progress\] (\S+) merged [0-9a-f]{40}\b", self.progress())
 
     def kinds(self):
         return [kind for kind, _ in self.items()]
@@ -211,14 +210,13 @@ class TaskLoop(RunBase):
         self.drive()
         self.assert_stopped("done")
         self.assertEqual(self.merged(), ["01", "02"], self.output)
-        self.assertEqual(self.says()[-1], f"Merged task 02 at {self.feature()}.")
         self.assertNotIn("PROMPT", self.kinds())
         self.assertEqual(len(self.final), 1)  # the queue is empty: the final checks come next
         self.assertEqual((self.run_dir / "queue.txt").read_text(encoding="utf-8").split(), [])
-        for line in (f"Merged task 02 at {self.feature()}.", "Merged task 01 at "):
-            self.assertIn(f" {line}", self.mission_log())
-        said = [line for line in self.progress().splitlines() if "[progress] Merged task " in line]
-        self.assertEqual((len(said), [cues.parse_line(line) for line in said]), (2, [None, None]))  # no second merge
+        self.assertIn(f" 02 merged {self.feature()}", self.mission_log())
+        # The loop's own line is the one merge note: wait shows it as a milestone, so the driver says no second one.
+        self.assertEqual([s for s in self.says() if s.startswith("Merged task ")], [])
+        self.assertNotIn("[progress] Merged task ", self.progress())
 
     def test_escalate_and_fix_meta_round_trips(self):
         note = self.tmp / "note.md"
@@ -1250,9 +1248,7 @@ class WholeRun(DriverBase):
         log = sh("git", "-C", str(self.main), "log", "--format=%s", f"{self.base}..mission-feature").splitlines()
         self.assertEqual(len(log), 2, log)
         self.assertFalse(Path(self.st("IMPL_WORKTREE")).exists())
-        says = [args[0] for kind, args in self.items() if kind == "SAY"]
-        self.assertEqual([x.split(" at ")[0] for x in says if x.startswith("Merged task ")],
-                         ["Merged task 01", "Merged task 02"])
+        self.assertEqual(re.findall(r"(?m)\[progress\] (\S+) merged [0-9a-f]{40}\b", self.progress()), ["01", "02"])
 
 
 class LongRun(RunBase):

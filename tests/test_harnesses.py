@@ -452,6 +452,14 @@ class ClaudeAdapterTests(unittest.TestCase):
         self.assertEqual(found(env={"CLAUDE_CODE_ENTRYPOINT": "cli"}, ancestors=[])[0], "claude")
         # Settings a user exports for agy are in every shell, so they mark nothing.
         self.assertIsNone(found(env={"AGY_ADC_AUTH": "1", "ANTIGRAVITY_PROJECT_ID": "p"}, ancestors=["bash"])[0])
+        # The Antigravity IDE's agent runs commands under antigravity -> language_server -> bash, with no agy among
+        # them, and sets these for them (seen live in an Antigravity session, 2026-11-29).
+        for key in ("ANTIGRAVITY_AGENT", "ANTIGRAVITY_CONVERSATION_ID"):
+            with self.subTest(key=key):
+                self.assertEqual(found(env={key: "x"}, ancestors=["bash", "language_server", "antigravity"]),
+                                 ("antigravity", f"environment {key}"))
+        # A harness CLI among the ancestors still decides first: claude started from an Antigravity agent's shell.
+        self.assertEqual(found(env={"ANTIGRAVITY_AGENT": "1"}, ancestors=["claude", "bash"])[0], "claude")
 
     def test_session_harness_is_never_guessed(self):
         name, why = harnesses.session_evidence(env={}, ancestors=["bash", "sshd", "systemd"])

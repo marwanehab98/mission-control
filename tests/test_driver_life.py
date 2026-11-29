@@ -213,15 +213,16 @@ class Inbox(DriverBase):
         self.assertEqual(datetime.datetime.fromisoformat(stamp).utcoffset(), datetime.timedelta(0))
         self.assertEqual(rest, "none -> x:1; director=antigravity:big@high safety=antigravity:g@high "
                                "crew=antigravity:g@high; STEP=done")
-        self.assertRegex(self.progress(), r"(?m)^\d\d:\d\d:\d\d \[progress\] hand-over: none -> x:1$")
-        self.assertIn(" hand-over: none -> x:1\n", (self.run_dir / "mission-log.md").read_text(encoding="utf-8"))
+        # handovers.md is its record: in progress.log it would be a raw label shown to the user, and wake wait.
+        self.assertNotIn("hand-over", self.progress())
+        log = self.run_dir / "mission-log.md"
+        self.assertNotIn("hand-over", log.read_text(encoding="utf-8") if log.exists() else "")
 
     def test_an_item_is_read_once(self):
         self.request("attach", session="x:1")
         self.drive()
         self.drive()
         self.assertEqual(len(self.handovers()), 1)
-        self.assertEqual(self.progress().count("hand-over:"), 1)
 
     def test_a_hand_over_is_recorded_only_when_the_session_changes(self):
         for label in ("x:1", "x:1", "y:2"):
