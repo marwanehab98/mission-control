@@ -123,6 +123,31 @@ class Happy(Design):
         self.assertIn("preflight-check-done", last)
         self.assertEqual(self.calls()[1]["conversation"], "conv_1")
 
+    def test_an_answer_held_back_before_its_worker_starts_is_given_on_the_next_advance(self):
+        # The launch hook holds the worker back (a limit's stop, no session listening): the answer must not be lost.
+        import sys
+        import unittest.mock
+        sys.path.insert(0, str(SKILL / "scripts"))
+        import common
+        import run_design
+        self.behave("ask", "write-output")
+        self.builder(expect=(22, "CONSULT"))
+        ans = self.tmp / "ans.md"
+        ans.write_text("Use strict validation.\n")
+
+        def held(label):
+            raise common.Halt("limit")
+
+        with unittest.mock.patch.object(common, "launch_hook", held), self.assertRaises(common.Halt):
+            run_design.Design(self.state).advance(answer_path=str(ans))
+        self.assertEqual((self.st("DESIGN_PHASE"), self.st("DESIGN_ASK_CONV"), self.st("DESIGN_ASK_ANSWER")),
+                         ("consult", "conv_1", str(ans)))
+        last, _ = self.expect(20, "DIRECTOR_JOB")
+        self.assertIn("preflight-check-done", last)
+        self.assertEqual(self.calls()[1]["conversation"], "conv_1")
+        self.assertIn("Use strict validation.", self.calls()[1]["prompt"])
+        self.assertIsNone(self.st("DESIGN_ASK_ANSWER"))
+
     def test_consult_answer_after_a_switch_of_the_safety_pick_goes_to_a_fresh_worker_on_it(self):
         # switch.py apply changed ROLE_SAFETY while a lens worker waited on its answer.
         self.behave("ask", "write-output")

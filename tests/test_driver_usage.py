@@ -1091,6 +1091,16 @@ class AnswersAndNotices(HandedOverBase):
                     self.drive_bounded()
                 self.assert_stopped(reason)
                 self.assertEqual((len(self.claude_calls()), self.st("RESUME_PROBE_OWED")), (3, "yes"), self.output)
+                # The stop came after the loop took the answer: the question stays open with it, and continued, the
+                # Crew that asked gets it, without asking the Flight Director again.
+                self.assertEqual((self.st("LOOP_01"), self.st("TASK_ASK_CONV_01"), self.st("TASK_ASK_ANSWER_01")),
+                                 ("consult", "sess_1", str(self.answer_file)), self.output)
+                runbox.beat(self.run_dir)
+                self.claude("commit", "pass", "pass")
+                self.drive_bounded()
+                self.assert_stopped("done")
+                self.assert_the_answer_arrived(self.claude_calls()[-3])
+                self.assertEqual((len(self.claude_calls()), self.merged()), (6, ["01"]), self.output)
 
     def test_the_answer_goes_on_after_a_limit_at_the_launch_is_waited_out(self):
         started = self.continued_while_the_consult_waits(self.answered, OVERLOADED, "ok", "commit", "pass", "pass")

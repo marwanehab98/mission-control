@@ -130,6 +130,40 @@ class Review(Finish):
         self.assertEqual(mid["FIN_PHASE"], "reviewing")
         self.assertNotIn("FIN_ASK_FILE", mid)
 
+    def test_an_answer_held_back_before_its_worker_starts_is_given_on_the_next_advance(self):
+        # The launch hook holds the worker back (a limit's stop, no session listening): the answer must not be lost.
+        import sys
+        import unittest.mock
+        sys.path.insert(0, str(SKILL / "scripts"))
+        import common
+        import run_finish
+        self.behave("ask", "pass")
+        self.expect(22, "CONSULT")
+        ans = self.tmp / "ans.md"
+        ans.write_text("Approved.\n")
+
+        def held(label):
+            raise common.Halt("limit")
+
+        with unittest.mock.patch.object(common, "launch_hook", held), self.assertRaises(common.Halt):
+            run_finish.Finish(self.state).advance(answer_path=str(ans))
+        self.assertEqual((self.st("FIN_PHASE"), self.st("FIN_ASK_CONV"), self.st("FIN_ASK_ANSWER")),
+                         ("consult", "conv_1", str(ans)))
+        # A pair with no launch style of its own (a run adopted from 1.6.0): ERROR NOT_PROBED, which the driver answers
+        # with a test launch and then the same advance with no answer.
+        style = self.st("LAUNCH_STYLE_antigravity_big_high")
+        self.state.write_text(json.dumps({k: v for k, v in self.st().items() if k != "LAUNCH_STYLE_antigravity_big_high"}))
+        with unittest.mock.patch.object(common, "strict_launch", True), self.assertRaises(common.Done) as no_style:
+            run_finish.Finish(self.state).advance()
+        self.assertTrue(no_style.exception.line.startswith("ERROR NOT_PROBED"), no_style.exception.line)
+        self.assertEqual((self.st("FIN_PHASE"), self.st("FIN_ASK_CONV"), self.st("FIN_ASK_ANSWER")),
+                         ("consult", "conv_1", str(ans)))
+        self.state.write_text(json.dumps({**self.st(), "LAUNCH_STYLE_antigravity_big_high": style}))
+        self.expect(0, "VERIFIED")
+        self.assertEqual(self.calls()[1]["conversation"], "conv_1")
+        self.assertIn("Approved.", self.calls()[1]["prompt"])
+        self.assertIsNone(self.st("FIN_ASK_ANSWER"))
+
     def test_consult_expired_conversation_falls_back_cleanly(self):
         self.behave("ask", "pass")
         self.expect(22, "CONSULT")
