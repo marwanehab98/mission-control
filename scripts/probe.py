@@ -180,16 +180,24 @@ def run_advance(r, set_name, one, moved=False, if_changed=False):
         docs_moved(r)
     if set_name and (set_name != r.get("PROBE_SET") or (set_name == "pair" and one != r.get("PROBE_PAIR"))):
         r.set(PROBE_SET=set_name, PROBE_PAIR=one)
-    if set_name == "resume" and not any(k.startswith("PROBE_RECHECK_") for k in r.s):
-        catalog = json.loads(Path(r.need("CATALOG")).read_text(encoding="utf-8"))
-        cur_versions = harness_versions(catalog)
-        if if_changed and r.get("PROBE_HARNESS_VERSIONS") == cur_versions:
-            resume_pairs = set_pairs(r, "resume")
-            if all(r.get(f"LAUNCH_STYLE_{pair_key(p)}") for p in resume_pairs):
-                r.log("probe resume: harness versions unchanged; reusing recorded launch styles")
-                raise Done(PROBED, "PROBED")
-        else:
-            r.set(**{f"PROBE_RECHECK_{pair_key(p)}": "yes" for p in set_pairs(r, "resume")})
+    if set_name == "resume":
+        resume_pairs = set_pairs(r, "resume")
+        rechecks = {f"PROBE_RECHECK_{pair_key(p)}" for p in resume_pairs}
+        # A re-probe cut short (a usage limit, a failed pair) leaves the keys of the pairs it did not reach, and the
+        # next resume carries on with those. A key for a pair the set no longer holds (the picks changed since)
+        # would only skip the version check below and leave nothing to probe: drop it.
+        stale = [k for k in r.s if k.startswith("PROBE_RECHECK_") and k not in rechecks]
+        if stale:
+            r.set(**{k: None for k in stale})
+        if not any(k in rechecks for k in r.s):
+            catalog = json.loads(Path(r.need("CATALOG")).read_text(encoding="utf-8"))
+            cur_versions = harness_versions(catalog)
+            if if_changed and r.get("PROBE_HARNESS_VERSIONS") == cur_versions:
+                if all(r.get(f"LAUNCH_STYLE_{pair_key(p)}") for p in resume_pairs):
+                    r.log("probe resume: harness versions unchanged; reusing recorded launch styles")
+                    raise Done(PROBED, "PROBED")
+            else:
+                r.set(**{k: "yes" for k in rechecks})
     set_name, one = r.get("PROBE_SET"), r.get("PROBE_PAIR")
     if not set_name:
         raise Done(ERROR, "ERROR NO_PROBE_SET pass --set step1|step3|resume|pair")
