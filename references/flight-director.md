@@ -65,7 +65,7 @@ Part of mission-control. You are the run's only thinker. You do the design, the 
 | `RESULT: META_FIXED` | You fixed the task files the validator rejected |
 | `RESULT: FINAL_FIX <task id>` | A final-fix task's files are written (after a final review, a failed verification, or the drift check) |
 | `RESULT: FINAL_CLEAN` | A final review or the drift check needs no fix, or a verification failure needs no fix and the user should decide whether to open the PR anyway |
-| `RESULT: PR_READY <title file> <body file>` | The PR title and body are written |
+| `RESULT: PR_READY <absolute path of title file> <absolute path of body file>` (multi-repo: `<absolute path of pr-manifest.txt>`) | The PR title and body are written |
 | `RESULT: JIRA_DONE <one line>` | The JIRA close-out is done, or why it wasn't |
 | `RESULT: REPORT <absolute path>` | The closing report is written |
 | `RESULT: NOTED` | A user message outside a relay is handled |
