@@ -156,13 +156,28 @@ def director(driver_, op, job=None, input=None, file=None, keep_open=None, spec=
           again=lambda: director(driver_, op, job=job, input=input, file=file, keep_open=keep_open, spec=spec))
 
 
+def _starts_design(r, job):
+    """Whether a Flight Director started on job in the design phase knows it is one: references/flight-director.md
+    takes a first job other than start, resume or prepare-plan for one started after plan approval, which reads the
+    flight manifest and the plan. The report is written from the mission log either way."""
+    return job in (r.get("FIRST_JOB") or "start", "start", "resume", "prepare-plan", "report")
+
+
 def send_job(driver_, job, input):
-    """Send a Flight Director job: to the design conversation while there is one, else to a new Flight Director."""
+    """Send a Flight Director job: to the design conversation while there is one, else to a new Flight Director. In
+    the design phase with no conversation (a switch of the Flight Director pick dropped it), a job that starts none
+    goes after a fallback instead, which takes the design over from the relay files and sends it again."""
     r = driver_.state()
-    if r.get("PHASE") == "design" and r.get("DIRECTOR_CONVERSATION_ID"):
+    design = r.get("PHASE") == "design"
+    if design and r.get("DIRECTOR_CONVERSATION_ID"):
         director(driver_, "send", job=job, input=input)
+    elif design and not _starts_design(r, job):
+        # Recorded as run_director records a job it builds: the fallback's RESUMED sends LAST_JOB again.
+        r.set(LAST_JOB=job, LAST_JOB_INPUT=input)
+        r.log(f"Flight Director job {job}: no design conversation is open, so a fallback takes the design over first")
+        director_failed(driver_)
     else:
-        director(driver_, "start", job=job, input=input, keep_open=r.get("PHASE") == "design")
+        director(driver_, "start", job=job, input=input, keep_open=design)
 
 
 def _director_settled(driver_, line):
