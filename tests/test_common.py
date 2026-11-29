@@ -334,15 +334,42 @@ class WorkerPermissions(unittest.TestCase):
             env_keep = (r"^XHARNESS_",)
         env = {"PATH": "/bin", "ANTHROPIC_API_KEY": "k", "CLAUDE_CODE_USE_BEDROCK": "1", "GEMINI_API_KEY": "g",
                "AGY_ADC_AUTH": "1", "AWS_SECRET_ACCESS_KEY": "s", "GITHUB_TOKEN": "x", "XHARNESS_TOKEN": "t"}
-        got = common.worker_env("read", env)
-        for k in ("ANTHROPIC_API_KEY", "CLAUDE_CODE_USE_BEDROCK", "GEMINI_API_KEY", "AGY_ADC_AUTH",
-                  "AWS_SECRET_ACCESS_KEY"):
-            self.assertIn(k, got, k)
-        self.assertNotIn("GITHUB_TOKEN", got)
-        self.assertNotIn("AWS_SECRET_ACCESS_KEY", common.worker_env("read", {**env, "CLAUDE_CODE_USE_BEDROCK": "0"}))
-        self.assertNotIn("XHARNESS_TOKEN", got)
+        claude = common.worker_env("read", env, harness="claude")
+        for k in ("ANTHROPIC_API_KEY", "CLAUDE_CODE_USE_BEDROCK", "AWS_SECRET_ACCESS_KEY"):
+            self.assertIn(k, claude, k)
+        self.assertNotIn("GITHUB_TOKEN", claude)
+        self.assertNotIn("AWS_SECRET_ACCESS_KEY",
+                         common.worker_env("read", {**env, "CLAUDE_CODE_USE_BEDROCK": "0"}, harness="claude"))
+        self.assertNotIn("XHARNESS_TOKEN", claude)
         with unittest.mock.patch.dict(harnesses.ADAPTERS, {"x": StubWithEnvKeep}):
+            self.assertIn("XHARNESS_TOKEN", common.worker_env("read", env, harness="x"))
+            self.assertNotIn("XHARNESS_TOKEN", common.worker_env("read", env, harness="claude"))
+            # Without a harness named, the worker could be any of them: every adapter's variables stay.
             self.assertIn("XHARNESS_TOKEN", common.worker_env("read", env))
+
+    def test_a_read_worker_keeps_only_its_own_harness_sign_in(self):
+        # A prompt injection in a reviewer should find nothing to exfiltrate, including the other harness's key.
+        env = {"PATH": "/bin", "ANTHROPIC_API_KEY": "k", "CLAUDE_CODE_OAUTH_TOKEN": "t", "GEMINI_API_KEY": "g",
+               "CLAUDE_CODE_USE_BEDROCK": "1", "AWS_SECRET_ACCESS_KEY": "s", "AGY_ADC_AUTH": "1",
+               "GOOGLE_APPLICATION_CREDENTIALS": "/k.json"}
+        secrets = {"ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "AWS_SECRET_ACCESS_KEY", "GEMINI_API_KEY",
+                   "GOOGLE_APPLICATION_CREDENTIALS"}
+        agy = common.worker_env("read", env, harness="antigravity")
+        self.assertEqual(secrets & set(agy), {"GEMINI_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS"})
+        claude = common.worker_env("read", env, harness="claude")
+        self.assertEqual(secrets & set(claude), {"ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN",
+                                                 "AWS_SECRET_ACCESS_KEY"})
+        self.assertEqual(common.worker_env("full", env, harness="antigravity"), env)
+
+    def test_claude_on_foundry_keeps_its_azure_credentials(self):
+        # auth_evidence counts CLAUDE_CODE_USE_FOUNDRY as a cloud provider; its AZURE_* sign-in must then stay.
+        env = {"PATH": "/bin", "AZURE_CLIENT_SECRET": "s", "AZURE_TENANT_ID": "t", "GITHUB_TOKEN": "x"}
+        self.assertNotIn("AZURE_CLIENT_SECRET", common.worker_env("read", env, harness="claude"))
+        foundry = common.worker_env("read", {**env, "CLAUDE_CODE_USE_FOUNDRY": "1"}, harness="claude")
+        self.assertEqual((foundry.get("AZURE_CLIENT_SECRET"), foundry.get("AZURE_TENANT_ID")), ("s", "t"))
+        self.assertNotIn("GITHUB_TOKEN", foundry)
+        self.assertNotIn("AZURE_CLIENT_SECRET",
+                         common.worker_env("read", {**env, "CLAUDE_CODE_USE_FOUNDRY": "1"}, harness="antigravity"))
 
     def test_claude_read_profile(self):
         repo = str(Path("/tmp/repo").resolve())

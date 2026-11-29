@@ -83,6 +83,7 @@ def run_fake_cli(
         "allowed_tools": ns.allowedTools,
         "sandbox": ns.sandbox,
         "disable_auto_memory": os.environ.get("CLAUDE_CODE_DISABLE_AUTO_MEMORY"),
+        "env_keys": sorted(os.environ),
         resume_dest: resume_val,
     })
 

@@ -115,6 +115,16 @@ class RunnerUnitTests(MultiHarnessBase):
         self.assertNotIn("--effort", calls[2]["argv"])
         self.assertEqual(calls[2]["model"], "haiku")
 
+    def test_a_read_worker_gets_only_its_own_harness_credentials(self):
+        with unittest.mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": "k", "GEMINI_API_KEY": "g"}):
+            self.claude_behave("ok")
+            self._runner().run("p", pair="claude:opus@high", worktree=self.impl, access="read")
+            self.behave("ok")
+            self._runner().run("p", pair="antigravity:gemini-4-hydrogen@high", worktree=self.impl, access="read")
+        keys = {"ANTHROPIC_API_KEY", "GEMINI_API_KEY"}
+        self.assertEqual(keys & set(self.claude_calls()[-1]["env_keys"]), {"ANTHROPIC_API_KEY"})
+        self.assertEqual(keys & set(self.calls()[-1]["env_keys"]), {"GEMINI_API_KEY"})
+
     def test_stream_json_events_and_worker_logs_both_harnesses(self):
         self.behave({
             "do": "response",
