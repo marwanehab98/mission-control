@@ -19,6 +19,7 @@ Exit 1: a command failed (the log has its output); the worktree is clean at <hea
 Exit 2: the worktree was not clean at <head> before the checks (HEAD_MOVED, TREE_DIRTY), could not be restored
 to <head> after them (NOT_RESTORED), or git itself failed so its state is unknown (STATUS_FAILED <git's message>,
 RESTORE_FAILED <git's message>); prints why.  Exit 64: bad usage.
+Exit 128+n: stopped by signal n (TERM, INT, HUP); the running check is killed and the worktree is still put back.
 """
 import argparse
 import os
@@ -92,10 +93,20 @@ def _kill_group(pid, sig=signal.SIGKILL):
         pass
 
 
+class Stopped(Exception):
+    """A stop signal arrived (a pause sends TERM). It unwinds main's check loop so the worktree is still put back."""
+
+    def __init__(self, signum):
+        super().__init__(signum)
+        self.signum = signum
+
+
 def _on_signal(signum, _frame):
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):  # a second signal must not cut the restore short
+        signal.signal(sig, signal.SIG_IGN)
     for pid in list(_ACTIVE):
         _kill_group(pid)
-    sys.exit(128 + signum)
+    raise Stopped(signum)
 
 
 def _run_cmd(cmd, cwd, timeout):
@@ -121,6 +132,23 @@ def _run_cmd(cmd, cwd, timeout):
         out_f.seek(0)
         err_f.seek(0)
         return rc, out_f.read(), err_f.read()
+
+
+def _restore(wt, want):
+    """Put the worktree back exactly at want. None when it is; 2, with why printed, when it is not or git failed."""
+    # Build and test output that is not gitignored would look like a reviewer's edit later.
+    for step in (("reset", "--hard", want), ("clean", "-ffd")):
+        r = git(wt, *step)
+        if r.returncode != 0:
+            print(f"RESTORE_FAILED git {' '.join(step)}: {' '.join(r.stderr.split())}")
+            return 2
+    dirty = status(wt)
+    if dirty is None:
+        return 2
+    if dirty or git(wt, "rev-parse", "HEAD").stdout.strip() != want:
+        print(f"NOT_RESTORED\n{dirty}")
+        return 2
+    return None
 
 
 def main():
@@ -169,36 +197,34 @@ def main():
         log = log.parent / log.name.format(n=n)
     timeout = _timeout()
     failed = []
-    with log.open("w", encoding="utf-8") as f:
-        f.write(f"worktree={a.worktree} head={want}\n")
-        for _, name, cmd in cmds:
-            if name in skip:
-                f.write(f"\n=== {name} skipped (BASELINE_SKIP): {cmd}\n")
-                print(f"{name} skipped")
-                continue
-            rc, out_s, err_s = _run_cmd(cmd, a.worktree, timeout)
-            if rc is None:
-                f.write(f"\n=== {name}: {cmd}\n{out_s}{err_s}\n=== {name} timed out after {timeout}s\n")
-                print(f"{name} timed out")
-                failed.append(name)
-            else:
-                f.write(f"\n=== {name}: {cmd}\n{out_s}{err_s}\n=== {name} exit={rc}\n")
-                print(f"{name} exit={rc}")
-                if rc != 0:
+    try:
+        with log.open("w", encoding="utf-8") as f:
+            f.write(f"worktree={a.worktree} head={want}\n")
+            for _, name, cmd in cmds:
+                if name in skip:
+                    f.write(f"\n=== {name} skipped (BASELINE_SKIP): {cmd}\n")
+                    print(f"{name} skipped")
+                    continue
+                rc, out_s, err_s = _run_cmd(cmd, a.worktree, timeout)
+                if rc is None:
+                    f.write(f"\n=== {name}: {cmd}\n{out_s}{err_s}\n=== {name} timed out after {timeout}s\n")
+                    print(f"{name} timed out")
                     failed.append(name)
+                else:
+                    f.write(f"\n=== {name}: {cmd}\n{out_s}{err_s}\n=== {name} exit={rc}\n")
+                    print(f"{name} exit={rc}")
+                    if rc != 0:
+                        failed.append(name)
+    except Stopped as e:
+        # What the stopped check wrote would otherwise be left for the next start: TREE_DIRTY for the next gate, a
+        # worker's uncommitted work for the next check-tree.sh.
+        _restore(a.worktree, want)
+        print(f"STOPPED by signal {e.signum}")
+        return 128 + e.signum
 
-    # Build and test output that is not gitignored would look like a reviewer's edit later.
-    for step in (("reset", "--hard", want), ("clean", "-ffd")):
-        r = git(a.worktree, *step)
-        if r.returncode != 0:
-            print(f"RESTORE_FAILED git {' '.join(step)}: {' '.join(r.stderr.split())}")
-            return 2
-    dirty = status(a.worktree)
-    if dirty is None:
-        return 2
-    if dirty or git(a.worktree, "rev-parse", "HEAD").stdout.strip() != want:
-        print(f"NOT_RESTORED\n{dirty}")
-        return 2
+    rc = _restore(a.worktree, want)
+    if rc is not None:
+        return rc
     if failed:
         print(f"FAILED {' '.join(failed)} log={log}")
         return 1
@@ -207,4 +233,7 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except Stopped as e:  # before the checks started or after the worktree was put back: nothing to restore
+        sys.exit(128 + e.signum)

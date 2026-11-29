@@ -759,6 +759,11 @@ def setup(driver_, from_item=1):
                                                               "GROUND_CREW_PAIR")},
               BASELINE_SKIP=values.get("BASELINE_SKIP", ""), DRIFT_CHECK=values.get("DRIFT_CHECK", "no"))
     if from_item <= 3:
+        # A baseline killed mid-run leaves its build output, which init-impl would refuse as a changed worktree.
+        left = run_task.gate_leftovers(driver_.state())
+        if left:
+            driver_.emit("ERROR", driver._one_line(f"baseline leftovers: {left[1]}"))
+            raise driver.Stop("error")
         rc, out = common.tool("workspace.py", "init-impl", "--state", str(driver_.state_path))
         if rc != 0:
             driver_.emit("ERROR", driver._one_line(f"init-impl: {out}"))
@@ -820,7 +825,7 @@ def _baseline(driver_):
                 runs.append([*base, *skip])
     failed_log = None
     for args in runs:
-        rc, out = common.tool("gate.py", *args)
+        rc, out = run_task.run_gate(r, *args)  # cleans up after a baseline killed mid-run first
         r.log(f"baseline exit={rc} {_gate_log(out)}")
         if rc not in (0, 1):  # 2 (the worktree) or 64 (bad usage): show the output and stop
             driver_.emit("ERROR", driver._one_line(f"baseline: {out}"))

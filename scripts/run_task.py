@@ -255,6 +255,36 @@ def git_lines(wt, *args):
     return done.stdout.splitlines()
 
 
+def gate_leftovers(r):
+    """Put back the worktree of a gate that was killed while it ran (GATE_RUNNING is still set). gate.py puts its
+    worktree back itself, even when stopped by a signal; only SIGKILL or a dead machine leaves its build output, which
+    the next check-tree.sh would take for a worker's uncommitted work and the next gate for TREE_DIRTY. Returns None,
+    or (2, why) when the worktree could not be put back."""
+    running = r.get("GATE_RUNNING")
+    if not running:
+        return None
+    head, wt = running.split(" ", 1)
+    rc, out = tool("discard-changes.sh", wt, head)
+    r.log(f"removed what a stopped gate left in {wt}: {' '.join(out.split())[:300]}")
+    if rc != 0:
+        return 2, f"RESET {out}"
+    r.set(GATE_RUNNING=None)
+    return None
+
+
+def run_gate(r, *args):
+    """gate.py with these arguments (they name --worktree and --head): (exit code, output). GATE_RUNNING records the
+    worktree and head while it runs, so gate_leftovers can clean up after a gate killed before it put them back."""
+    left = gate_leftovers(r)
+    if left:
+        return left
+    args = [str(a) for a in args]
+    r.set(GATE_RUNNING=f"{args[args.index('--head') + 1]} {args[args.index('--worktree') + 1]}")
+    rc, out = tool("gate.py", *args)
+    r.set(GATE_RUNNING=None)
+    return rc, out
+
+
 # ---------------------------------------------------------------- the loop
 
 class Loop:
@@ -487,6 +517,9 @@ class Loop:
         r = self.r
         repo = self.task_repo(t)
         wt = r.repo_impl(repo)
+        left = gate_leftovers(r)  # before check-tree.sh, which would take them for the Crew's uncommitted work
+        if left:
+            raise Done(ERROR, f"ERROR {left[1]}")
         head = git(wt, "rev-parse", "HEAD")
         r.set(**{f"WORKER_HEAD_{t}": head})
         rc, out = tool("check-tree.sh", wt, head)
@@ -525,7 +558,7 @@ class Loop:
         gate_args = ["--flight-manifest", r.need("FLIGHT_MANIFEST"), "--worktree", wt, "--head", head, "--log", str(log)]
         if repo:
             gate_args += ["--repo", repo_key(repo)]
-        rc, out = tool("gate.py", *gate_args)
+        rc, out = run_gate(r, *gate_args)
         r.log(f"{t} gate exit={rc} {log}")
         if rc == 1:
             r.set(**{f"GATE_FAILED_{t}": "yes"})

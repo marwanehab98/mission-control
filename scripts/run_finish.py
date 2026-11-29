@@ -49,7 +49,7 @@ from common import (CONSULT, ESCALATE, PROMPT, STOP, ERROR, USAGE_REPLIES, Worke
                     void_prompt, write_atomic, write_prompt)
 from probe import USAGE_LIMIT, Prober, docs_moved, launch_problems, review_pairs  # noqa: E402
 from pairs import parse_pair  # noqa: E402
-from run_task import RE_REVIEW_WORDS, no_re_review, re_review_section  # noqa: E402
+from run_task import RE_REVIEW_WORDS, no_re_review, re_review_section, run_gate  # noqa: E402
 
 VERIFIED, RUN_QUEUE = 0, 21
 
@@ -230,9 +230,9 @@ class Finish:
             for repo in repos:
                 rk = repo_key(repo)
                 sub_log = r.run_dir / f"verify-{k}-{rk}.log"
-                rc, out = tool("gate.py", "--flight-manifest", r.need("FLIGHT_MANIFEST"), "--worktree", r.repo_impl(repo),
-                               "--head", r.repo_last_merged(repo), "--log", str(sub_log), "--prefix", "VERIFY",
-                               "--repo", rk)
+                rc, out = run_gate(r, "--flight-manifest", r.need("FLIGHT_MANIFEST"), "--worktree", r.repo_impl(repo),
+                                   "--head", r.repo_last_merged(repo), "--log", str(sub_log), "--prefix", "VERIFY",
+                                   "--repo", rk)
                 r.log(f"verify {k} [{repo}] exit={rc} {sub_log}")
                 if rc not in (0, 1):
                     raise Done(ERROR, f"ERROR GATE [{repo}] {out}")
@@ -244,8 +244,8 @@ class Finish:
             rc = 1 if any_failed else 0
             out = ""
         else:
-            rc, out = tool("gate.py", "--flight-manifest", r.need("FLIGHT_MANIFEST"), "--worktree", r.impl,
-                           "--head", r.need("LAST_MERGED"), "--log", str(log), "--prefix", "VERIFY")
+            rc, out = run_gate(r, "--flight-manifest", r.need("FLIGHT_MANIFEST"), "--worktree", r.impl,
+                               "--head", r.need("LAST_MERGED"), "--log", str(log), "--prefix", "VERIFY")
             r.log(f"verify {k} exit={rc} {log}")
         r.set(FIN_VERIFY_LOG=log)
         if rc == 0:
