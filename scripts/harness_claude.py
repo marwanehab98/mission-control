@@ -8,7 +8,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # -I drops the script dir from sys.path
-from harness_base import COMMON_USAGE_PATTERNS  # noqa: E402
+from harness_base import COMMON_USAGE_PATTERNS, USAGE_RESET_MAX  # noqa: E402
 from harness_base import (Adapter, READ_ONLY_GIT, _RULE_UNSAFE, _as_text, _block_text, _git_dir_spellings,  # noqa: E402,F401
                           _on, _one_line, _shell_spellings, _summarize_tool_args, _todo_summary)
 from pairs import EFFORTS  # noqa: E402
@@ -79,18 +79,17 @@ class ClaudeAdapter(Adapter):
 
     @classmethod
     def reset_time(cls, text, now, rate_event, overload_retry):
-        """The reset time from the latest rate_limit_info, else the message text, else (overloaded service only)
-        the retry delay."""
-        at = cls._event_reset(rate_event)
-        if at is not None:
-            return at
-        for rx, dated in ((cls._RESET_DAY, True), (cls._RESET_TIME, False)):
-            m = rx.search(text)
-            if m:
-                return cls._text_reset(m, dated, now)
-        if "overloaded_error" in text:
-            return now + overload_retry
-        return None
+        """The reset time from the latest rate_limit_info, else each "resets ..." form in the message text in turn,
+        else (overloaded service only) the retry delay. One that cannot be used (a stale event, "resets 13pm", a time
+        more than USAGE_RESET_MAX ahead) gives way to the next, since usage_limit would only throw it away."""
+        def candidates():
+            yield cls._event_reset(rate_event)
+            for rx, dated in ((cls._RESET_DAY, True), (cls._RESET_TIME, False)):
+                for m in rx.finditer(text):
+                    yield cls._text_reset(m, dated, now)
+            if "overloaded_error" in text.lower():  # matched without regard to case, as the usage patterns are
+                yield now + overload_retry
+        return next((at for at in candidates() if at is not None and now < at <= now + USAGE_RESET_MAX), None)
 
     @staticmethod
     def _event_reset(info):
@@ -123,16 +122,25 @@ class ClaudeAdapter(Adapter):
             here = datetime.fromtimestamp(now, tz)  # no zone: the machine's local time
             if dated:
                 mon, d = cls._MONTHS.index(day[0].lower()) + 1, int(day[1])
-                at = here.replace(month=mon, day=d, hour=hour, minute=minute, second=0, microsecond=0)
+                at = cls._ahead(here.replace(month=mon, day=d, hour=hour, minute=minute, second=0, microsecond=0),
+                                now)
                 if at.timestamp() <= now:
                     at = at.replace(year=at.year + 1)
             else:
-                at = here.replace(hour=hour, minute=minute, second=0, microsecond=0)
+                at = cls._ahead(here.replace(hour=hour, minute=minute, second=0, microsecond=0), now)
                 if at.timestamp() <= now:
                     at += timedelta(days=1)
             return at.timestamp()
         except Exception:  # an unknown zone, or a date that does not exist (Feb 30)
             return None
+
+    @staticmethod
+    def _ahead(at, now):
+        """at, or its second pass when the clocks go back and only that one is still ahead of now: replace() keeps
+        the fold of now, so at 02:50 summer time "2:15am" would be the past 02:15 summer time, not the 02:15 winter
+        time that comes 25 minutes later."""
+        later = at.replace(fold=1)
+        return later if at.timestamp() <= now < later.timestamp() else at
 
     NOISE_SUBTYPES = ("background_tasks_changed", "post_turn_summary", "api_retry")
     NOISE_PREFIXES = ("task_", "hook_")

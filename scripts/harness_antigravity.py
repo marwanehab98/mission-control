@@ -25,15 +25,17 @@ class AntigravityAdapter(Adapter):
 
     @classmethod
     def reset_time(cls, text, now, rate_event, overload_retry):
-        """The reset time from the delay in the message text, else (overloaded service only) the retry delay."""
-        m = cls._AFTER.search(text)
-        if m and any(m.groups()):
+        """The reset time from the delay in the message text, else (overloaded service only) the retry delay. A
+        "reset after" with no delay in it ("connection reset after error") is passed over for a later one."""
+        m = next((m for m in cls._AFTER.finditer(text) if any(m.groups())), None)
+        if m:
             h, mi, sec = m.groups()
             return now + int(h or 0) * 3600 + int(mi or 0) * 60 + float(sec or 0)
         m = cls._RETRY.search(text)
         if m:
             return now + float(m.group(1) or m.group(2))
-        return now + overload_retry if "overloaded_error" in text else None
+        # Matched without regard to case, as the usage patterns are.
+        return now + overload_retry if "overloaded_error" in text.lower() else None
     # A command run in an agy session is a descendant of the agy process (live 2026-11-26, 1.5.18, an interactive
     # session; a -p worker's too: common.py stops them through it). No variable is known to be set by agy for its
     # commands: ANTIGRAVITY_* and AGY_* are settings a user exports.
