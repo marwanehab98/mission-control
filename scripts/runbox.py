@@ -242,14 +242,17 @@ def read_driver(run_dir):
     return _read_json_object(Path(run_dir) / "driver.json")
 
 
-def _lock_held(lock):
-    """Whether anyone holds an exclusive flock on the file, probed as switch.lock_free does."""
+def lock_held(lock):
+    """Whether anyone holds an exclusive flock on the file (a driver, a loop script, a watch: common._FileLock). The
+    look is a shared flock, which only an exclusive one refuses: so commands that look at the same moment (wait
+    looks twice a second) never take each other for a holder, as two exclusive looks would."""
+    lock = Path(lock)
     if not lock.exists():
         return False
     try:
         with lock.open("a+", encoding="utf-8") as fh:
             try:
-                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(fh, fcntl.LOCK_SH | fcntl.LOCK_NB)
             except BlockingIOError:
                 return True
             fcntl.flock(fh, fcntl.LOCK_UN)
@@ -261,7 +264,7 @@ def _lock_held(lock):
 def driver_pid(run_dir):
     """The pid driver.json names while the run's driver lock is held, else None. Only the lock says that a driver is
     alive: the kernel releases it when the process dies, while the files stay."""
-    if not _lock_held(Path(run_dir) / ".driver.lock"):
+    if not lock_held(Path(run_dir) / ".driver.lock"):
         return None
     pid = (read_driver(run_dir) or {}).get("pid")
     return pid if type(pid) is int and pid > 0 else None

@@ -32,9 +32,11 @@ finished run as remove-impl + remove-docs do, an orphaned one by deleting its fo
 runs whose state.json is missing or unreadable (UNREADABLE) are never touched.
 
 list-runs prints `<topic> <state file>` for each run. A run whose driver is running (it holds the run's driver lock)
-has ` driver=<pid>` at the end of that line, and of its line in prune. prune --apply leaves such a run in place, even
-a finished or orphaned one, and prints:
+has ` driver=<pid>` at the end of that line, and of its line in prune. prune --apply leaves any run whose driver lock
+is held in place, even a finished or orphaned one, and also one held by a loop script run by itself or a driver that
+has not recorded itself yet (no driver=), and prints:
   RUNNING <topic> <docs folder> (its driver is running; stop it with autopilot.py pause)
+It holds that lock itself while it removes a run, so nothing starts on the run meanwhile.
 
 A topic (check-topic, init-docs) is a JIRA key or a slug: letters, digits, ".", "_" and "-", starting with a letter
 or digit, with no ".."; anything else is bad usage. init-docs leaves nothing behind when it fails: it removes the
@@ -53,7 +55,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # -I drops the script dir from sys.path
-from common import Run, _FileLock, git, read_meta, repo_key, run, tool, write_atomic  # noqa: E402
+from common import Done, Run, _FileLock, git, read_meta, repo_key, run, tool, write_atomic  # noqa: E402
 import runbox  # noqa: E402
 
 EXCLUDES = [
@@ -749,6 +751,16 @@ def _runs_under(root):
     return found
 
 
+def _take_run(run_dir):
+    """The run's driver lock, taken without waiting (as common.hold_run takes it), or None when something holds it."""
+    lock = _FileLock(Path(run_dir) / ".driver.lock", blocking=False)
+    try:
+        lock.__enter__()
+    except Done:
+        return None
+    return lock
+
+
 def cmd_prune(args):
     picked = [x for x in (args.main_checkout, args.workspace, args.all) if x]
     if len(picked) != 1:
@@ -782,19 +794,26 @@ def cmd_prune(args):
             print(f"{kind} {topic} {docs}{mark}")
             if not args.apply:
                 continue
-            if pid:  # removing the worktrees under a running driver would pull the run out from under its workers
+            # Removing the worktrees under a running driver or loop script would pull the run out from under its
+            # workers. The lock says one runs, with or without a driver.json naming it, and holding it while the run
+            # is removed keeps any from starting meanwhile.
+            held = _take_run(docs / ".mission")
+            if held is None:
                 print(f"RUNNING {topic} {docs} (its driver is running; stop it with autopilot.py pause)")
                 continue
-            if kind == "ORPHANED":
-                for sib in (docs, docs.with_name(f"{topic}-impl")):
-                    shutil.rmtree(sib, ignore_errors=True)
-                print(f"REMOVED {docs}")
-                continue
-            ns = argparse.Namespace(state=str(docs / ".mission" / "state.json"))
-            if cmd_remove_impl(ns) != 0 or cmd_remove_docs(ns) != 0:
-                failed = True
-            else:
-                print(f"REMOVED {docs}")
+            try:
+                if kind == "ORPHANED":
+                    for sib in (docs, docs.with_name(f"{topic}-impl")):
+                        shutil.rmtree(sib, ignore_errors=True)
+                    print(f"REMOVED {docs}")
+                    continue
+                ns = argparse.Namespace(state=str(docs / ".mission" / "state.json"))
+                if cmd_remove_impl(ns) != 0 or cmd_remove_docs(ns) != 0:
+                    failed = True
+                else:
+                    print(f"REMOVED {docs}")
+            finally:
+                held.__exit__(None, None, None)
         if args.apply and root.is_dir() and not any(root.iterdir()):
             root.rmdir()
     if not args.apply:

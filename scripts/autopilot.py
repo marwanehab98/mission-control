@@ -45,7 +45,8 @@ The last line of stdout is the status; earlier lines are notes. A path with a sp
           RUNNING                           --batch seconds after the first news (a line worth a turn, or a note of the
                                             driver's), or after --wait quiet seconds (0: no limit); during a usage wait,
                                             after WAIT_HOLD quiet seconds instead, with the time the limit resets
-          and, once no driver holds the run and everything it wrote is delivered:
+          and, once no driver holds the run and everything it wrote is delivered (what it said last before it
+          stopped comes as notes before these, with no batch to wait out):
           STOPPED pending                   a request no driver has read: start one
           STOPPED unattended | STOPPED limit
           IDLE                              it was paused, or what to do next is in what it wrote
@@ -353,6 +354,15 @@ def listen(state_path, generation, wait, batch):
             ending = [*said_by(items[:asked]), status_line(items[asked])]
             deliver(run_dir, generation, notes + ending, offset, items[asked]["n"])
             return
+        if free:
+            # Everything a driver that has ended wrote is in items, and they are all SAY: nothing more can follow them,
+            # so what it said last comes with its stop at once, not after a batch that would end with RUNNING.
+            status = stopped_status(state_path)
+            if driver_free(run_dir):  # no driver has started meanwhile, which would make that status wrong
+                notes = progress_notes(run_dir, lines, first, wait, woke, ended=True)
+                deliver(run_dir, generation, [*notes, *said_by(items), status], offset,
+                        items[-1]["n"] if items else None)
+                return
         if woke is not None and now - woke >= batch:
             notes = progress_notes(run_dir, lines, first, wait, woke)
             ending = [*said_by(items), "RUNNING"]
@@ -369,12 +379,6 @@ def listen(state_path, generation, wait, batch):
                 if reset:
                     notes.append(f"Waiting for the usage limit to reset at {reset}.")
                 deliver(run_dir, generation, [*notes, "RUNNING"], offset)
-                return
-        if free and not items:
-            status = stopped_status(state_path)
-            if driver_free(run_dir):  # no driver has started meanwhile, which would make that status wrong
-                notes = progress_notes(run_dir, lines, first, wait, woke, ended=True)
-                deliver(run_dir, generation, [*notes, status], offset)
                 return
         time.sleep(TICK)
 

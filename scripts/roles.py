@@ -26,7 +26,8 @@ continued on another harness finds that harness's last ones. A file without a `v
 `remembered` prints the ones this session can still use as menu lines, in that order,
 `N<TAB>director=<pair> safety=<pair> crew=<pair><TAB>Selection N<TAB><the picks in words>`, then a last line
 `N<TAB>new<TAB>New<TAB>...`. A selection with a pick the catalog no longer has, or that the OAuth rule above does
-not allow in this session, is left out (and stays in the file). Exit 1 with `NONE` when none is left.
+not allow in this session, is left out (and stays in the file). Exit 1 with `NONE` when none is left, and with
+`UNKNOWN session ?` (as `menu`) when that rule holds and the session's harness cannot be told.
 `save` puts a selection first in the picks file: one already there only moves up, nothing else changes; a new one
 is added, and beyond 3 of its set of harnesses the least recently used of that set is dropped. `to-state` copies the
 first selection, CREW_TOP and CATALOG into a state file.
@@ -355,7 +356,13 @@ def main(argv=None):
             print("\n".join(lines))
             return 1 if bad else 0
         elif a.cmd == "remembered":
-            found = usable_selections(a.roles, load_catalog(a.catalog), session_harness_name(a.session_harness))
+            catalog, sess = load_catalog(a.catalog), session_harness_name(a.session_harness)
+            if oauth_harnesses(catalog) and sess is None:
+                # Which selections the OAuth rule allows depends on the session's harness: say so, as menu does,
+                # rather than NONE, which would send the session to the menus without ever offering them.
+                print(f"UNKNOWN session ? {NO_SESSION}")
+                return 1
+            found = usable_selections(a.roles, catalog, sess)
             if not found:
                 print("NONE")
                 return 1

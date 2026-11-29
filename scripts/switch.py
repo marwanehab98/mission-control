@@ -19,14 +19,15 @@ Exit 64 bad usage
 What `apply` changes besides ROLE_DIRECTOR, ROLE_SAFETY, ROLE_CREW and CREW_TOP:
 - SWITCH_PROBE=yes: the new picks are to be test-launched before any other worker.
 - A usage wait ends, since the limit waited for was met on the picks before the switch: USAGE_WAIT_UNTIL,
-  USAGE_AUTO_RETRIES and LIMIT_RETRY are unset.
+  USAGE_AUTO_RETRIES and LIMIT_RETRY are unset, and so are the limit's reset time and step (USAGE_RESET, USAGE_STEP).
 - The picks file (ROLES_FILE): the new picks become its first selection (roles.py save_selection), so the next run
   offers them.
 - A changed Flight Director pick drops its conversation and everything that needs it (DIRECTOR_CONVERSATION_ID,
   OPEN_RELAY, OPEN_USAGE_PROMPT, LAST_DIRECTOR_OP, LAST_DIRECTOR_ARG, a LAST_DIRECTOR_RESULT that is not a settled
-  `RESULT`), resets JOB_RETRIES, and unsets STEP3_PROBED, so ground-crew jobs run on ROLE_DIRECTOR until
-  GROUND_CREW_PAIR has been checked against the new pick. The capsule communicator then starts the fallback Flight
-  Director (design phase) or sends the open job again (after plan approval), as when resuming a run.
+  `RESULT`), resets JOB_RETRIES and FALLBACKS (the old pick's losses in a row), and unsets STEP3_PROBED, so
+  ground-crew jobs run on ROLE_DIRECTOR until GROUND_CREW_PAIR has been checked against the new pick. The run's driver
+  then hands the next design-phase job, which has no conversation to go to, to a fallback Flight Director (job
+  resume), or sends the open job to a new Flight Director (after plan approval), as when resuming a run.
 - A design worker or finish worker waiting on a consult answer loses its conversation (DESIGN_ASK_CONV,
   FIN_ASK_CONV), so the answer goes to a fresh worker on the new pair; a preflight check not yet settled starts over
   (DESIGN_PHASE=start), so its pair is checked against the new Flight Director pick.
@@ -43,11 +44,10 @@ run_director.py) with SIGTERM: the call stops its worker and ends with `ERROR IN
 run again resumes it. State is left as the call left it. A run's driver (autopilot.py drive) is stopped the same
 way: it stops its worker and records reason `paused`, and autopilot.py start carries the run on.
 Exit 0  STOPPED <pid>     the call was stopped
-Exit 0  IDLE              no call is running on this run
+Exit 0  IDLE              no call is running on this run, or the call ended of itself before it was signalled
 Exit 2  ERROR STILL_RUNNING <pid>   the call did not end within the wait
 """
 import argparse
-import fcntl
 import json
 import os
 import signal
@@ -56,6 +56,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # -I drops the script dir from sys.path
+import runbox  # noqa: E402
 from common import ERROR, Done, Run, _pid_command, drive  # noqa: E402
 from harnesses import top_effort  # noqa: E402
 from pairs import parse_pair  # noqa: E402
@@ -84,10 +85,14 @@ def apply(r, new, events, session_harness=None):
     crew = parse_pair(new["crew"])
     kv = {f"ROLE_{x.upper()}": new[x] for x in changed}
     kv["CREW_TOP"] = top_effort(catalog, crew.harness, crew.model)
-    kv.update(SWITCH_PROBE="yes", USAGE_WAIT_UNTIL=None, USAGE_AUTO_RETRIES=None, LIMIT_RETRY=None)
+    # The limit was met on the old picks: its reset time is not the new ones' (a "wait" reply to a usage prompt still
+    # open would wait for it), and the step it stopped is no longer stopped by a usage limit (run_task.interrupted_why).
+    kv.update(SWITCH_PROBE="yes", USAGE_WAIT_UNTIL=None, USAGE_AUTO_RETRIES=None, LIMIT_RETRY=None, USAGE_RESET=None,
+              USAGE_STEP=None)
     if "director" in changed:
+        # FALLBACKS counts the old pick's losses: the new pick gets its own before the user is asked.
         kv.update(DIRECTOR_CONVERSATION_ID=None, OPEN_RELAY=None, OPEN_USAGE_PROMPT=None, LAST_DIRECTOR_OP=None,
-                  LAST_DIRECTOR_ARG=None, JOB_RETRIES=0, STEP3_PROBED=None)
+                  LAST_DIRECTOR_ARG=None, JOB_RETRIES=0, FALLBACKS=0, STEP3_PROBED=None)
         if not str(r.get("LAST_DIRECTOR_RESULT", "")).startswith("RESULT "):
             kv["LAST_DIRECTOR_RESULT"] = None
         preflight = str(r.get("DESIGN_NEED", "")).startswith("preflight-check")
@@ -125,15 +130,7 @@ def remember(r, new):
 
 def lock_free(lock):
     """Whether no call holds the run's driver lock (common.drive)."""
-    if not lock.exists():
-        return True
-    with lock.open("a+", encoding="utf-8") as fh:
-        try:
-            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return False
-        fcntl.flock(fh, fcntl.LOCK_UN)
-    return True
+    return not runbox.lock_held(lock)
 
 
 def pause(state_path, wait=PAUSE_WAIT):
@@ -145,12 +142,15 @@ def pause(state_path, wait=PAUSE_WAIT):
         pid = int(json.loads((run_dir / ".call").read_text(encoding="utf-8")).get("pid"))
     except (OSError, ValueError, TypeError):
         return ERROR, "ERROR NO_CALL_RECORD a script holds the run, but .call does not name it"
-    # Only a mission-control script is signalled, so a reused pid is never stopped.
+    # Only a mission-control script is signalled, so a reused pid is never stopped. A call that ends of itself after
+    # the look at the lock leaves a pid that names nothing by then: the run is as paused as one nobody held.
     if not any(name in _pid_command(pid) for name in SCRIPTS):
-        return ERROR, f"ERROR NOT_A_RUN_SCRIPT pid={pid}"
+        return (0, "IDLE") if lock_free(lock) else (ERROR, f"ERROR NOT_A_RUN_SCRIPT pid={pid}")
     try:
         os.kill(pid, signal.SIGTERM)
-    except (ProcessLookupError, PermissionError) as e:
+    except ProcessLookupError as e:
+        return (0, "IDLE") if lock_free(lock) else (ERROR, f"ERROR SIGNAL pid={pid} {e}")
+    except PermissionError as e:
         return ERROR, f"ERROR SIGNAL pid={pid} {e}"
     end = time.monotonic() + wait
     while time.monotonic() < end:
