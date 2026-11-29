@@ -1051,6 +1051,72 @@ class AnswersAndNotices(HandedOverBase):
         self.assertEqual((acknowledged["resume"], acknowledged["prompt"].split()[0], routed),
                          ("dir_1", "SHOWN.", ["RESULT: COMMITTED"]), self.output)
 
+    def test_a_notice_whose_acknowledgement_is_held_back_is_acknowledged_on_the_next_start(self):
+        # The reply that led to the notice was the retry of a limited call, and the switch is off: the acknowledgement
+        # is held back by the stop that follows the retry, and must still reach the conversation once continued.
+        self.set_state(PHASE="design", STEP="2 design", DIRECTOR_CONVERSATION_ID="dir_1", DIRECTOR_KEEP_OPEN="yes",
+                       LAST_JOB="start", AFTER_LIMIT="stop")
+        reply, note = self.relay / "001-from-user.md", self.relay / "002-notice.md"
+        reply.write_text("Approach A\n", encoding="utf-8")
+        note.write_text("A notice.\n", encoding="utf-8")
+        runbox.emit(self.run_dir, "RELAY", str(self.relay / "001-to-user.md"))
+        self.answer("reply-file", str(reply))
+        self.claude(OVERLOADED)
+        self.paused_as_it_waits()
+        runbox.request(self.run_dir, "attach", session="another")
+        self.claude({"do": "response", "text": f"RESULT: NOTIFY {note}\n", "session_id": "dir_1"})
+        self.drive_bounded()
+        self.assert_stopped("limit")
+        self.assertEqual((len(self.claude_calls()), self.st("LAST_DIRECTOR_RESULT").split()[0]), (2, "NOTIFY"),
+                         self.output)
+        routed = []
+
+        def result(d, saved):
+            routed.append(Path(saved).read_text(encoding="utf-8").splitlines()[0])
+            raise driver.Stop("done")
+
+        runbox.beat(self.run_dir)
+        self.claude("ok", {"do": "response", "text": "RESULT: COMMITTED\n", "session_id": "dir_1"})
+        with unittest.mock.patch.object(stations, "director_result", result):
+            self.drive_bounded()
+        self.assert_stopped("done")
+        acknowledged = [c for c in self.claude_calls() if c["prompt"].startswith("SHOWN.")]
+        self.assertEqual(([c["resume"] for c in acknowledged], routed), (["dir_1"], ["RESULT: COMMITTED"]),
+                         self.output)
+
+    def test_a_relay_answer_held_back_at_its_launch_reaches_the_flight_director_on_the_next_start(self):
+        # The owed test launch before the reply meets a limit, and its retry leaves the stop that follows a limit due:
+        # the reply is not sent, and the next start must send it, not take the relay as answered and resume the job
+        # without it.
+        self.set_state(PHASE="design", STEP="2 design", DIRECTOR_CONVERSATION_ID="dir_1", DIRECTOR_KEEP_OPEN="yes",
+                       DIRECTOR_PAIR=PAIR, LAST_JOB="start", LAST_JOB_INPUT="none", AFTER_LIMIT="stop")
+        reply, relay = self.relay / "001-from-user.md", self.relay / "001-to-user.md"
+        reply.write_text("Approach A\n", encoding="utf-8")
+        relay.write_text("Which?\n", encoding="utf-8")
+        runbox.emit(self.run_dir, "RELAY", str(relay))
+        self.set_state(OPEN_RELAY=str(relay))
+        self.answer("reply-file", str(reply))
+        self.attach_after_an_update()
+        self.claude(OVERLOADED, "ok")
+        self.drive_bounded()
+        self.assert_stopped("limit")
+        self.assertEqual(len(self.claude_calls()), 2, self.output)
+        routed = []
+
+        def result(d, saved):
+            routed.append(Path(saved).read_text(encoding="utf-8").splitlines()[0])
+            raise driver.Stop("done")
+
+        runbox.beat(self.run_dir)
+        self.claude({"do": "response", "text": "RESULT: COMMITTED\n", "session_id": "dir_1"})
+        with unittest.mock.patch.object(stations, "director_result", result):
+            self.drive_bounded()
+        self.assert_stopped("done")
+        replied = self.claude_calls()[-1]
+        self.assertEqual((len(self.claude_calls()), replied["resume"], routed), (3, "dir_1", ["RESULT: COMMITTED"]),
+                         self.output)
+        self.assertIn("Approach A", replied["prompt"])
+
     def test_a_set_up_job_is_not_held_back_so_its_failure_is_counted_once(self):
         # Held back, the set-up would run again from item 2, and its baseline would count the second failure twice.
         manifest = self.commit_plan(VERIFY_1="false")

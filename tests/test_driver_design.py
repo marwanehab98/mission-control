@@ -466,6 +466,29 @@ class InterruptedDirector(DesignBase):
         self.drive()
         self.assertEqual(self.stopped(), ("stopped", "needs-user"), self.output)
 
+    def test_a_reply_a_driver_was_stopped_delivering_is_delivered_again(self):
+        # The Flight Director had not answered the reply when its driver was paused or killed: the next driver must
+        # send the reply again, not take the relay as answered and resume the job without it.
+        for n, how in enumerate(("paused", "killed")):
+            with self.subTest(how):
+                if n:
+                    self.doCleanups()
+                    self.setUp()
+                relay = self.relay_file()
+                self.interrupted(OPEN_RELAY=str(relay))
+                runbox.emit(self.run_dir, "RELAY", str(relay))
+                self.answer("reply-file", str(self.relay_file("001-from-user.md", "Approach A\n")))
+                self.behave({"do": "script", "session_id": "dir_1", "steps": [
+                    {"event": {"event": "init", "conversation_id": "dir_1", "init": {}}}, {"sleep": 60}]})
+                proc = self.drive_process()
+                self.wait_until(lambda: "init conv=dir_1\n" in self.progress(), "the reply's worker")
+                time.sleep(0.2)
+                proc.terminate() if how == "paused" else proc.kill()
+                proc.wait(timeout=20)
+                self.run_to_a_relay("dir_1")
+                self.assertEqual(self.made(), [("reply", "dir_1"), ("reply", "dir_1")], self.output)
+                self.assertIn("Approach A", self.calls()[1]["prompt"])
+
     def test_interrupted_design_director_is_resumed_in_its_conversation(self):
         self.set_state(STEP="1 probe")
         self.behave({"do": "script", "session_id": "dir_1", "steps": [
