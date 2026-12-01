@@ -11,10 +11,12 @@ Usage:
 `detect` runs harness CLI commands and writes a catalog:
   {"detected_at": iso, "harnesses": {name: {binary, version, styles, models,
    skills: {name: folder}, plugins: [enabled], mcp: {name: ok}, broken: null|str, read_sandbox: bool,
-   auth: "oauth"|"api-key"|"cloud", auth_why: str, skill_dirs: [folder], plugin_cmd: str, mcp_cmd: str}}}
+   auth: "oauth"|"api-key"|"cloud", auth_why: str, cross_harness_oauth: bool, terms: {url, note},
+   skill_dirs: [folder], plugin_cmd: str, mcp_cmd: str}}}
 skill_dirs, plugin_cmd and mcp_cmd say where a missing requirement belongs (roles.py check prints them).
-auth is how the harness is signed in, and auth_why what showed it; while any harness is "oauth", roles.py keeps
-every role on the harness of the session that runs the mission.
+auth is how the harness is signed in, and auth_why what showed it. cross_harness_oauth says whether the harness's
+terms let another harness's session run it as a worker on an OAuth sign-in, and terms where they say so; roles.py
+warns about a pick on an "oauth" harness that does not allow it from another harness's session.
 A harness whose binary is missing is left out; one whose model list parses empty is
 recorded with `broken` set to the start of the raw output.
 `args --state` reads CATALOG and the LAUNCH_STYLE_ keys from a run's state file; `args --catalog` (before
@@ -171,6 +173,7 @@ def detect(runner, home, env=None):
             "styles": list(a.styles), "models": models, "skills": a.skills(), "plugins": a.plugins(),
             "mcp": a.mcp(), "broken": a.broken_reason() or (None if models else (a.raw_models()[:400] or "no output")),
             "read_sandbox": a.read_sandbox(), "auth": auth, "auth_why": auth_why,
+            "cross_harness_oauth": a.cross_harness_oauth is True, "terms": {"url": a.terms_url, "note": a.terms_note},
             "skill_dirs": [str(d) for d in a.user_skill_dirs()],
             "plugin_cmd": f"{a.binary} plugin list", "mcp_cmd": f"{a.binary} mcp list",
         }

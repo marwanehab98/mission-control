@@ -20,6 +20,9 @@ class ClaudeAdapter(Adapter):
     # variables. The variables also cover an install whose process is named after its runtime (node).
     session_procs = ("claude",)
     session_env = ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT")
+    cross_harness_oauth = False
+    terms_url = "https://www.anthropic.com/legal/consumer-terms"
+    terms_note = "Claude consumer subscription terms do not allow another harness to drive it"
     env_keep = (r"^ANTHROPIC_", r"^CLAUDE_", r"^CLAUDECODE$")
     provider_env = (("CLAUDE_CODE_USE_BEDROCK", r"^AWS_"),
                     ("CLAUDE_CODE_USE_VERTEX", r"^(GOOGLE_|GCLOUD_|CLOUDSDK_|CLOUD_ML_|VERTEX_)"),

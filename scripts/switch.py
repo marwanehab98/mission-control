@@ -2,17 +2,19 @@
 
 Usage:
   python3 -I switch.py --state <RUN_DIR>/state.json apply --director P --safety P --crew P [--session-harness H]
+      [--accept-tos-warning H ...]
   python3 -I switch.py --state <file> pause
 
 `apply` replaces the run's ROLE_* picks with the three given pairs (a role that keeps its pick is given its
 current pair). It checks them as `roles.py check` does, against the run's CATALOG (run `harnesses.py detect`
-into it first), and refuses while another script runs on the run (ERROR RUN_BUSY). While a harness is signed in
-with OAuth, every pick must be on the harness of the session that runs this command (detected from the environment,
-or --session-harness), so a run moves to another harness by being continued from a session of that harness.
+into it first), and refuses while another script runs on the run (ERROR RUN_BUSY). A pick that roles.py check
+warns about (a harness on OAuth whose terms do not let the harness of the session that runs this command drive it;
+the session is detected from the environment, or --session-harness) is refused unless --accept-tos-warning names
+its harness, which the capsule communicator passes only once the user said to go on.
 Earlier lines are events; the last line of stdout is the status:
 Exit 0  SWITCHED <role> <old> -> <new>[; <role> ...]   the picks are changed
 Exit 0  UNCHANGED                                      the three pairs are the run's picks already
-Exit 1  REJECTED <n> problem(s); the run keeps its picks    earlier lines are the UNKNOWN / MISSING lines
+Exit 1  REJECTED <n> problem(s); the run keeps its picks    earlier lines are the UNKNOWN / MISSING / WARN lines
 Exit 2  ERROR <what>
 Exit 64 bad usage
 
@@ -73,13 +75,14 @@ PAUSE_WAIT = 60  # seconds a stopped call gets to stop its worker and release th
 CALL_RECORD_WAIT = 2.0  # seconds a call that has just taken the lock gets to record itself in .call
 
 
-def apply(r, new, events, session_harness=None):
+def apply(r, new, events, session_harness=None, accept_tos=()):
     r.require_new_format()
     catalog = json.loads(Path(r.need("CATALOG")).read_text(encoding="utf-8"))
     jira = r.get("JIRA_KEY", "none") not in ("", "none")
-    lines, _ = check(catalog, jira, new, mode=r.get("RUN_MODE") or "full", session_harness=session_harness)
+    lines, _ = check(catalog, jira, new, mode=r.get("RUN_MODE") or "full", session_harness=session_harness,
+                     accept_tos=accept_tos)
     # The session's own line is the capsule communicator's to act on (roles.py check); here only the roles count.
-    bad = [l for l in lines if l.split()[0] in ("UNKNOWN", "MISSING") and l.split()[1] in ROLES]
+    bad = [l for l in lines if l.split()[0] in ("UNKNOWN", "MISSING", "WARN") and l.split()[1] in ROLES]
     if bad:
         events.extend(bad)
         raise Done(REJECTED, f"REJECTED {len(bad)} problem(s); the run keeps its picks")
@@ -207,6 +210,7 @@ def main(argv=None):
     for role in ROLES:
         a.add_argument(f"--{role}", required=True)
     a.add_argument("--session-harness")
+    a.add_argument("--accept-tos-warning", action="append", default=[], metavar="HARNESS")
     sub.add_parser("pause")
     try:
         ns = ap.parse_args(argv)
@@ -217,7 +221,7 @@ def main(argv=None):
         print(line)
         return code
     return drive(ns.state, lambda events: apply(Run(ns.state), {x: getattr(ns, x) for x in ROLES}, events,
-                                                ns.session_harness))
+                                                ns.session_harness, ns.accept_tos_warning))
 
 
 if __name__ == "__main__":

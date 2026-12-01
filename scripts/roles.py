@@ -3,35 +3,39 @@
 Usage:
   python3 -I roles.py menu --catalog C [--session-harness H] [--harness H [--model M]]
   python3 -I roles.py check --catalog C --jira yes|no --director P --safety P --crew P [--mode full|launch-plan]
-      [--session-harness H]
-  python3 -I roles.py remembered --roles F --catalog C [--session-harness H]
+      [--session-harness H] [--accept-tos-warning H ...]
+  python3 -I roles.py remembered --roles F --catalog C
   python3 -I roles.py save --roles F --director P --safety P --crew P
   python3 -I roles.py to-state --roles F --state S --catalog C
 
 `menu` prints `N<TAB>value<TAB>label` lines (harnesses, then that harness's models, then a
 model's efforts); a harness line ends with `<TAB>subtitle` (its version); broken harnesses follow as
-`BROKEN <name>: <reason>`. While any harness is signed in with OAuth (catalog `auth`), every role runs on the
-harness of the session that runs the mission (harnesses.py session_evidence, or --session-harness): the harness
-menu then lists only that one, followed by a `LOCKED <harness>: <reason>` line when it left another one out. A
-session whose harness cannot be told is `UNKNOWN session`: run the command again with --session-harness.
+`BROKEN <name>: <reason>`, then, when the session's harness is known (harnesses.py session_evidence, or
+--session-harness), `WARN <name>: <reason>` for each harness a pick on would warn (below).
+The terms warning: a pick on a harness other than the session's, signed in with OAuth (catalog `auth`), whose terms
+do not let another harness drive it (catalog `cross_harness_oauth` not true, from its adapter) warns. Only the
+worker's harness counts, never the session's own, and the user decides whether to go on.
 `check` verifies the capsule communicator session's required skills on the session harness plus each of the 3
-worker roles (`director`, `safety`, `crew`), printing one `OK`, `UNKNOWN`, or `MISSING` line per finding.
+worker roles (`director`, `safety`, `crew`), printing one `OK`, `UNKNOWN`, `MISSING` or `WARN` line per finding.
 A crew pick equal to the flight director pick is UNKNOWN: the flight director never implements first.
-So is any pick on another harness than the session's while any harness is signed in with OAuth.
+A pick that warns is `WARN <role> <pair> <reason>` and not OK, unless --accept-tos-warning names its harness (the
+user said to go on): it is then OK, followed by `NOTE <role> <pair> runs despite: <reason>`. A session whose harness
+cannot be told is `UNKNOWN session ?` (run the command again with --session-harness), and a pick that would warn
+from another harness's session then warns too. A warning never hides a MISSING line.
 A NOTE follows when director and crew share harness and model, and another when the director is then
-a lower effort than the crew (the ladder's last rung would be weaker). Exit 1 on UNKNOWN/MISSING.
+a lower effort than the crew (the ladder's last rung would be weaker), and one for each harness that warned whose
+OAuth sign-in was only assumed. Exit 1 on UNKNOWN/MISSING, else 2 on a WARN, else 0.
 The picks file (version 2) keeps selections (a selection is the three picks of one run), most recently used first:
 the last 3 of each set of harnesses a selection uses (its three picks on one harness, or on a mix of them), so a run
 continued on another harness finds that harness's last ones. A file without a `version` is read the same way.
 `remembered` prints the ones this session can still use as menu lines, in that order,
 `N<TAB>director=<pair> safety=<pair> crew=<pair><TAB>Selection N<TAB><the picks in words>`, then a last line
-`N<TAB>new<TAB>New<TAB>...`. A selection with a pick the catalog no longer has, or that the OAuth rule above does
-not allow in this session, is left out (and stays in the file). Exit 1 with `NONE` when none is left, and with
-`UNKNOWN session ?` (as `menu`) when that rule holds and the session's harness cannot be told.
+`N<TAB>new<TAB>New<TAB>...`. A selection with a pick the catalog no longer has is left out (and stays in the
+file); one that would warn is offered, and check warns about it. Exit 1 with `NONE` when none is left.
 `save` puts a selection first in the picks file: one already there only moves up, nothing else changes; a new one
 is added, and beyond 3 of its set of harnesses the least recently used of that set is dropped. `to-state` copies the
 first selection, CREW_TOP and CATALOG into a state file.
-Exit 0 ok. Exit 1 findings or bad input. Exit 64 bad usage.
+Exit 0 ok. Exit 1 findings or bad input. Exit 2 (check) only warnings the user has not accepted. Exit 64 bad usage.
 """
 import argparse
 import collections
@@ -83,13 +87,17 @@ def unknown_why(catalog, pair):
     return f"model {pair.model} not detected in {pair.harness}; use one of {' '.join(m['model'] for m in h['models'])}"
 
 
-def oauth_harnesses(catalog):
-    """The usable harnesses signed in with OAuth; any one of them keeps every role on the session's harness."""
-    return [n for n, h in catalog["harnesses"].items() if not h.get("broken") and h.get("auth") == "oauth"]
+def warns_from_elsewhere(h):
+    """True when a usable harness is signed in with OAuth and its terms do not let another harness drive it (a
+    catalog from before terms were recorded does not say they do)."""
+    return not h.get("broken") and h.get("auth") == "oauth" and h.get("cross_harness_oauth") is not True
 
 
-def oauth_reason(names):
-    return f"{' and '.join(names)} {'is' if len(names) == 1 else 'are'} signed in with OAuth"
+def terms_text(name, h):
+    """The harness's own line about its terms, with their link."""
+    terms = h.get("terms") if isinstance(h.get("terms"), dict) else {}
+    note = terms.get("note") or f"{name} does not declare that its terms allow another harness to drive it"
+    return f"{note} ({terms['url']})" if terms.get("url") else note
 
 
 def has_atlassian(h):
@@ -115,22 +123,23 @@ def session_harness_name(override=None):
     return override or detect_session_harness()
 
 
-def lock_why(catalog, pair, sess_name):
-    """Why the OAuth rule refuses pair for a role, or None: with a usable harness signed in with OAuth, every role
-    runs on the session's harness."""
-    oauth = oauth_harnesses(catalog)
-    if not oauth or pair.harness == sess_name:
+def tos_warning(catalog, pair, sess_name):
+    """Why a pick on pair warns (the module docstring's terms warning), or None. A session whose harness cannot be
+    told may be another harness's, so the pick warns then too: switch.py apply never sees the session's own line."""
+    h = catalog["harnesses"].get(pair.harness)
+    if h is None or pair.harness == sess_name or not warns_from_elsewhere(h):
         return None
     if sess_name is None:
-        return f"cannot be checked: {oauth_reason(oauth)}, so every role runs on the session's harness, and I {NO_SESSION}"
-    return (f"is not on this session's harness ({sess_name}), and {oauth_reason(oauth)}, so every role runs on the "
-            f"session's harness; pick it on {sess_name}")
+        return (f"cannot tell this session's harness, so it may be another harness driving {pair.harness}, which is "
+                f"signed in with OAuth: {terms_text(pair.harness, h)}")
+    return (f"is on {pair.harness}, signed in with OAuth, and this {sess_name} session would drive it as a worker: "
+            f"{terms_text(pair.harness, h)}")
 
 
-def check(catalog, jira, picks, mode="full", session_harness=None):
+def check(catalog, jira, picks, mode="full", session_harness=None, accept_tos=()):
     session_req = EXECUTE_SESSION_REQUIRES if mode == "launch-plan" else SESSION_REQUIRES
     role_reqs = EXECUTE_REQUIRES if mode == "launch-plan" else REQUIRES
-    lines, bad = [], False
+    lines, bad, warned = [], False, []
     sess_name = session_harness_name(session_harness)
     sess_h = catalog["harnesses"].get(sess_name)
     if sess_name is None:
@@ -162,7 +171,6 @@ def check(catalog, jira, picks, mode="full", session_harness=None):
         why = unknown_why(catalog, pair)
         if not why and role == "crew" and pair == d:
             why = "is the flight director pick, which never implements first; pick another effort or model"
-        why = why or lock_why(catalog, pair, sess_name)
         if why:
             lines.append(f"UNKNOWN {role} {text} {why}")
             bad = True
@@ -174,11 +182,17 @@ def check(catalog, jira, picks, mode="full", session_harness=None):
         for item in missing:
             lines.append(f"MISSING {role} {text} {item} in {pair.harness}{where(h, item)}")
         bad = bad or bool(missing)
-        if not missing:
+        warn = tos_warning(catalog, pair, sess_name)
+        accepted = warn and pair.harness in accept_tos
+        if warn and pair.harness not in warned:
+            warned.append(pair.harness)
+        if not missing and (not warn or accepted):
             lines.append(f"OK {role} {text}")
-    # A sign-in that nothing settled is treated as OAuth, the stricter rule (harnesses.py), and any usable harness on
-    # OAuth locks every role to the session's harness, picked or not; say so for each, so the user can correct it.
-    for name in oauth_harnesses(catalog):
+        if warn:
+            lines.append(f"NOTE {role} {text} runs despite: {warn}" if accepted else f"WARN {role} {text} {warn}")
+    # A sign-in that nothing settled is treated as OAuth (harnesses.py): say so for each harness that warned,
+    # accepted or not, so the user can correct it.
+    for name in warned:
         why = str(catalog["harnesses"][name].get("auth_why") or "")
         if why.startswith("assumed:"):
             lines.append(f"NOTE {name} sign-in was assumed to be OAuth: {why}")
@@ -212,17 +226,11 @@ def menu(catalog, harness, model, session_harness=None):
     if harness is None:
         usable = {n: h for n, h in catalog["harnesses"].items() if not h.get("broken")}
         broken = [f"BROKEN {n}: {h['broken']}" for n, h in catalog["harnesses"].items() if h.get("broken")]
-        oauth = oauth_harnesses(catalog)
-        if oauth:
-            sess = session_harness_name(session_harness)
-            if sess is None:
-                raise MenuError(f"UNKNOWN session ? {NO_SESSION}")
-            if sess not in usable:
-                raise MenuError(f"UNKNOWN session harness {sess} (usable: {', '.join(usable)}); {oauth_reason(oauth)}, "
-                                "so every role runs on the session's harness")
-            if len(usable) > 1:
-                broken.append(f"LOCKED {sess}: {oauth_reason(oauth)}, so every role runs on this session's harness")
-            usable = {sess: usable[sess]}
+        # Which harnesses warn depends on the session's: one it cannot tell gets no WARN line here, and check warns.
+        sess = session_harness_name(session_harness)
+        if sess is not None:
+            broken += [f"WARN {n}: signed in with OAuth, and this {sess} session would drive it as a worker: "
+                       f"{terms_text(n, h)}" for n, h in usable.items() if n != sess and warns_from_elsewhere(h)]
         rows = [harness_row(n, h) for n, h in usable.items()]
     else:
         h = catalog["harnesses"].get(harness)
@@ -294,11 +302,11 @@ def save_selection(path, picks):
         write_atomic(path, json.dumps(data, indent=1) + "\n")
 
 
-def usable_selections(path, catalog, sess_name):
-    """The saved selections whose three picks the catalog has and the OAuth rule allows in this session."""
+def usable_selections(path, catalog):
+    """The saved selections whose three picks the catalog has."""
     def ok(text):
         p = parse_pair_or_none(text)
-        return p is not None and not unknown_why(catalog, p) and not lock_why(catalog, p, sess_name)
+        return p is not None and not unknown_why(catalog, p)
     try:
         found = read_selections(path) if Path(path).is_file() else []
     except (OSError, ValueError):
@@ -324,11 +332,12 @@ def main(argv=None):
     c.add_argument("--jira", required=True, choices=["yes", "no"])
     c.add_argument("--mode", choices=["full", "launch-plan"], default="full")
     c.add_argument("--session-harness")
+    c.add_argument("--accept-tos-warning", action="append", default=[], metavar="HARNESS")
     add_picks(c)
     r = sub.add_parser("remembered")
     r.add_argument("--roles", required=True)
     r.add_argument("--catalog", required=True)
-    r.add_argument("--session-harness")
+    r.add_argument("--session-harness")  # accepted and unused: an older setup passed it
     s = sub.add_parser("save")
     s.add_argument("--roles", required=True)
     add_picks(s)
@@ -352,17 +361,11 @@ def main(argv=None):
                 return 1
         elif a.cmd == "check":
             lines, bad = check(load_catalog(a.catalog), a.jira == "yes", {x: getattr(a, x) for x in ROLES},
-                               mode=a.mode, session_harness=a.session_harness)
+                               mode=a.mode, session_harness=a.session_harness, accept_tos=a.accept_tos_warning)
             print("\n".join(lines))
-            return 1 if bad else 0
+            return 1 if bad else 2 if any(x.startswith("WARN ") for x in lines) else 0
         elif a.cmd == "remembered":
-            catalog, sess = load_catalog(a.catalog), session_harness_name(a.session_harness)
-            if oauth_harnesses(catalog) and sess is None:
-                # Which selections the OAuth rule allows depends on the session's harness: say so, as menu does,
-                # rather than NONE, which would send the session to the menus without ever offering them.
-                print(f"UNKNOWN session ? {NO_SESSION}")
-                return 1
-            found = usable_selections(a.roles, catalog, sess)
+            found = usable_selections(a.roles, load_catalog(a.catalog))
             if not found:
                 print("NONE")
                 return 1

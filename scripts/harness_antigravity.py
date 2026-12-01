@@ -44,6 +44,12 @@ class AntigravityAdapter(Adapter):
     # terminal runs under it too.
     session_procs = ("agy",)
     session_env = ("ANTIGRAVITY_AGENT", "ANTIGRAVITY_CONVERSATION_ID")
+    # Antigravity Additional Terms §6 (read 2026-12-01): running the unmodified harness through supported interfaces
+    # is permitted, among them the CLI in headless mode and calling it as a tool or subagent from another harness.
+    cross_harness_oauth = True
+    terms_url = "https://antigravity.google/terms/"
+    terms_note = ("Antigravity terms (section 6) allow the unmodified agy CLI to run headless as a tool or subagent "
+                  "of another harness")
     env_keep = (r"^GEMINI_", r"^ANTIGRAVITY_", r"^AGY_", r"^GOOGLE_CLOUD_PROJECT$", r"^GOOGLE_API_KEY$", r"^GOOGLE_GENAI_")
     provider_env = (("AGY_ADC_AUTH", r"^(GOOGLE_|GCLOUD_|CLOUDSDK_)"),)
     cumulative_usage = True  # live run 2026-11-23: a resumed turn reported turns=2 and the first turn's tokens too

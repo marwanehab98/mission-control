@@ -156,6 +156,13 @@ class Adapter:
     styles = []
     version_cmd = ["--version"]
     auth_cmd = None  # the command that reports how the CLI is signed in, for a CLI that has one
+    # Whether this harness's terms let another harness's session run it as a worker while it is signed in with OAuth
+    # (auth "oauth"): True or False, declared by every adapter (tests/test_harness_contract.py). roles.py warns about
+    # a pick that needs it and is not True, and the user decides whether to go on. terms_url and terms_note are the
+    # terms and the one line about them that the warning quotes.
+    cross_harness_oauth = None
+    terms_url = ""
+    terms_note = ""
     # What marks a session of this harness, for session_evidence: the executable names of its CLI as an ancestor
     # process, and the variables the CLI itself sets for the commands it runs (never ones a user sets to configure
     # it, which are there in any shell).
@@ -191,7 +198,7 @@ class Adapter:
         """(how, why): how this harness is signed in, from what its workers will get, and what showed it. how is
         "oauth" (an account sign-in, such as a subscription), "api-key", or "cloud" (a cloud provider's
         credentials); the catalog records both (auth, auth_why). When nothing settles it, the answer is "oauth",
-        the one roles.py restricts, and why says that it was assumed."""
+        the one roles.py may warn about, and why says that it was assumed."""
         raise NotImplementedError
 
     def auth(self):
