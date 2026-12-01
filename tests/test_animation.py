@@ -214,7 +214,59 @@ class Engine(unittest.TestCase):
                 fh.write("\n".join(lines[cut:cut + 3]) + "\npartial line without newline")
             for _ in range(30):
                 d.step()
-            self.assertIn("(03)", d.engine.caption)
+            self.assertIn("Task 3/5 (03)", d.engine.caption)   # queue.txt holds what is left, after what is done
+
+    def test_tasks_are_numbered_in_the_plans_order_when_the_deck_starts_mid_run(self):
+        # A deck that starts while task 03 runs (a run continued after a stop, say) finds 03 04 05 in queue.txt;
+        # the plan in state.json's TASKS still numbers 03 third, even before the log has named 01 and 02.
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "progress.log"
+            lines = [ln for ln in sample_lines() if ln.split(" ", 3)[2:3] not in (["01"], ["02"])]
+            cut = next(i for i, ln in enumerate(lines) if "03 merged" in ln)
+            log.write_text("\n".join(lines[:cut]) + "\n", encoding="utf-8")
+            (Path(tmp) / "queue.txt").write_text("03 04 05\n", encoding="utf-8")
+            (Path(tmp) / "state.json").write_text('{"TASKS": "01 02 03 04 05"}', encoding="utf-8")
+            d = play.Driver(self.ns(follow=str(log)))
+            self.assertEqual(d.engine.label("03"), "Task 3/5 (03)")
+            self.assertEqual(d.engine.label("05"), "Task 5/5 (05)")
+
+    def test_a_replans_tasks_take_the_replaced_tasks_place_in_the_numbering(self):
+        e = engine.Engine(task_ids=["01", "02", "03", "02b"])     # 02b already read from queue.txt
+        lines = sample_lines()
+        e.fast_forward(cues.parse_lines(lines[:next(i for i, ln in enumerate(lines) if "02 merged" in ln)]))
+        e.fast_forward([cues.parse_line("10:00:01 [progress] 02 replanned into 02a 02b from " + "a" * 40)])
+        self.assertEqual([e.label(t) for t in ("01", "02a", "02b", "03")],
+                         ["Task 1/4 (01)", "Task 2/4 (02a)", "Task 3/4 (02b)", "Task 4/4 (03)"])
+
+    def test_a_replay_keeps_a_replans_tasks_where_the_logs_order_put_them(self):
+        # A replay starts from the log's own order (cues.task_ids), which already has 02a 02b where 02 was; 02 is
+        # only appended when its first line plays, after 03, and its replan must not move 02a 02b after it.
+        lines = sample_lines()
+        cut = next(i for i, ln in enumerate(lines) if "02 merged" in ln)
+        replanned = "10:43:00 [progress] 02 replanned into 02a 02b from " + "a" * 40
+        log = lines[:cut] + [replanned] + [ln for ln in lines[cut + 1:] if " 02 " not in ln]
+        e = engine.Engine(task_ids=play.known_ids(log))
+        e.fast_forward(cues.parse_lines(log[:cut + 1]))
+        self.assertEqual([e.label(t) for t in ("01", "02a", "02b", "03")],
+                         ["Task 1/6 (01)", "Task 2/6 (02a)", "Task 3/6 (02b)", "Task 4/6 (03)"])
+
+    def test_a_deck_that_catches_up_numbers_the_logs_tasks_before_the_queues(self):
+        # Nobody looked while final fix F1 ran and merged and F2 was queued: F1 (in the log) comes before F2 (in
+        # queue.txt), whether the deck catches up after a pause or reads both in one poll.
+        for how in ("catch_up", "step"):
+            with tempfile.TemporaryDirectory() as tmp:
+                log = Path(tmp) / "progress.log"
+                lines = sample_lines()
+                done = next(i for i, ln in enumerate(lines) if "05 merged" in ln) + 1
+                log.write_text("\n".join(lines[:done]) + "\n", encoding="utf-8")
+                (Path(tmp) / "state.json").write_text('{"TASKS": "01 02 03 04 05"}', encoding="utf-8")
+                d = play.Driver(self.ns(follow=str(log)))
+                with log.open("a", encoding="utf-8") as fh:
+                    fh.write("\n".join(ln.replace(" 05 ", " F1 ") for ln in lines[:done] if " 05 " in ln) + "\n")
+                (Path(tmp) / "queue.txt").write_text("F2\n", encoding="utf-8")
+                d.catch_up() if how == "catch_up" else d.step()
+                self.assertEqual((d.engine.label("F1"), d.engine.label("F2")),
+                                 ("Task 6/7 (F1)", "Task 7/7 (F2)"), how)
 
 
 class Displays(unittest.TestCase):
