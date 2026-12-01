@@ -20,9 +20,15 @@ class ClaudeAdapter(Adapter):
     # variables. The variables also cover an install whose process is named after its runtime (node).
     session_procs = ("claude",)
     session_env = ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT")
+    # Read 2026-12-01: the Consumer Terms (section 3, item 7) bar access "through automated or non-human means,
+    # whether through a bot, script, or otherwise" except with an Anthropic API key or "where we otherwise explicitly
+    # permit it". Claude Code's legal page lets an end user sign in to the unmodified binary with their own
+    # subscription, but grants no permission for another harness to run it; the Usage Policy bars "services that
+    # route requests through consumer subscriptions". No text names this case, so it is not declared allowed.
     cross_harness_oauth = False
     terms_url = "https://www.anthropic.com/legal/consumer-terms"
-    terms_note = "Claude consumer subscription terms do not allow another harness to drive it"
+    terms_note = ("Claude consumer terms (section 3) bar scripted access without an API key unless Anthropic explicitly "
+                  "permits it, and no permission covers another harness driving Claude Code")
     env_keep = (r"^ANTHROPIC_", r"^CLAUDE_", r"^CLAUDECODE$")
     provider_env = (("CLAUDE_CODE_USE_BEDROCK", r"^AWS_"),
                     ("CLAUDE_CODE_USE_VERTEX", r"^(GOOGLE_|GCLOUD_|CLOUDSDK_|CLOUD_ML_|VERTEX_)"),
