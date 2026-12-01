@@ -8,8 +8,10 @@ What a player answers is kept short on purpose, because any program on this mach
 the six paths in make_handler and nothing else (every other path or method: a bare 404). No answer holds a folder
 path: a deck names its run by a fingerprint. A pane that Antigravity runs is given a token and opens its page
 with ?token=<it>; only requests that carry it are told run names, shown a run, or matched to a conversation.
-Everyone else gets the standby picture. Every frame carries the version of the page it was made for (palette and size), so a
-page left open across a restart with different art reloads itself instead of drawing with the old palette."""
+Antigravity's sidecar gateway also adds the current token to every request it passes on, as an X-Sidecar-Token
+header (as its own sidecar SDK expects), so either one will do. Everyone else gets the standby picture. Every
+frame carries the version of the page it was made for (palette and size), so a page left open across a restart
+with different art reloads itself instead of drawing with the old palette."""
 import base64
 import hashlib
 import hmac
@@ -164,7 +166,8 @@ NO_RUNS = {"runs": [], "own": None}
 def make_handler(hub, ident=None, pick=None, runs=None, token=None, standby=None):
     """The request handler. One show: `hub`. Several: pick(run id or None, conversation id or None) -> its hub,
     runs(conversation id or None) -> {"runs": [{"id", "name"}], "own": id or None}. With a token, a request without
-    it is answered as if there were no runs: standby() is the hub it is shown."""
+    it (in ?token= or the X-Sidecar-Token header) is answered as if there were no runs: standby() is the hub it is
+    shown."""
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
         server_version = "observation-deck"     # not the Python version
@@ -194,8 +197,9 @@ def make_handler(hub, ident=None, pick=None, runs=None, token=None, standby=None
                 value = (asked.get(key) or [""])[0]
                 return value if shape.match(value) else None
             run, conv = one("run", RUN_RE), one("conversationId", CONV_RE)
-            trusted = token is None or hmac.compare_digest((asked.get("token") or [""])[0].encode("utf-8"),
-                                                           token.encode("utf-8"))
+            trusted = token is None or any(hmac.compare_digest(given.encode("utf-8"), token.encode("utf-8"))
+                                           for given in (self.headers.get("X-Sidecar-Token") or "",
+                                                         (asked.get("token") or [""])[0]))
 
             def show():
                 if not pick:

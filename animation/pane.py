@@ -16,7 +16,8 @@ holds its port and its sidecar id, so `play.py --link <RUN_DIR> --pill` can prin
 instead of a localhost link. A pane started by hand leaves no such file: no pill would open it.
 
 Antigravity also gives its sidecar a token (ANTIGRAVITY_SIDECAR_UI_TOKEN) and opens the page with ?token=<it>. With
-one, run names, a run's picture and the conversation lookup go only to requests that carry it (web.make_handler);
+one, run names, a run's picture and the conversation lookup go only to requests that carry it, in ?token= or in
+the X-Sidecar-Token header that Antigravity's gateway adds (web.make_handler);
 any other request gets the standby picture and an empty list. A pane started by hand has no token and answers all."""
 import hashlib
 import json
