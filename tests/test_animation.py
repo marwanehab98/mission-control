@@ -522,8 +522,8 @@ class Displays(unittest.TestCase):
         self.addCleanup(server.shutdown)
         return f"http://127.0.0.1:{server.server_address[1]}"
 
-    def _get(self, url, method="GET"):
-        req = urllib.request.Request(url, method=method)
+    def _get(self, url, method="GET", headers=None):
+        req = urllib.request.Request(url, method=method, headers=headers or {})
         try:
             with urllib.request.urlopen(req, timeout=5) as r:
                 return r.status, r.headers, r.read()
@@ -561,6 +561,27 @@ class Displays(unittest.TestCase):
             self._get(url + "/frame.json?token=s3cret&run=" + told["runs"][1]["id"])
             self.assertEqual(set(shows.hubs), {"", told["runs"][1]["id"]})
             self.assertIn('q.set("token", token)', web.PAGE)               # the page passes on the token it was opened with
+
+    def test_a_pane_behind_antigravitys_gateway_takes_the_token_from_its_header(self):
+        # Antigravity's sidecar gateway signs the pane in with a cookie and adds the current token to every request
+        # it passes on as X-Sidecar-Token, so a request that came in on the cookie alone has no ?token=. A valid
+        # header is enough whatever ?token= says.
+        with tempfile.TemporaryDirectory() as base, mock.patch.dict("os.environ", {"MISSION_CONTROL_WORKTREES": base}):
+            self._fake_runs(base, ["alpha"])
+            shows = pane.Shows(lambda log: play.Standby(), engine.FPS)
+            self.addCleanup(shows.close)
+            url = self._serve(web.make_handler(None, pick=shows.pick, runs=shows.runs, token="s3cret",
+                                               standby=shows.standby))
+            for q in ("", "?token=old"):
+                told = json.loads(self._get(url + "/runs.json" + q, headers={"X-Sidecar-Token": "s3cret"})[2])
+                self.assertEqual([r["name"] for r in told["runs"]], ["alpha"], q)
+            for header in ("", "wrong", "s3cretx"):
+                self.assertEqual(json.loads(self._get(url + "/runs.json", headers={"X-Sidecar-Token": header})[2]),
+                                 {"runs": [], "own": None}, header)
+                self._get(url + "/frame.json?run=" + told["runs"][0]["id"], headers={"X-Sidecar-Token": header})
+            self.assertEqual(set(shows.hubs), {""})                         # a stranger is shown only standby
+            self._get(url + "/frame.json?run=" + told["runs"][0]["id"], headers={"X-Sidecar-Token": "s3cret"})
+            self.assertEqual(set(shows.hubs), {"", told["runs"][0]["id"]})
 
     def test_badly_shaped_run_and_conversation_values_are_dropped(self):
         seen = []
