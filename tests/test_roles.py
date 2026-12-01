@@ -393,7 +393,8 @@ class RolesTests(unittest.TestCase):
 
     ON_CLAUDE = dict(director="claude:opus@high", safety="claude:sonnet@high", crew="claude:sonnet@medium")
     CLAUDE_CREW = {**GOOD, "crew": "claude:sonnet@medium"}
-    CLAUDE_TERMS = ("Claude consumer subscription terms do not allow another harness to drive it "
+    CLAUDE_TERMS = ("Claude consumer terms (section 3) bar scripted access without an API key unless Anthropic "
+                    "explicitly permits it, and no permission covers another harness driving Claude Code "
                     "(https://www.anthropic.com/legal/consumer-terms)")
 
     def test_menu_lists_every_harness_whatever_the_sign_in(self):

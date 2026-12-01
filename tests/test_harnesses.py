@@ -186,7 +186,8 @@ class DetectTests(unittest.TestCase):
         self.assertIs(h["claude"]["cross_harness_oauth"], False)
         self.assertEqual(h["claude"]["terms"], {
             "url": "https://www.anthropic.com/legal/consumer-terms",
-            "note": "Claude consumer subscription terms do not allow another harness to drive it"})
+            "note": "Claude consumer terms (section 3) bar scripted access without an API key unless Anthropic "
+                    "explicitly permits it, and no permission covers another harness driving Claude Code"})
 
     def test_detect_runs_its_commands_at_once_with_the_same_result(self):
         # Some CLI commands take seconds each: detect starts them together, and the catalog is what it was.
