@@ -159,10 +159,10 @@ class Documents(unittest.TestCase):
             with self.subTest(removed=rel):
                 self.assertFalse((REFS / "capcom" / rel).exists(), rel)
 
-    def test_manifests_say_2_0_1(self):
+    def test_manifests_say_2_1_0(self):
         for rel in ("plugin.json", ".claude-plugin/plugin.json"):
             with self.subTest(file=rel):
-                self.assertEqual(json.loads(read(ROOT / rel))["version"], "2.0.1")
+                self.assertEqual(json.loads(read(ROOT / rel))["version"], "2.1.0")
 
 
 if __name__ == "__main__":
