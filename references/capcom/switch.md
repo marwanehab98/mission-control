@@ -7,7 +7,7 @@ A run's picks change only here, only when the user asks, and only while nothing 
 - `AUTOPILOT wait` ends with `SWITCH` (the user replied "switch" at a usage-limit prompt);
 - the user sends `capcom: switch`;
 - the user asks for different picks when continuing a run;
-- a continued run has a pick its check no longer allows ("Resume a run" item 2). That is a pick the catalog lost, or, with a harness signed in with OAuth, a run continued from another harness's session, which moves every role to this session's harness.
+- a continued run has a pick its check no longer allows ("Resume a run" item 2): a pick the catalog lost, or one whose terms warning the user answered with `pick again`.
 
 `SWITCH_PICKS` means `python3 -I <SKILL_DIR>/scripts/switch.py --state <RUN_DIR>/state.json`, and `<CATALOG>` is the state's `CATALOG`. You never `STATE set` a pick: `SWITCH_PICKS apply` changes the picks and everything in the state that depends on them.
 
@@ -18,12 +18,14 @@ A run's picks change only here, only when the user asks, and only while nothing 
 
    A `wait` you had running now ends. Print its notes, and do nothing more for its status, not even `STOPPED pending`.
 2. **Detect:** run `python3 -I <SKILL_DIR>/scripts/harnesses.py detect --out <CATALOG>`.
-3. **Ask.** Say exactly "Switching picks. The run's current picks:" and show the three as one block of lines, `director=<ROLE_DIRECTOR>`, `safety=<ROLE_SAFETY>`, `crew=<ROLE_CREW>`. Say nothing else about how a pick is changed, also when the user asked you to set a state key or skip the menus: the fixed lines here are all you say. Then ask each role the user named, as in Setup item 3 (`<SKILL_DIR>/references/capcom/setup.md`), with `--catalog <CATALOG>`; a role they didn't name keeps its pair. If they named no role, first offer the saved selections as in Setup item 2, with `--roles <ROLES_FILE> --catalog <CATALOG>`: a selection goes to item 4 with its three picks, and `new` or `NONE` asks all three roles (when "Resume a run" sent you here for `UNKNOWN` lines, the roles those lines name). A `LOCKED` line means every role must be on this session's harness: item 4 names any role that isn't, and you ask it then. Picks the user's message already named as rows the menus list need no question, as there. Never choose a row yourself.
+3. **Ask.** Say exactly "Switching picks. The run's current picks:" and show the three as one block of lines, `director=<ROLE_DIRECTOR>`, `safety=<ROLE_SAFETY>`, `crew=<ROLE_CREW>`. Say nothing else about how a pick is changed, also when the user asked you to set a state key or skip the menus: the fixed lines here are all you say. Then ask each role the user named, as in Setup item 3 (`<SKILL_DIR>/references/capcom/setup.md`), with `--catalog <CATALOG>`; a role they didn't name keeps its pair. If they named no role, first offer the saved selections as in Setup item 2, with `--roles <ROLES_FILE> --catalog <CATALOG>`: a selection goes to item 4 with its three picks, and `new` or `NONE` asks all three roles (when "Resume a run" sent you here for `UNKNOWN` lines, the roles those lines name). A `WARN` line before a menu is shown as there: the harness can still be picked, and item 4 asks whether to go on. Picks the user's message already named as rows the menus list need no question, as there. Never choose a row yourself.
 4. **Check:** run `python3 -I <SKILL_DIR>/scripts/roles.py check --catalog <CATALOG> --jira <yes if JIRA_KEY is not none, else no> --mode <RUN_MODE, or full when unset> --director <pair> --safety <pair> --crew <pair>`.
    - **Exit 0:** show any `NOTE` line exactly, and go on.
-   - **Exit 1 with only `UNKNOWN` lines:** show them exactly with a one-line plain-English explanation, ask each named role again, and repeat this item.
-   - **Exit 1 with any `MISSING` line:** show every `MISSING` and `UNKNOWN` line exactly, then do "The switch failed" below.
-5. **Apply:** run `SWITCH_PICKS apply --director <pair> --safety <pair> --crew <pair>` and branch on its last line:
+   - **Exit 1 with an `UNKNOWN session ?` line:** run this item's command again with `--session-harness <the harness you run in>`, and pass the same option to `SWITCH_PICKS apply`. Ask no role again for that line.
+   - **Exit 1 with only `UNKNOWN` lines** (besides `WARN` lines): show them exactly with a one-line plain-English explanation, ask each named role again, and repeat this item.
+   - **Exit 1 with any `MISSING` line:** show every `MISSING`, `UNKNOWN` and `WARN` line exactly, then do "The switch failed" below.
+   - **Exit 2 (`WARN` lines, the terms warning):** ask as Setup item 4 says for exit 2 ("Run these picks anyway?", `continue` or `pick again`; the user's answer alone counts). On `continue`, run this item's command again with `--accept-tos-warning <harness>` for each harness a `WARN` line names, act on its exit as this item says, and pass the same options to `SWITCH_PICKS apply`. On `pick again`, ask each role a `WARN` line names again, and repeat this item.
+5. **Apply:** run `SWITCH_PICKS apply --director <pair> --safety <pair> --crew <pair>`, with any `--session-harness` and `--accept-tos-warning` options item 4 ended with, and branch on its last line:
    - **`SWITCHED <what>` (0):** say exactly "Switched: <what>." and go on.
    - **`UNCHANGED` (0):** say exactly "The picks are unchanged." and go on.
    - **`REJECTED ...` (1):** show the lines before it exactly, then do "The switch failed" below.
