@@ -658,6 +658,61 @@ class Displays(unittest.TestCase):
         hub.look(-1)
         self.assertFalse(hub.idle())            # just closed: stays awake for IDLE_AFTER
 
+    def test_a_stream_nobody_reads_any_more_is_dropped(self):
+        # Antigravity's gateway stops reading a stream the page gave up on but never closes it: the writes fill the
+        # socket's buffers and then block. A write stuck for STREAM_STALL seconds ends the stream, so its thread
+        # ends and its viewer is given back; a viewer who keeps reading is never dropped.
+        hub = web.Hub()
+
+        def stop_hub():
+            with hub.cond:
+                hub.stop = True
+                hub.cond.notify_all()
+        self.addCleanup(stop_hub)
+        url = self._serve(web.make_handler(hub))
+
+        def publishing(frame):
+            """Publish `frame` every 20 ms until the returned stop() is called."""
+            done = threading.Event()
+
+            def run():
+                while not done.is_set():
+                    hub.publish(frame)
+                    time.sleep(0.02)
+            thread = threading.Thread(target=run, daemon=True)
+            thread.start()
+
+            def stop():
+                done.set()
+                thread.join(5)
+            self.addCleanup(stop)
+            return stop
+
+        def wait_for(cond, seconds):
+            until = time.monotonic() + seconds
+            while not cond() and time.monotonic() < until:
+                time.sleep(0.05)
+            return cond()
+        with mock.patch.object(web, "STREAM_STALL", 0.5):
+            stop = publishing(engine.Frame(bytes(64), "x"))
+            reader = urllib.request.urlopen(url + "/frames", timeout=5)
+            self.addCleanup(reader.close)
+            until = time.monotonic() + 1.5
+            while time.monotonic() < until:                          # reads for three times STREAM_STALL
+                self.assertNotEqual(reader.readline(), b"")           # the stream is still open
+            self.assertEqual(hub.viewers, 1)
+            reader.close()
+            self.assertTrue(wait_for(lambda: hub.viewers == 0, 5))    # a closed stream goes at the next frame
+            stop()
+            stuck = socket.socket()
+            stuck.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+            self.addCleanup(stuck.close)
+            stuck.connect(("127.0.0.1", int(url.rsplit(":", 1)[1])))
+            stuck.sendall(b"GET /frames HTTP/1.1\r\nHost: localhost\r\n\r\n")   # and never reads
+            self.assertTrue(wait_for(lambda: hub.viewers == 1, 5))    # the stream is open and counted
+            publishing(engine.Frame(bytes(1 << 20), "x"))             # about 1.4 MB a frame once encoded
+            self.assertTrue(wait_for(lambda: hub.viewers == 0, 20))
+
     def test_a_deck_is_over_when_its_run_is_gone_or_done_and_unwatched(self):
         hub = web.Hub()
         with tempfile.TemporaryDirectory() as d:
