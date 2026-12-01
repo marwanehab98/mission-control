@@ -113,6 +113,10 @@ def version():
 
 
 IDLE_AFTER = 5.0
+# How long one write to a frame stream may wait for the other end to read. A page reads every frame as it comes, so
+# only a stream nobody reads any more waits this long: Antigravity's gateway stops reading a stream the page gave up
+# on but never closes it. The write then fails, which ends the stream, its thread and its look at the show.
+STREAM_STALL = 30.0
 
 
 class Hub:
@@ -228,6 +232,7 @@ def make_handler(hub, ident=None, pick=None, runs=None, token=None, standby=None
             self.send_header("Connection", "close")
             self.end_headers()
             self.close_connection = True
+            self.connection.settimeout(STREAM_STALL)
             seen = -1
             hub.look(+1)
             try:
@@ -241,7 +246,7 @@ def make_handler(hub, ident=None, pick=None, runs=None, token=None, standby=None
                         seen = seq
                         self.wfile.write(b"data: " + data.encode("ascii") + b"\n\n")
                     self.wfile.flush()
-            except (BrokenPipeError, ConnectionResetError, OSError):
+            except OSError:                     # the page closed it, or stopped reading (TimeoutError)
                 pass
             finally:
                 hub.look(-1)
