@@ -128,7 +128,8 @@ class SessionInstructions(unittest.TestCase):
         resume = read(REFS / "capcom" / "resume.md")
         check = resume[resume.index("\n2. **"):resume.index("\n3. **")]
         hand_offs = [line for line in check.splitlines() if 'run "Switch picks"' in line.replace("Run ", "run ")]
-        self.assertEqual(len(hand_offs), 2, "the user asked for other picks, and only UNKNOWN lines")
+        self.assertEqual(len(hand_offs), 3, "the user asked for other picks, only UNKNOWN lines, and a terms warning "
+                                            "answered with pick again")
         for line in hand_offs:
             with self.subTest(hand_off=line.strip()[:60]):
                 self.assertIn("Its items 6 and 7 finish the resume: do not come back to this file.", line)
