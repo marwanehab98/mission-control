@@ -140,8 +140,16 @@ class Follower:
         except (runbox.BadRecord, OSError, KeyError):
             return False
 
+    def planned_ids(self):
+        """Task ids of the plan, in its order: TASKS in the run's state.json, once the run has a plan."""
+        try:
+            tasks = json.loads((self.path.parent / "state.json").read_text(encoding="utf-8")).get("TASKS")
+        except (OSError, ValueError, AttributeError):
+            return []
+        return tasks.split() if isinstance(tasks, str) else []
+
     def queued_ids(self):
-        """Task ids in the run's queue.txt (next to progress.log), when there is one."""
+        """Task ids in the run's queue.txt (next to progress.log), when there is one: what is left of the plan."""
         try:
             return (self.path.parent / "queue.txt").read_text(encoding="utf-8").split()
         except OSError:

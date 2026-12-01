@@ -84,7 +84,17 @@ class Engine:
         known = len([t for t in self.ids if t not in self.dropped])
         return max(self.fixed_total or 0, known, len(self.merged_ids))
 
-    def add_task_ids(self, ids):
+    def add_task_ids(self, ids, instead_of=None):
+        """Number new task ids after the ones known. With instead_of (a replanned task), they take its place:
+        moved there if they come after it (queue.txt named them first), left where they are if they come before it
+        (a replay numbers the log's order, where the replanned task is only added when its first line plays)."""
+        if instead_of is not None and instead_of in self.ids:
+            before = set(self.ids[:self.ids.index(instead_of)])
+            new = [t for t in dict.fromkeys(ids) if t != instead_of and t not in before]
+            rest = [t for t in self.ids if t not in new]
+            at = rest.index(instead_of) + 1
+            self.ids = rest[:at] + new + rest[at:]
+            return
         for t in ids:
             if t not in self.ids:
                 self.ids.append(t)
@@ -368,7 +378,7 @@ class Engine:
         if k in ("escalation", "replanned"):
             if k == "replanned":
                 self.dropped.add(t)
-                self.add_task_ids(cue.arg)
+                self.add_task_ids(cue.arg, instead_of=t)
                 self.caption = f"{self.label(t)}: replanned into {' '.join(cue.arg)}. Hit! Still flying"
             else:
                 self.caption = f"{self.label(t)}: escalation attempt {cue.arg}. Hit! Still flying"

@@ -28,6 +28,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # -I drops the script dir from sys.path
 
 from engine import DT, FPS, Engine  # noqa: E402
+from cues import task_ids  # noqa: E402
 from sources import Follower, demo_schedule, known_ids, replay_schedule  # noqa: E402
 
 LINGER = 4.0  # seconds a finished replay stays on screen in the terminal
@@ -54,8 +55,9 @@ class Driver:
         elif args.follow:
             self.follower = Follower(args.follow)
             self.engine = Engine(total=total or None)
-            self.engine.add_task_ids(self.follower.queued_ids())
-            self.engine.fast_forward(self.follower.poll())
+            polled = self.follower.poll()
+            self.learn_ids(polled)
+            self.engine.fast_forward(polled)
             self.next_poll = 0.0
         else:
             self.engine = Engine(total=total or 3)
@@ -65,8 +67,9 @@ class Driver:
     def step(self):
         if self.follower is not None:
             if self.clock >= self.next_poll:
-                self.engine.add_task_ids(self.follower.queued_ids())
-                for cue in self.follower.poll():
+                polled = self.follower.poll()
+                self.learn_ids(polled)
+                for cue in polled:
                     self.engine.feed(cue)
                 self.engine.waiting = self.follower.waiting_on_user()
                 self.next_poll = self.clock + 0.5
@@ -89,10 +92,20 @@ class Driver:
     def catch_up(self):
         """Apply everything a live log gained while nobody was looking, without animating it."""
         if self.follower is not None:
-            self.engine.add_task_ids(self.follower.queued_ids())
-            self.engine.fast_forward(self.follower.poll())
+            polled = self.follower.poll()
+            self.learn_ids(polled)
+            self.engine.fast_forward(polled)
             self.engine.waiting = self.follower.waiting_on_user()
             self.next_poll = self.clock + 0.5
+
+    def learn_ids(self, polled):
+        """The task ids a live run knows of, in the order to number them: the plan's, then those of the log lines
+        just read (`polled`, before the engine has played them), then queue.txt's. queue.txt holds only what is left
+        (after a stop and a continue, the tasks from the current one on; a final fix queued after one that ran), so
+        it comes last."""
+        self.engine.add_task_ids(self.follower.planned_ids())
+        self.engine.add_task_ids(task_ids(polled))
+        self.engine.add_task_ids(self.follower.queued_ids())
 
     def finished(self, linger=LINGER):
         return self.finite and self.done_at is not None and self.clock - self.done_at >= linger
