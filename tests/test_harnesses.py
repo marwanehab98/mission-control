@@ -177,6 +177,17 @@ class DetectTests(unittest.TestCase):
         self.assertEqual(h["claude"]["auth_why"], "claude auth status: authMethod claude.ai, apiProvider firstParty")
         self.assertTrue(h["antigravity"]["auth_why"].startswith("assumed: "))
 
+    def test_the_catalog_records_whether_terms_allow_another_harness_to_drive_an_oauth_sign_in(self):
+        # Antigravity's Additional Terms §6 permit the unmodified CLI headless and as a tool or subagent of another
+        # harness (2026-12-01); Claude's consumer terms do not.
+        h = detect_fixture()["harnesses"]
+        self.assertIs(h["antigravity"]["cross_harness_oauth"], True)
+        self.assertEqual(h["antigravity"]["terms"]["url"], "https://antigravity.google/terms/")
+        self.assertIs(h["claude"]["cross_harness_oauth"], False)
+        self.assertEqual(h["claude"]["terms"], {
+            "url": "https://www.anthropic.com/legal/consumer-terms",
+            "note": "Claude consumer subscription terms do not allow another harness to drive it"})
+
     def test_detect_runs_its_commands_at_once_with_the_same_result(self):
         # Some CLI commands take seconds each: detect starts them together, and the catalog is what it was.
         base = fixture_runner()

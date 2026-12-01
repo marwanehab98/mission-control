@@ -39,6 +39,8 @@ def fixture_problems(cls):
         found.append(f"no recorded stream fixture: {cls.binary}_stream.ndjson")
     if not (cls.session_procs or cls.session_env):
         found.append("nothing marks its sessions (session_procs or session_env)")
+    if not isinstance(cls.cross_harness_oauth, bool) or not cls.terms_url or not cls.terms_note:
+        found.append("its terms are not declared (cross_harness_oauth True or False, terms_url, terms_note)")
     return found
 
 
@@ -88,7 +90,8 @@ class HarnessContract(unittest.TestCase):
         for expect in ("no fixture for the command: stub --version", "no fixture for the command: stub models",
                        "no fixture for the command: stub --help", "no fixture for the command: stub plugin list",
                        "no fixture for the command: stub mcp list", "no recorded stream fixture: stub_stream.ndjson",
-                       "nothing marks its sessions (session_procs or session_env)"):
+                       "nothing marks its sessions (session_procs or session_env)",
+                       "its terms are not declared (cross_harness_oauth True or False, terms_url, terms_note)"):
             with self.subTest(expect=expect):
                 self.assertIn(expect, problems)
 
@@ -98,6 +101,14 @@ class HarnessContract(unittest.TestCase):
                 class Bare(cls):
                     session_procs = session_env = ()
                 self.assertEqual(fixture_problems(Bare), ["nothing marks its sessions (session_procs or session_env)"])
+
+    def test_a_real_adapter_with_undeclared_terms_is_named(self):
+        for cls in harnesses.ADAPTERS.values():
+            with self.subTest(adapter=cls.name):
+                class Undeclared(cls):
+                    cross_harness_oauth = None
+                self.assertEqual(fixture_problems(Undeclared),
+                                 ["its terms are not declared (cross_harness_oauth True or False, terms_url, terms_note)"])
 
 
 if __name__ == "__main__":

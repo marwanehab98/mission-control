@@ -15,6 +15,7 @@ from test_runbox import hold_driver_lock
 
 sys.path.insert(0, str(SKILL / "scripts"))
 import driver  # noqa: E402
+import harnesses as harness_adapters  # noqa: E402
 import runbox  # noqa: E402
 import switch  # noqa: E402
 
@@ -167,28 +168,59 @@ class Apply(SwitchBase):
         # A Crew pick equal to the Flight Director pick is refused, as at setup.
         self.assertEqual(self.switch(crew=OLD["director"])[0], 1)
 
-    def test_with_an_oauth_sign_in_every_pick_moves_to_the_session_harness(self):
+    def oauth_catalog(self):
         cat = json.loads((SKILL / "tests" / "fixtures" / "catalog_multi.json").read_text())
-        for h in cat["harnesses"].values():
-            h["auth"] = "oauth"
+        for name, h in cat["harnesses"].items():
+            cls = harness_adapters.ADAPTERS[name]
+            h.update(auth="oauth", cross_harness_oauth=cls.cross_harness_oauth,
+                     terms={"url": cls.terms_url, "note": cls.terms_note})
         (self.tmp / "catalog.json").write_text(json.dumps(cat))
         self.set_state(CATALOG=str(self.tmp / "catalog.json"), PHASE="design", DIRECTOR_CONVERSATION_ID="c1")
-        on_claude = ["--director", "claude:opus@high", "--safety", "claude:sonnet@high", "--crew", "claude:sonnet@medium"]
-        # From a session of the run's own harness, the other harness is refused.
-        rc, last, lines = self.switch("apply", *on_claude, "--session-harness", "antigravity")
+
+    ON_CLAUDE = ["--director", "claude:opus@high", "--safety", "claude:sonnet@high", "--crew", "claude:sonnet@medium"]
+
+    def test_a_pick_whose_terms_warn_is_rejected_until_accepted(self):
+        self.oauth_catalog()
+        # From an Antigravity session, Claude on a subscription may not be driven: refused, the run keeps its picks.
+        rc, last, lines = self.switch("apply", *self.ON_CLAUDE, "--session-harness", "antigravity")
         self.assertEqual((rc, last), (1, "REJECTED 3 problem(s); the run keeps its picks"))
-        self.assertIn("is not on this session's harness (antigravity)", lines[0])
+        self.assertTrue(lines[0].startswith("WARN director claude:opus@high is on claude, signed in with OAuth"),
+                        lines[0])
         self.assertEqual(self.st("ROLE_CREW"), OLD["crew"])
-        # Continued from a session of the other harness, the run's picks are the ones refused, and it moves over.
-        rc, last, _ = self.switch("apply", *[x for k, v in OLD.items() for x in (f"--{k}", v)],
-                                  "--session-harness", "claude")
-        self.assertEqual(rc, 1)
-        rc, last, _ = self.switch("apply", *on_claude, "--session-harness", "claude")
+        # The user said to go on: accepted, the run moves over.
+        rc, last, _ = self.switch("apply", *self.ON_CLAUDE, "--session-harness", "antigravity",
+                                  "--accept-tos-warning", "claude")
         self.assertEqual(rc, 0, last)
         s = self.st()
         self.assertEqual((s["ROLE_DIRECTOR"], s["ROLE_SAFETY"], s["ROLE_CREW"], s["CREW_TOP"]),
                          ("claude:opus@high", "claude:sonnet@high", "claude:sonnet@medium", "max"))
         self.assertNotIn("DIRECTOR_CONVERSATION_ID", s)
+
+    def test_a_claude_session_moves_a_run_to_antigravity_on_oauth_without_a_warning(self):
+        self.oauth_catalog()
+        self.set_state(ROLE_DIRECTOR="claude:opus@high", ROLE_SAFETY="claude:sonnet@high",
+                       ROLE_CREW="claude:sonnet@medium")
+        rc, last, lines = self.switch("apply", *[x for k, v in OLD.items() for x in (f"--{k}", v)],
+                                      "--session-harness", "claude")
+        self.assertEqual(rc, 0, lines)
+        self.assertFalse([l for l in lines if l.startswith("WARN")], lines)
+        self.assertEqual(self.st("ROLE_CREW"), OLD["crew"])
+
+    def test_a_session_it_cannot_tell_does_not_switch_past_a_warning(self):
+        # apply leaves the session's own line to the capsule communicator, so the warning must stand on its own.
+        self.oauth_catalog()
+        with unittest.mock.patch.dict(os.environ, {"MISSION_CONTROL_SESSION_HARNESS": ""}), \
+                unittest.mock.patch("harnesses._ancestor_names", return_value=["bash", "sshd"]), \
+                unittest.mock.patch.dict(os.environ, {k: "" for k in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT",
+                                                                      "ANTIGRAVITY_AGENT",
+                                                                      "ANTIGRAVITY_CONVERSATION_ID")}):
+            events = []
+            with self.assertRaises(switch.Done) as done:
+                switch.apply(switch.Run(str(self.state)), {"director": OLD["director"], "safety": OLD["safety"],
+                                                           "crew": "claude:sonnet@medium"}, events)
+        self.assertEqual(done.exception.code, 1)
+        self.assertIn("cannot tell this session's harness", "\n".join(events))
+        self.assertEqual(self.st("ROLE_CREW"), OLD["crew"])
 
     USAGE_WAIT = dict(USAGE_WAIT_UNTIL="2026-11-28T18:00:00+00:00", USAGE_AUTO_RETRIES="2", LIMIT_RETRY="yes")
 

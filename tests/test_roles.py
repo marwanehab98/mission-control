@@ -16,9 +16,17 @@ from helpers import removed_after
 SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "roles.py"
 sys.path.insert(0, str(SCRIPT.parent))
 import roles as roles_mod  # noqa: E402
-CATALOG = Path(__file__).resolve().parent / "fixtures" / "catalog.json"
+import harnesses  # noqa: E402
+CATALOG =Path(__file__).resolve().parent / "fixtures" / "catalog.json"
 CATALOG_MULTI = Path(__file__).resolve().parent / "fixtures" / "catalog_multi.json"
 GOOD = dict(director="antigravity:big@max", safety="antigravity:g@high", crew="antigravity:g@high")
+
+
+def set_terms(cat):
+    """What detect records about each harness's terms, from its adapter, as a catalog made today has it."""
+    for name, h in cat["harnesses"].items():
+        cls = harnesses.ADAPTERS[name]
+        h.update(cross_harness_oauth=cls.cross_harness_oauth, terms={"url": cls.terms_url, "note": cls.terms_note})
 
 
 class RolesTests(unittest.TestCase):
@@ -105,30 +113,37 @@ class RolesTests(unittest.TestCase):
         self.assertIn("NOTE director and crew share antigravity:g; the ladder skips repeated rungs", out)
         self.assertNotIn("NOTE", self.roles("check")[1])
 
-    def test_check_notes_an_assumed_sign_in(self):
+    def assumed_catalog(self):
         cat = json.loads(CATALOG_MULTI.read_text())
+        set_terms(cat)
         cat["harnesses"]["claude"].update(auth="oauth", auth_why="assumed: no key")
-        picks = dict(director="claude:opus@max", safety="claude:sonnet@high", crew="claude:sonnet@high")
+        cat["harnesses"]["antigravity"].update(auth="oauth", auth_why="saved Google sign-in: token file")
+        return cat
+
+    def test_check_notes_an_assumed_sign_in_of_a_harness_that_warned(self):
+        # The note sits next to the warning it caused, so the user can see the sign-in was only assumed; accepting
+        # the warning keeps it.
+        cat = self.assumed_catalog()
+        picks = {**GOOD, "crew": "claude:sonnet@high"}
         line = "NOTE claude sign-in was assumed to be OAuth: assumed: no key"
-        lines, bad = roles_mod.check(cat, "no", picks, session_harness="claude")
-        self.assertEqual(lines.count(line), 1, lines)
-        self.assertFalse(bad)
+        for accept in ((), ("claude",)):
+            lines, bad = roles_mod.check(cat, "no", picks, session_harness="antigravity", accept_tos=accept)
+            self.assertEqual(lines.count(line), 1, lines)
+            self.assertFalse(bad)
         # A settled sign-in gets no line.
         cat["harnesses"]["claude"]["auth_why"] = "claude auth status: authMethod claude.ai"
-        self.assertFalse([x for x in roles_mod.check(cat, "no", picks, session_harness="claude")[0]
+        self.assertFalse([x for x in roles_mod.check(cat, "no", picks, session_harness="antigravity")[0]
                           if "sign-in" in x])
 
-    def test_check_notes_an_assumed_sign_in_that_no_pick_uses(self):
-        # The assumed OAuth sign-in of the session's own harness locks every pick to it, so it is shown even when
-        # every pick is on the other harness.
-        cat = json.loads(CATALOG_MULTI.read_text())
-        cat["harnesses"]["claude"].update(auth="oauth", auth_why="assumed: no key")
-        cat["harnesses"]["antigravity"].update(auth="api-key", auth_why="GEMINI_API_KEY is set")
-        picks = dict(director="antigravity:big@max", safety="antigravity:g@high", crew="antigravity:g@high")
-        lines, bad = roles_mod.check(cat, "no", picks, session_harness="claude")
-        self.assertTrue(bad, lines)
-        self.assertEqual([x for x in lines if "sign-in" in x],
-                         ["NOTE claude sign-in was assumed to be OAuth: assumed: no key"])
+    def test_an_assumed_sign_in_that_warned_nothing_gets_no_note(self):
+        # Claude's assumed OAuth matters only when another harness's session drives a pick on it: not when it is the
+        # session's own harness, and not when no pick uses it.
+        cat = self.assumed_catalog()
+        on_claude = dict(director="claude:opus@max", safety="claude:sonnet@high", crew="claude:sonnet@high")
+        for sess, picks in (("claude", on_claude), ("claude", GOOD), ("antigravity", GOOD)):
+            lines, bad = roles_mod.check(cat, "no", picks, session_harness=sess)
+            self.assertFalse(bad, lines)
+            self.assertFalse([x for x in lines if "sign-in" in x or x.startswith("WARN")], (sess, lines))
 
     def test_crew_equal_to_director_is_unknown(self):
         rc, out = self.roles("check", director="antigravity:g@high", crew="antigravity:g@high")
@@ -368,87 +383,151 @@ class RolesTests(unittest.TestCase):
         self.catalog.write_text(json.dumps(cat))
         self.assertEqual(self.roles("menu")[1].splitlines()[1].split("\t"), ["2", "claude", "Claude"])
 
-    def multi_catalog(self, **auth):
+    def multi_catalog(self, terms=True, **auth):
         cat = json.loads(CATALOG_MULTI.read_text())
+        if terms:
+            set_terms(cat)
         for name, how in auth.items():
             cat["harnesses"][name]["auth"] = how
         self.catalog.write_text(json.dumps(cat))
 
-    def test_menu_lists_only_the_session_harness_while_any_is_on_oauth(self):
-        self.multi_catalog(antigravity="api-key", claude="oauth")
-        for sess in ("antigravity", "claude"):
-            rc, out = self.roles("menu", "--session-harness", sess)
-            self.assertEqual(rc, 0)
-            lines = out.splitlines()
-            self.assertEqual(lines[0].split("\t")[:3], ["1", sess, sess.title()])
-            self.assertEqual(lines[1], f"LOCKED {sess}: claude is signed in with OAuth, so every role runs on this "
-                                       "session's harness")
-            self.assertEqual(len(lines), 2)
+    ON_CLAUDE = dict(director="claude:opus@high", safety="claude:sonnet@high", crew="claude:sonnet@medium")
+    CLAUDE_CREW = {**GOOD, "crew": "claude:sonnet@medium"}
+    CLAUDE_TERMS = ("Claude consumer subscription terms do not allow another harness to drive it "
+                    "(https://www.anthropic.com/legal/consumer-terms)")
+
+    def test_menu_lists_every_harness_whatever_the_sign_in(self):
+        for auth in (dict(antigravity="oauth", claude="oauth"), dict(antigravity="api-key", claude="cloud"), {}):
+            self.multi_catalog(**auth)
+            for sess in ("antigravity", "claude"):
+                rc, out = self.roles("menu", "--session-harness", sess)
+                self.assertEqual(rc, 0)
+                self.assertEqual([l.split("\t")[1] for l in out.splitlines() if "\t" in l], ["antigravity", "claude"])
+                self.assertNotIn("LOCKED", out)
+
+    def test_menu_warns_about_a_harness_whose_terms_do_not_allow_this_session_to_drive_it(self):
         self.multi_catalog(antigravity="oauth", claude="oauth")
-        self.assertIn("LOCKED claude: antigravity and claude are signed in with OAuth,",
-                      self.roles("menu", "--session-harness", "claude")[1])
+        # From a Claude session, Antigravity on its Google sign-in may be a worker (its terms, §6): no warning.
+        self.assertNotIn("WARN", self.roles("menu", "--session-harness", "claude")[1])
+        # From an Antigravity session, Claude on a subscription may not.
+        rc, out = self.roles("menu", "--session-harness", "antigravity")
+        self.assertEqual(rc, 0)
+        self.assertEqual(out.splitlines()[2],
+                         "WARN claude: signed in with OAuth, and this antigravity session would drive it as a worker: "
+                         + self.CLAUDE_TERMS)
+        # The same harness on an API key, or broken, warns nothing.
+        self.multi_catalog(antigravity="oauth", claude="api-key")
+        self.assertNotIn("WARN", self.roles("menu", "--session-harness", "antigravity")[1])
+
+    def test_a_harness_that_does_not_declare_its_terms_warns(self):
+        self.multi_catalog(terms=False, antigravity="oauth", claude="oauth")  # a catalog from before terms were kept
+        rc, out = self.roles("menu", "--session-harness", "claude")
+        self.assertIn("WARN antigravity: signed in with OAuth, and this claude session would drive it as a worker: "
+                      "antigravity does not declare that its terms allow another harness to drive it", out)
+        rc, out = self.roles("check", "--session-harness", "claude")
+        self.assertEqual(rc, 2, out)
+
+    def test_check_from_a_claude_session_with_antigravity_workers_on_oauth_is_ok(self):
+        self.multi_catalog(antigravity="oauth", claude="oauth")
+        mixed = {**GOOD, "director": "claude:opus@high"}
+        rc, out = self.roles("check", "--session-harness", "claude", **mixed)
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("WARN", out)
+        self.assertNotIn("NOTE", out)
+
+    def test_check_warns_about_a_pick_its_terms_do_not_allow_another_harness_to_drive(self):
+        self.multi_catalog(antigravity="oauth", claude="oauth")
+        rc, out = self.roles("check", "--session-harness", "antigravity", **self.CLAUDE_CREW)
+        self.assertEqual(rc, 2, out)
+        self.assertIn("OK director antigravity:big@max", out)
+        self.assertIn("WARN crew claude:sonnet@medium is on claude, signed in with OAuth, and this antigravity session "
+                      "would drive it as a worker: " + self.CLAUDE_TERMS, out)
+        self.assertNotIn("OK crew", out)
+        # Accepted, the pick is OK and the warning stays as a note.
+        rc, out = self.roles("check", "--session-harness", "antigravity", "--accept-tos-warning", "claude",
+                             **self.CLAUDE_CREW)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("OK crew claude:sonnet@medium", out)
+        self.assertIn("NOTE crew claude:sonnet@medium runs despite: is on claude, signed in with OAuth", out)
+        self.assertNotIn("WARN", out)
+        # Accepting another harness accepts nothing here.
+        self.assertEqual(self.roles("check", "--session-harness", "antigravity", "--accept-tos-warning", "antigravity",
+                                    **self.CLAUDE_CREW)[0], 2)
+        # A run continued from an Antigravity session whose picks are all on Claude warns for each of them.
+        rc, out = self.roles("check", "--session-harness", "antigravity", **self.ON_CLAUDE)
+        self.assertEqual((rc, out.count("\nWARN ")), (2, 3), out)
+        # On an API key, or from a Claude session, nothing warns.
+        self.assertEqual(self.roles("check", "--session-harness", "claude", **self.CLAUDE_CREW)[0], 0)
+        self.multi_catalog(antigravity="oauth", claude="api-key")
+        self.assertEqual(self.roles("check", "--session-harness", "antigravity", **self.CLAUDE_CREW)[0], 0)
+
+    def test_a_warning_with_an_unknown_pick_exits_1(self):
+        self.multi_catalog(antigravity="oauth", claude="oauth")
+        rc, out = self.roles("check", "--session-harness", "antigravity", **{**self.CLAUDE_CREW, "safety": "zz:g@high"})
+        self.assertEqual(rc, 1, out)
+        self.assertIn("UNKNOWN safety zz:g@high", out)
+        self.assertIn("WARN crew claude:sonnet@medium", out)
+
+    def test_a_warning_never_hides_a_missing_skill(self):
+        def setup(c):
+            set_terms(c)
+            for h in c["harnesses"].values():
+                h["auth"] = "oauth"
+            c["harnesses"]["claude"]["skills"].pop("red-green")
+        cat = json.loads(CATALOG_MULTI.read_text())
+        setup(cat)
+        self.catalog.write_text(json.dumps(cat))
+        rc, out = self.roles("check", "--session-harness", "antigravity", **self.CLAUDE_CREW)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("MISSING crew claude:sonnet@medium red-green in claude", out)
+        self.assertIn("WARN crew claude:sonnet@medium", out)
+        rc, out = self.roles("check", "--session-harness", "antigravity", "--accept-tos-warning", "claude",
+                             **self.CLAUDE_CREW)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("MISSING crew claude:sonnet@medium red-green in claude", out)
+        self.assertIn("NOTE crew claude:sonnet@medium runs despite:", out)
+        self.assertNotIn("OK crew", out)
+
+    def no_session(self, *args):
+        """roles.main with a session whose harness cannot be told: no override, no harness ancestor, no variable."""
+        with unittest.mock.patch.dict(os.environ, {"MISSION_CONTROL_SESSION_HARNESS": ""}), \
+                unittest.mock.patch("harnesses._ancestor_names", return_value=["bash", "sshd"]), \
+                unittest.mock.patch.dict(os.environ, {k: "" for k in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT",
+                                                                      "ANTIGRAVITY_AGENT",
+                                                                      "ANTIGRAVITY_CONVERSATION_ID")}), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            rc = roles_mod.main(list(args))
+        return rc, out.getvalue().strip()
 
     def test_unknown_session_harness_is_never_guessed(self):
-        # No override, and a harness that is neither an ancestor process nor in the environment.
         self.multi_catalog(antigravity="oauth", claude="oauth")
-        picks = [x for k, v in GOOD.items() for x in (f"--{k}", v)]
-
-        def run(*args):
-            with unittest.mock.patch.dict(os.environ, {"MISSION_CONTROL_SESSION_HARNESS": ""}), \
-                    unittest.mock.patch("harnesses._ancestor_names", return_value=["bash", "sshd"]), \
-                    unittest.mock.patch.dict(os.environ, {k: "" for k in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT")}), \
-                    contextlib.redirect_stdout(io.StringIO()) as out:
-                rc = roles_mod.main(list(args))
-            return rc, out.getvalue().strip()
-        rc, out = run("menu", "--catalog", str(self.catalog))
-        self.assertEqual(rc, 1)
-        self.assertTrue(out.startswith("UNKNOWN session ? cannot tell which harness this session runs in; run this "
-                                       "again with --session-harness"), out)
-        rc, out = run("check", "--catalog", str(self.catalog), "--jira", "no", *picks)
+        # The menu does not need the session's harness: it lists every harness, and leaves warnings to check.
+        rc, out = self.no_session("menu", "--catalog", str(self.catalog))
+        self.assertEqual((rc, [l.split("\t")[1] for l in out.splitlines()]), (0, ["antigravity", "claude"]))
+        picks = [x for k, v in self.CLAUDE_CREW.items() for x in (f"--{k}", v)]
+        rc, out = self.no_session("check", "--catalog", str(self.catalog), "--jira", "no", *picks)
         self.assertEqual(rc, 1)
         self.assertIn("UNKNOWN session ? cannot tell", out)
-        self.assertEqual(out.count("cannot be checked: antigravity and claude are signed in with OAuth"), 3)
-        self.assertEqual(run("check", "--catalog", str(self.catalog), "--jira", "no", *picks,
-                             "--session-harness", "antigravity")[0], 0)
+        # A pick that would warn from another harness's session is not let through as if it were this one's.
+        self.assertIn("WARN crew claude:sonnet@medium cannot tell this session's harness, so it may be another harness "
+                      "driving claude, which is signed in with OAuth: " + self.CLAUDE_TERMS, out)
+        self.assertEqual(out.count("WARN"), 1, out)
+        rc, out = self.no_session("check", "--catalog", str(self.catalog), "--jira", "no", *picks,
+                                  "--session-harness", "claude")
+        self.assertEqual(rc, 0, out)
 
-    def test_remembered_asks_for_the_session_harness_it_cannot_tell(self):
-        # With an OAuth sign-in, which selections a session can use depends on its harness: one it cannot tell is
-        # UNKNOWN session, as in menu, so the command is run again with --session-harness and the selections offered.
-        self.multi_catalog(antigravity="oauth", claude="oauth")
-        self.save()
-
-        def run(*args):
-            with unittest.mock.patch.dict(os.environ, {"MISSION_CONTROL_SESSION_HARNESS": ""}), \
-                    unittest.mock.patch("harnesses._ancestor_names", return_value=["bash", "sshd"]), \
-                    unittest.mock.patch.dict(os.environ, {k: "" for k in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT")}), \
-                    contextlib.redirect_stdout(io.StringIO()) as out:
-                rc = roles_mod.main(["remembered", "--roles", str(self.roles_file), "--catalog", str(self.catalog),
-                                     *args])
-            return rc, out.getvalue().strip()
-        self.assertEqual(run(), (1, f"UNKNOWN session ? {roles_mod.NO_SESSION}"))
-        rc, out = run("--session-harness", "antigravity")
-        self.assertEqual((rc, [l.split("\t")[1] for l in out.splitlines()]),
-                         (0, [" ".join(f"{k}={v}" for k, v in GOOD.items()), "new"]))
-        # Without an OAuth sign-in the session's harness does not matter.
-        self.multi_catalog(antigravity="api-key", claude="api-key")
-        self.assertEqual(run()[0], 0)
-
-    def test_on_oauth_only_selections_on_the_session_harness_are_offered(self):
-        on_claude = dict(director="claude:opus@high", safety="claude:sonnet@high", crew="claude:sonnet@medium")
+    def test_remembered_offers_every_selection_the_catalog_has(self):
         mixed = {**GOOD, "director": "claude:opus@high"}
         self.multi_catalog(antigravity="oauth", claude="oauth")
-        for picks in (GOOD, on_claude, mixed):
+        for picks in (GOOD, self.ON_CLAUDE, mixed):
             self.save(**picks)
-
-        def offered(sess):
-            return [r[1] for r in self.remembered("--session-harness", sess)[1]]
         want = lambda picks: " ".join(f"{k}={v}" for k, v in picks.items())
-        self.assertEqual(offered("antigravity"), [want(GOOD), "new"])
-        self.assertEqual(offered("claude"), [want(on_claude), "new"])
-        # Without an OAuth sign-in all three are offered, the cross-harness one too.
-        self.multi_catalog(antigravity="api-key", claude="api-key")
-        self.assertEqual(offered("claude"), [want(mixed), want(on_claude), want(GOOD), "new"])
-        self.assertEqual(len(self.selections()), 3)  # what a session can't use stays saved for the one that can
+        for sess in ("antigravity", "claude"):
+            self.assertEqual([r[1] for r in self.remembered("--session-harness", sess)[1]],
+                             [want(mixed), want(self.ON_CLAUDE), want(GOOD), "new"])
+        # Nor does it need the session's harness.
+        rc, out = self.no_session("remembered", "--roles", str(self.roles_file), "--catalog", str(self.catalog))
+        self.assertEqual((rc, [l.split("\t")[1] for l in out.splitlines()][-1]), (0, "new"))
 
     def test_to_state_takes_the_selection_saved_last(self):
         self.save(**self.B)
@@ -457,50 +536,6 @@ class RolesTests(unittest.TestCase):
         state.write_text("{}")
         self.assertEqual(self.roles("to-state", "--state", str(state))[0], 0)
         self.assertEqual(json.loads(state.read_text())["ROLE_CREW"], GOOD["crew"])
-
-    def test_menu_is_whole_without_an_oauth_sign_in(self):
-        for auth in (dict(antigravity="api-key", claude="cloud"), {}):  # {}: a catalog from before auth was recorded
-            self.multi_catalog(**auth)
-            rc, out = self.roles("menu", "--session-harness", "claude")
-            self.assertEqual([l.split("\t")[1] for l in out.splitlines()], ["antigravity", "claude"])
-
-    def test_one_harness_on_oauth_needs_no_locked_line(self):
-        self.edit_catalog(lambda c: c["harnesses"]["antigravity"].update(auth="oauth"))
-        rc, out = self.roles("menu", "--session-harness", "antigravity")
-        self.assertEqual((rc, len(out.splitlines())), (0, 1))
-
-    def test_a_broken_harness_on_oauth_does_not_lock(self):
-        def broke(c):
-            c["harnesses"]["xx"] = {**copy.deepcopy(c["harnesses"]["antigravity"]), "models": [], "broken": "garbled",
-                                    "auth": "oauth"}
-        self.edit_catalog(broke)
-        self.assertNotIn("LOCKED", self.roles("menu", "--session-harness", "antigravity")[1])
-
-    def test_menu_with_a_session_harness_the_lock_cannot_use(self):
-        self.multi_catalog(claude="oauth")
-        rc, out = self.roles("menu", "--session-harness", "agy")
-        self.assertEqual(rc, 1)
-        self.assertTrue(out.startswith("UNKNOWN session harness agy (usable: antigravity, claude); claude is signed "
-                                       "in with OAuth"), out)
-
-    def test_check_keeps_every_role_on_the_session_harness_while_any_is_on_oauth(self):
-        mixed = dict(director="claude:opus@high", safety="antigravity:g@high", crew="antigravity:g@medium")
-        self.multi_catalog(antigravity="api-key", claude="oauth")
-        rc, out = self.roles("check", "--session-harness", "claude", **mixed)
-        self.assertEqual(rc, 1)
-        self.assertIn("OK director claude:opus@high", out)
-        for role, pair in (("safety", "antigravity:g@high"), ("crew", "antigravity:g@medium")):
-            self.assertIn(f"UNKNOWN {role} {pair} is not on this session's harness (claude), and claude is signed in "
-                          "with OAuth, so every role runs on the session's harness; pick it on claude", out)
-        self.assertNotIn("MISSING", out)
-        same = dict(director="claude:opus@high", safety="claude:sonnet@high", crew="claude:sonnet@medium")
-        self.assertEqual(self.roles("check", "--session-harness", "claude", **same)[0], 0)
-        # Picks that agree with each other but not with the session: a run continued from the other harness.
-        rc, out = self.roles("check", "--session-harness", "antigravity", **same)
-        self.assertEqual(rc, 1)
-        self.assertEqual(out.count("is not on this session's harness (antigravity)"), 3)
-        self.multi_catalog(antigravity="api-key", claude="api-key")
-        self.assertEqual(self.roles("check", "--session-harness", "claude", **mixed)[0], 0)
 
     def test_menu_models_and_efforts(self):
         rc, out = self.roles("menu", "--harness", "antigravity")
