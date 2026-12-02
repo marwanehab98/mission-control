@@ -1,6 +1,6 @@
 {
   "name": "mission-control",
-  "version": "2.1.1",
+  "version": "2.1.2",
   "description": "Spec-driven multi-agent workflow suite: spec drafting, TDD planning, adversarial reviews, verification, branch landing, and detached execution.",
   "author": {
     "name": "Marwan Ehab",
