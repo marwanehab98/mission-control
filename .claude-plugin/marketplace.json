@@ -1,6 +1,6 @@
 {
   "name": "mission-control",
-  "description": "Spec-driven multi-agent workflow suite for Antigravity and Claude Code: design, TDD planning, adversarial reviews, and detached execution.",
+  "description": "Spec-driven multi-agent workflow suite: spec drafting, TDD planning, adversarial reviews, verification, branch landing, and detached execution.",
   "owner": {
     "name": "Marwan Ehab"
   },
@@ -8,7 +8,7 @@
     {
       "name": "mission-control",
       "source": "./",
-      "description": "Spec-driven multi-agent workflow suite for Antigravity and Claude Code: design, TDD planning, adversarial reviews, and detached execution."
+      "description": "Spec-driven multi-agent workflow suite: spec drafting, TDD planning, adversarial reviews, verification, branch landing, and detached execution."
     }
   ]
 }

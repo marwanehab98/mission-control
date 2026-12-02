@@ -3,7 +3,7 @@
   "name": "mission-control",
   "displayName": "Mission Control",
   "version": "2.1.1",
-  "description": "Spec-driven multi-agent workflow suite for Antigravity and Claude Code: design, TDD planning, adversarial reviews, and detached execution.",
+  "description": "Spec-driven multi-agent workflow suite: spec drafting, TDD planning, adversarial reviews, verification, branch landing, and detached execution.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "Use mission to design, plan, and implement a feature end to end",
