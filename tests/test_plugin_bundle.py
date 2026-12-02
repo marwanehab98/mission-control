@@ -71,7 +71,20 @@ def frontmatter_value(front, key):
 class PluginBundleTests(unittest.TestCase):
     def test_manifest_and_notices_exist(self):
         manifest = json.loads((ROOT / "plugin.json").read_text(encoding="utf-8"))
+        allowed_keys = {
+            "$schema", "name", "displayName", "display_name", "description", "version",
+            "disabled", "logo", "suggestedPrompts", "suggested_prompts", "skills",
+            "author", "homepage", "repository", "license", "keywords", "extensions",
+        }
+        self.assertEqual(set(manifest) - allowed_keys, set(), "unrecognized plugin.json keys")
+        self.assertEqual(manifest.get("$schema"), "https://antigravity.google/schemas/v1/plugin.json")
         self.assertEqual(manifest["name"], "mission-control")
+        self.assertLessEqual(len(manifest["description"]), 160)
+        prompts = manifest.get("suggestedPrompts")
+        self.assertIsInstance(prompts, list)
+        self.assertTrue(1 <= len(prompts) <= 3)
+        self.assertTrue(all(isinstance(p, str) and p.strip() for p in prompts))
+        self.assertTrue(manifest.get("homepage", "").startswith("https://"))
         self.assertTrue((ROOT / manifest["logo"]).is_file())
         self.assertTrue((ROOT / "THIRD_PARTY_NOTICES.md").is_file())
         self.assertFalse((ROOT / "SKILL.md").exists(), "root SKILL.md should live under skills/mission/")
@@ -143,6 +156,8 @@ class PluginBundleTests(unittest.TestCase):
             claude_tools = {t for t in tools.group(1).split(", ") if t[0].isupper()}
             self.assertEqual(claude_tools, {"Read", "Grep", "Glob"} | ({"Write"} if name == "synthesizer.md" else set()), name)
             self.assertIn("license:", fm, name)
+            self.assertIn("mainAgent: false", fm, name)
+            self.assertIn("subagent: true", fm, name)
 
     def test_no_dangling_external_skill_or_doc_references(self):
         hits = []

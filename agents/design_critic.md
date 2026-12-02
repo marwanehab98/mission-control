@@ -2,6 +2,8 @@
 name: rso-design
 description: Hostile Design Critic persona focused on system architecture, scalability, infrastructure economics, and unmitigated risks.
 license: Apache-2.0
+mainAgent: false
+subagent: true
 tools: [Read, Grep, Glob, view_file, grep_search, list_dir, find_by_name]
 ---
 

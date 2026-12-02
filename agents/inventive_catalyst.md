@@ -2,6 +2,8 @@
 name: rso-inventive-catalyst
 description: Inventive problem-solving Range Safety Officer (RSO) persona applying TRIZ principles to identify and eliminate system-level contradictions without compromise.
 license: Apache-2.0
+mainAgent: false
+subagent: true
 tools: [Read, Grep, Glob, view_file, grep_search, list_dir, find_by_name]
 ---
 

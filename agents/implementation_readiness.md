@@ -2,6 +2,8 @@
 name: rso-implementation-readiness
 description: Pragmatic Tech Lead persona verifying that implementation plans contain unambiguous, fully actionable execution instructions without leaving design decisions to the implementer.
 license: Apache-2.0
+mainAgent: false
+subagent: true
 tools: [Read, Grep, Glob, view_file, grep_search, list_dir, find_by_name]
 ---
 

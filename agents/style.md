@@ -2,6 +2,8 @@
 name: rso-style
 description: Technical Copy Editor persona focused on clarity, precision, brevity, objective framing, and stripping fluff.
 license: Apache-2.0
+mainAgent: false
+subagent: true
 tools: [Read, Grep, Glob, view_file, grep_search, list_dir, find_by_name]
 ---
 

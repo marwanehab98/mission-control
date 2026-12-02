@@ -2,6 +2,8 @@
 name: rso-synthesizer
 description: Aggregator for Range Safety Officer (RSO) reviews. Takes the raw reports the primary session collected from parallel RSO reviewers, deduplicates findings, and writes one consolidated report. Never dispatches reviewers itself.
 license: Apache-2.0
+mainAgent: false
+subagent: true
 tools: [Read, Grep, Glob, Write, view_file, grep_search, list_dir, find_by_name, write_to_file]
 ---
 

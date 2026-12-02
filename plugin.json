@@ -1,10 +1,15 @@
 {
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "mission-control",
   "displayName": "Mission Control",
   "version": "2.1.1",
-  "description": "Self-contained multi-agent workflow suite for Antigravity and Claude Code: standalone spec drafting, planning, TDD, adversarial reviews, verification, branch landing, plan execution, and full end-to-end orchestration via a detached run driver and headless agy -p / claude -p workers.",
+  "description": "Spec-driven multi-agent workflow suite for Antigravity and Claude Code: design, TDD planning, adversarial reviews, and detached execution.",
   "logo": "assets/logo.svg",
-  "category": "Developer Tools",
+  "suggestedPrompts": [
+    "Use mission to design, plan, and implement a feature end to end",
+    "Use launch-plan to execute an existing markdown plan with TDD and reviews",
+    "Use wind-tunnel to stress-test my idea with a 7-lens review"
+  ],
   "keywords": [
     "multi-agent",
     "workflow",
@@ -16,8 +21,10 @@
     "headless"
   ],
   "author": {
-    "name": "Marwan Ehab"
+    "name": "Marwan Ehab",
+    "url": "https://github.com/marwanehab98"
   },
+  "homepage": "https://github.com/marwanehab98/mission-control#readme",
   "repository": "https://github.com/marwanehab98/mission-control",
   "license": "MIT"
 }
